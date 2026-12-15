@@ -1,0 +1,39 @@
+# Python 缓存与运行环境
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 本地大模型、语音/视觉模型与二进制工具（体积过大，不入库）
+meeting_copilot/models/
+meeting_copilot/bin/
+*.gguf
+*.onnx
+*.bin
+*.tar.bz2
+*.zip
+*.exe
+*.dll
+
+# 用户隐私数据、会议录音录像、人脸头像与运行日志
+meeting_copilot/data/
+data/
+*.mp4
+*.wav
+*.mp3
+*.m4a
+*.mkv
+*.mov
+*.log
+*.corrupt.*
+
+# 历史版本快照与临时测试截图
+versions/
+scratch*/
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

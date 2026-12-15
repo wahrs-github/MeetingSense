@@ -1,0 +1,1789 @@
+# -*- coding: utf-8 -*-
+"""
+Antigravity Agent Integration Bridge & Apple-Style Report Renderer
+Generates:
+1. Clean, structured Markdown meeting minutes (meeting_minutes.md)
+2. Rich Apple Notes / Craft style HTML document for in-app preview (with properly sized 24px avatars)
+"""
+
+import atexit
+import html
+import os
+import re
+import shutil
+import threading
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers (used by the History window, Markdown export and MCP server)
+# ---------------------------------------------------------------------------
+
+AI_MINUTES_FILENAME = "ai_minutes.md"
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s，。！？、,.!?]", "", text or "")
+
+
+def clean_transcripts(transcripts: List[Dict[str, object]], merge_gap: float = 4.0) -> List[Dict[str, object]]:
+    """
+    Removes Whisper duplicate / repeated lines and merges consecutive sentences
+    from the same speaker into readable paragraphs (preserving bilingual translation).
+    Returns: [{speaker, avatar_path, start, end, text, translation}]
+    """
+    groups: List[Dict[str, object]] = []
+    last_norm = ""
+    for seg in transcripts or []:
+        text = str(seg.get("text", "")).strip()
+        n = _norm(text)
+        if not n:
+            continue
+        # Only drop exact consecutive duplicate hallucinations (e.g. infinite ASR repeat loops)
+        if len(n) >= 10 and n == last_norm:
+            continue
+        last_norm = n
+        spk = str(seg.get("speaker", "发言人 1"))
+        start = float(seg.get("start", 0) or 0)
+        end = float(seg.get("end", start) or start)
+        trans = str(seg.get("translation", "") or "").strip()
+        if trans in ("正在实时翻译...", "正在实时同声传译..."):
+            trans = ""
+        prev = groups[-1] if groups else None
+        # Group adjacent clauses from the same speaker (within 2.8s) into natural paragraphs
+        if prev and prev["speaker"] == spk and (start - float(prev["end"])) <= 2.8 and len(str(prev["text"])) < 120:
+            prev_t = str(prev["text"])
+            if re.search(r"[，。！？,.!?]$", prev_t):
+                sep = " " if (re.search(r"[,.!?]$", prev_t) and re.match(r"^[A-Za-z0-9]", text)) else ""
+            elif re.search(r"[A-Za-z0-9]$", prev_t) and re.match(r"^[A-Za-z0-9]", text):
+                sep = " "
+            else:
+                sep = "，"
+            prev["text"] = f"{prev_t}{sep}{text}"
+            prev["end"] = end
+            if trans:
+                prev_tr = str(prev.get("translation", "") or "").strip()
+                prev["translation"] = f"{prev_tr} {trans}".strip() if prev_tr else trans
+            if not prev.get("avatar_path") and seg.get("avatar_path"):
+                prev["avatar_path"] = seg.get("avatar_path")
+        else:
+            groups.append({
+                "speaker": spk,
+                "avatar_path": seg.get("avatar_path"),
+                "start": start,
+                "end": end,
+                "text": text,
+                "translation": trans,
+            })
+    return groups
+
+
+def fmt_ts(sec: float) -> str:
+    sec = int(max(0, sec))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def ai_minutes_path(item_data: Dict[str, object]) -> Optional[Path]:
+    d = item_data.get("session_dir")
+    if d and Path(str(d)).exists():
+        return Path(str(d)) / AI_MINUTES_FILENAME
+    sid = item_data.get("session_id")
+    if sid:
+        from meeting_copilot.config import RECORDINGS_DIR
+        cand = RECORDINGS_DIR / str(sid) / AI_MINUTES_FILENAME
+        if cand.exists():
+            return cand
+    return Path(str(d)) / AI_MINUTES_FILENAME if d else None
+
+
+def load_ai_minutes(item_data: Dict[str, object]) -> Optional[str]:
+    p = ai_minutes_path(item_data)
+    if p and p.exists():
+        try:
+            txt = p.read_text(encoding="utf-8").strip()
+            return txt or None
+        except Exception:
+            return None
+    return None
+
+
+def load_meeting_minutes_content(
+    item_data: Dict[str, object],
+    auto_generate: bool = True,
+) -> Tuple[Optional[str], str]:
+    """
+    Returns (minutes_markdown, kind) where kind is "ai" (LLM structured) or "standard" (sensor-based).
+    Guarantees that historical meetings with valid speech or slides never face an empty state.
+    """
+    if not item_data:
+        return None, ""
+
+    # 1. First check if ai_minutes.md exists
+    ai_txt = load_ai_minutes(item_data)
+    if ai_txt:
+        return ai_txt, "ai"
+
+    # 2. Check meeting_minutes.md fallback
+    p_min = item_data.get("minutes_md_path")
+    cand_min = Path(str(p_min)) if p_min else None
+    if not cand_min or not cand_min.exists():
+        sdir = item_data.get("session_dir")
+        if sdir and Path(str(sdir)).exists():
+            cand_min = Path(str(sdir)) / "meeting_minutes.md"
+        else:
+            sid = item_data.get("session_id")
+            if sid:
+                from meeting_copilot.config import RECORDINGS_DIR
+                cand_min = RECORDINGS_DIR / str(sid) / "meeting_minutes.md"
+
+    if cand_min and cand_min.exists():
+        try:
+            txt = cand_min.read_text(encoding="utf-8").strip()
+            if txt:
+                return txt, "standard"
+        except Exception:
+            pass
+
+    if not auto_generate:
+        return None, ""
+
+    # 3. If neither file exists on disk, but the meeting has transcripts or slides, synthesize and auto-save
+    trans = item_data.get("transcripts") or []
+    slides = item_data.get("slides") or []
+    if has_meaningful_meeting_content(clean_transcripts(trans), slides):
+        sid = str(item_data.get("session_id") or "")
+        sdir_path = Path(str(item_data.get("session_dir") or ""))
+        if not sdir_path.exists() and sid:
+            from meeting_copilot.config import RECORDINGS_DIR
+            sdir_path = RECORDINGS_DIR / sid
+        if sdir_path.exists():
+            try:
+                auto_generate_and_save_minutes(
+                    session_dir=sdir_path,
+                    session_id=sid,
+                    started_at=str(item_data.get("date", "")),
+                    duration_str=str(item_data.get("duration", "")),
+                    transcripts=trans,
+                    slides=slides,
+                    slides_pdf_path=item_data.get("slides_pdf_path"),
+                )
+                ai_txt2 = load_ai_minutes(item_data)
+                if ai_txt2:
+                    return ai_txt2, "ai"
+            except Exception:
+                pass
+
+    return None, ""
+
+
+def _slide_headline(ocr_text: str) -> str:
+    for line in str(ocr_text or "").splitlines():
+        line = line.strip()
+        if len(line) >= 4 and not re.fullmatch(r"[\d:：./\-\s%]+", line):
+            return line[:40]
+    return ""
+
+
+def derive_meeting_title(item_data: Dict[str, object]) -> str:
+    """Best-effort human title: item title > AI minutes H1 > first Chinese slide headline > '会议 HH:MM'."""
+    t = str(item_data.get("title", "")).strip()
+    if t and not t.startswith("会议纪要 ") and "智能纪要" not in t:
+        return t[:40]
+    ai = load_ai_minutes(item_data)
+    if ai:
+        for line in ai.splitlines():
+            if line.startswith("# "):
+                return line[2:].strip()[:40]
+    for sl in item_data.get("slides") or []:
+        h = _slide_headline(str(sl.get("ocr_text", "")))
+        # Require Chinese characters so OCR typo English like 'Cyvtot' is rejected
+        if h and any("\u4e00" <= ch <= "\u9fff" for ch in h):
+            return h
+    date = str(item_data.get("date", ""))
+    return f"会议 {date[11:16]}" if len(date) >= 16 else "未命名会议"
+
+
+def build_agent_prompt(item_data: Dict[str, object]) -> str:
+    """Prompt handed to Antigravity / any Agent so its LLM writes Feishu & DingTalk standard minutes."""
+    groups = clean_transcripts(item_data.get("transcripts") or [])
+    slides = item_data.get("slides") or []
+    out_path = ai_minutes_path(item_data)
+
+    transcript_txt = "\n".join(
+        f"[{fmt_ts(g['start'])}] {g['speaker']}：{g['text']}" for g in groups
+    ) or "（本场未识别到有效语音）"
+    slides_txt = "\n\n".join(
+        f"--- 第 {sl.get('slide_index')} 页（{fmt_ts(float(sl.get('timestamp_sec', 0)))}）---\n{sl.get('ocr_text', '')}"
+        for sl in slides
+    ) or "（本场未抓拍到板书/PPT）"
+
+    return f"""请根据以下会议的真实语音转写与现场板书 OCR，参照「飞书妙记」与「钉钉AI听记」的专业标准，生成一份结构严谨、逻辑清晰的高质量中文会议纪要。
+
+【结构规范要求】：
+1. **第一行主标题**：用 “# 会议主旨标题” 给出一个能精准概括本次研讨主题的标题（不超过 20 字）。
+2. **依次包含以下五个核心模块**（严格遵循 Markdown 规范）：
+   - ## 💡 会议核心速览 (Executive Summary)
+     用 1~2 段精炼语言，结论先行，高度概括会议背景、主要探讨方向与核心产出（严禁流水账）。
+   - ## 📌 分议题看板与深度研讨 (Topics & Discussions)
+     严禁按时间线性流水账复述，必须自动聚类归纳为 2~4 个讨论议题（如：### 议题一：...、### 议题二：...）；
+     每个议题下清晰包含：
+     - **【讨论焦点】**：探讨的问题与背景；
+     - **【各方观点与细节】**：包含具体发言人及时间锚点（如 `[01:23] 发言人1`）、关键数据指标、技术差异与案例；
+     - **【议题结论】**：该议题达成的共识。
+   - ## 🎯 关键结论与决策 (Key Decisions)
+     明确列出本次会议正式定案的结论（分点清晰，区分已定案项与待定争议项）。
+   - ## 📋 待办事项与任务跟踪 (Action Items & DDL)
+     制作标准的 Markdown 表格：
+     | 序号 | 待办任务 | 责任人 (Owner) | 截止时间 / 优先级 (DDL) | 交付物 / 跟进要点 | 状态 |
+     （待办任务必须提取具体行动动词；若本场无明确待办写“本场会议暂无明确派发待办”）。
+   - ## 👥 各方观点速览 (Speaker Perspectives)
+     针对各主要发言人，用 1~2 句话梳理其核心主张与建议。
+3. 严格依据下方提供的材料，不要编造未提及的事实；结合上下文纠正可能的同音字转写错误。
+4. 将最终 Markdown 以 UTF-8 保存到：{out_path}
+   （MeetingSense 会议纪要窗口会自动刷新显示）
+
+会议时间：{item_data.get('date', '')}　时长：{item_data.get('duration', '')}
+
+【语音转写】
+{transcript_txt}
+
+【板书 / PPT OCR】
+{slides_txt}
+"""
+
+
+def save_ai_minutes(session_id: str, markdown: str) -> Optional[str]:
+    """Writes Agent-generated minutes into the session folder (used by MCP `save_minutes`)."""
+    from meeting_copilot.config import _atomic_write_text, load_history
+    for item in load_history():
+        if item.get("session_id") == session_id or not session_id:
+            p = ai_minutes_path(item)
+            if p:
+                _atomic_write_text(p, markdown)
+                return str(p)
+    return None
+
+
+def _infer_smart_title(
+    clean_segs: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    started_at: str,
+) -> str:
+    """
+    Infers a concise, readable meeting title without raw spoken filler truncation.
+    Priority:
+    1. Valid Chinese/meaningful slide headline
+    2. Keyword/topic extraction from transcript sentences
+    3. Clean time-based title
+    """
+    for sl in slides or []:
+        h = _slide_headline(str(sl.get("ocr_text", "")))
+        if h and any("\u4e00" <= ch <= "\u9fff" for ch in h) and len(h) <= 28:
+            return h
+
+    full_text = " ".join(str(s.get("text", "")) for s in clean_segs)
+    if full_text.strip():
+        # Match explicit topic patterns like "讨论一下XXX", "关于XXX", "讲一下XXX", "介绍XXX", "测试XXX"
+        topic_match = re.search(
+            r"(?:讨论一下|讨论|关于|介绍一下|介绍|分享|测试一下|测试|演示|复盘|评审|研究)([^，。！？,.!?]{3,16})",
+            full_text,
+        )
+        if topic_match:
+            phrase = topic_match.group(1).strip()
+            phrase = re.sub(r"^(这个|那个|一下|一些|我们|今天|现在)+", "", phrase).strip()
+            if len(phrase) >= 3:
+                return f"关于{phrase}的会议讨论"[:24]
+
+        # Extract high-value domain nouns / phrases if present
+        domain_terms = [
+            "悬浮窗", "文字识别", "语音识别", "声纹", "人脸识别", "摄像头", "麦克风",
+            "远程会议", "视频会议", "纪要", "大模型", "板书", "产品", "接口", "方案",
+            "项目进度", "需求评审", "技术规格", "测试", "Bug修复",
+        ]
+        matched_terms = [term for term in domain_terms if term.lower() in full_text.lower()]
+        if matched_terms:
+            top_terms = "与".join(matched_terms[:2])
+            return f"{top_terms}专项讨论"
+
+        # Clean up first substantive clause by stripping spoken fillers
+        for seg in clean_segs:
+            clause = str(seg.get("text", "")).strip()
+            # Split by punctuation and inspect clauses
+            for part in re.split(r"[，。！？,.!?]", clause):
+                part = re.sub(
+                    r"^(出了很多\s*bug\s*|数了很多\s*bug\s*|就是|然后|那个|这个|但是|因为|所以|大家好|我是|那我们|今天|现在|哎|嗯|啊|哦)+",
+                    "",
+                    part.strip(),
+                    flags=re.IGNORECASE,
+                ).strip()
+                if 5 <= len(part) <= 18:
+                    return part
+
+    time_part = started_at[11:16] if len(started_at) >= 16 else started_at[:10]
+    return f"会议记录 ({time_part})"
+
+
+_LLAMA_SERVER_PROC = None
+_LLAMA_JOB_HANDLE = None
+_LLAMA_SERVER_PORT = 18080
+_LLAMA_LOCK = threading.RLock()
+_LLAMA_STOPPING = False
+
+
+def _assign_job_kill_on_close(pid: int) -> None:
+    """Binds child llama-server to a Windows Job Object with KILL_ON_JOB_CLOSE."""
+    global _LLAMA_JOB_HANDLE
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        if _LLAMA_JOB_HANDLE is None:
+            kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                kernel32.CloseHandle(job)
+                return
+            _LLAMA_JOB_HANDLE = job
+
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        proc_h = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+        if proc_h:
+            try:
+                kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+                kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+                kernel32.AssignProcessToJobObject(_LLAMA_JOB_HANDLE, proc_h)
+            finally:
+                kernel32.CloseHandle(proc_h)
+    except Exception:
+        pass
+
+
+def _find_llama_server_and_model():
+    """Locates built-in llama-server.exe and preferred .gguf model in models/llm/."""
+    from meeting_copilot.config import BASE_DIR
+    llm_dir = BASE_DIR / "models" / "llm"
+
+    server_candidates: List[Path] = []
+    env_exe = os.environ.get("MEETINGSENSE_LLAMA_SERVER", "").strip()
+    if env_exe:
+        server_candidates.append(Path(env_exe))
+    server_candidates.extend([
+        llm_dir / "bin" / "llama-server.exe",
+        llm_dir / "llama-server.exe",
+        BASE_DIR.parent / "llama-server.exe",
+    ])
+    which_exe = shutil.which("llama-server") or shutil.which("llama-server.exe")
+    if which_exe:
+        server_candidates.append(Path(which_exe))
+    server_exe = next((p for p in server_candidates if p.exists() and p.is_file()), None)
+
+    model_path = None
+    env_model = os.environ.get("MEETINGSENSE_LLM_MODEL", "").strip()
+    if env_model and Path(env_model).is_file():
+        model_path = Path(env_model)
+
+    if model_path is None:
+        # Optional factory-image manifest override: models/manifest.json {"llm_model": "relative_or_abs.gguf"}
+        manifest_path = BASE_DIR / "models" / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                import json as _json
+                mf = _json.loads(manifest_path.read_text(encoding="utf-8"))
+                mf_rel = str(mf.get("llm_model") or "").strip() if isinstance(mf, dict) else ""
+                if mf_rel:
+                    cand_mf = Path(mf_rel)
+                    if not cand_mf.is_absolute():
+                        cand_mf = llm_dir / mf_rel
+                    if cand_mf.is_file():
+                        model_path = cand_mf
+            except Exception:
+                pass
+
+    if model_path is None:
+        llm_dirs: List[Path] = [llm_dir]
+        # Optional shared per-user model directory (no hardcoded personal paths)
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            shared_llm = Path(local_app) / "MeetingSense" / "models" / "llm"
+            if shared_llm not in llm_dirs:
+                llm_dirs.append(shared_llm)
+
+        for cand_dir in llm_dirs:
+            if not cand_dir.exists():
+                continue
+            # Filter out vision projectors (mmproj) and non-first split shards (-00002-of-*, etc.)
+            raw_ggufs = sorted(
+                list(cand_dir.glob("*.gguf")) + list(cand_dir.glob("*/*.gguf")),
+                key=lambda p: p.name.lower(),
+            )
+            ggufs = [
+                g for g in raw_ggufs
+                if "mmproj" not in g.name.lower()
+                and not re.search(r"-(?!00001-of-)\d{5}-of-\d{5}\.gguf$", g.name.lower())
+            ]
+            if ggufs:
+                # Priority 1: Qwen4-35B-A3B (latest flagship MoE)
+                for g in ggufs:
+                    nl = g.name.lower()
+                    if "qwen4" in nl and "a3b" in nl:
+                        model_path = g
+                        break
+                # Priority 2: Any Qwen4 model
+                if model_path is None:
+                    for g in ggufs:
+                        if "qwen4" in g.name.lower():
+                            model_path = g
+                            break
+                # Priority 3: MoE A3B or smaller fast models
+                if model_path is None:
+                    for g in ggufs:
+                        if "a3b" in g.name.lower() or "3b" in g.name.lower() or "7b" in g.name.lower():
+                            model_path = g
+                            break
+                if model_path is None:
+                    model_path = ggufs[0]
+                break
+    return server_exe, model_path
+
+
+_TARGET_LLAMA_CTX = 16384
+_LLAMA_LAST_USED_MONO: float = 0.0
+_LLAMA_ACTIVE_REQUESTS: int = 0
+_LLAMA_IDLE_WATCHDOG_THREAD: Optional[threading.Thread] = None
+
+
+def touch_local_llama_activity() -> None:
+    """Marks local llama-server as actively used so the idle auto-unloader resets its timer."""
+    global _LLAMA_LAST_USED_MONO
+    import time as _t
+    _LLAMA_LAST_USED_MONO = _t.monotonic()
+
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def llama_request_guard():
+    """Tracks an active localhost LLM request so idle/manual unloads never kill llama-server mid-inference."""
+    global _LLAMA_ACTIVE_REQUESTS
+    with _LLAMA_LOCK:
+        _LLAMA_ACTIVE_REQUESTS += 1
+    touch_local_llama_activity()
+    try:
+        yield
+    finally:
+        with _LLAMA_LOCK:
+            _LLAMA_ACTIVE_REQUESTS = max(0, _LLAMA_ACTIVE_REQUESTS - 1)
+        touch_local_llama_activity()
+
+
+def is_local_llama_running() -> bool:
+    """Returns True if a managed llama-server child process is currently alive."""
+    with _LLAMA_LOCK:
+        return _LLAMA_SERVER_PROC is not None and _LLAMA_SERVER_PROC.poll() is None
+
+
+def unload_local_llama_server() -> bool:
+    """
+    Gracefully unloads the managed llama-server process to release RAM/VRAM without
+    blocking future on-demand restarts (does NOT set _LLAMA_STOPPING).
+    Returns True if a running managed server was unloaded.
+    """
+    with _LLAMA_LOCK:
+        if _LLAMA_ACTIVE_REQUESTS > 0:
+            return False
+        if _LLAMA_SERVER_PROC is None or _LLAMA_SERVER_PROC.poll() is not None:
+            return False
+        _terminate_managed_llama_locked()
+        print("[LLM] Unloaded local llama-server to release RAM/VRAM.")
+        return True
+
+
+def _ensure_idle_watchdog_locked() -> None:
+    """Starts (or revives) a single lightweight daemon watchdog that unloads idle llama-server after meetings."""
+    global _LLAMA_IDLE_WATCHDOG_THREAD
+    if _LLAMA_IDLE_WATCHDOG_THREAD is not None and _LLAMA_IDLE_WATCHDOG_THREAD.is_alive():
+        return
+
+    def _watchdog():
+        import time as _t
+        import meeting_copilot.config as _cfg
+        while not _LLAMA_STOPPING:
+            try:
+                _t.sleep(15.0)
+                if _LLAMA_STOPPING:
+                    break
+                try:
+                    idle_limit = int(_cfg.load_settings().get("llm_idle_unload_sec", 180) or 0)
+                except Exception:
+                    idle_limit = 180
+                if idle_limit <= 0:
+                    continue
+                idle_limit = max(30, idle_limit)
+                # Never unload while a meeting is actively recording
+                if (_cfg.DATA_DIR / "active_session.json").exists():
+                    touch_local_llama_activity()
+                    continue
+                with _LLAMA_LOCK:
+                    if _LLAMA_SERVER_PROC is None or _LLAMA_SERVER_PROC.poll() is not None:
+                        continue
+                    if _LLAMA_ACTIVE_REQUESTS > 0:
+                        continue
+                    if _LLAMA_LAST_USED_MONO > 0 and (_t.monotonic() - _LLAMA_LAST_USED_MONO) >= idle_limit:
+                        _terminate_managed_llama_locked()
+                        print(f"[LLM] Auto-unloaded idle llama-server after {idle_limit}s to release RAM/VRAM.")
+            except Exception as exc:
+                print(f"[LLM] Idle watchdog iteration error (continuing): {exc}")
+
+    th = threading.Thread(target=_watchdog, daemon=True, name="LLMIdleWatchdog")
+    _LLAMA_IDLE_WATCHDOG_THREAD = th
+    th.start()
+
+
+def _is_llama_server_healthy(timeout: float = 0.5) -> bool:
+    import urllib.request
+    import json
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("status") == "ok"
+    except Exception:
+        return False
+
+
+def _get_running_llama_n_ctx(timeout: float = 0.8) -> int:
+    """Queries running llama-server /slots or /props for per-slot n_ctx."""
+    import urllib.request
+    import json
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/slots", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            slots = json.loads(resp.read().decode("utf-8"))
+            if isinstance(slots, list) and slots:
+                vals = [int(s.get("n_ctx", 0) or 0) for s in slots if isinstance(s, dict)]
+                if vals:
+                    return min(vals)
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/props", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            props = json.loads(resp.read().decode("utf-8"))
+            if isinstance(props, dict):
+                dgs = props.get("default_generation_settings") or {}
+                if isinstance(dgs, dict) and dgs.get("n_ctx"):
+                    return int(dgs["n_ctx"])
+                if props.get("n_ctx"):
+                    return int(props["n_ctx"])
+    except Exception:
+        pass
+    return 0
+
+
+def _terminate_managed_llama_locked() -> None:
+    """Terminates the managed llama-server child process WITHOUT setting _LLAMA_STOPPING."""
+    global _LLAMA_SERVER_PROC
+    proc = _LLAMA_SERVER_PROC
+    _LLAMA_SERVER_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.5)
+            except Exception:
+                pass
+
+
+def _terminate_external_llama_on_port(port: int) -> bool:
+    """
+    If an unmanaged stale llama-server.exe occupies `port` (e.g., old -c 4096 instance),
+    verifies its process name is llama-server.exe before terminating it cleanly.
+    """
+    if os.name != "nt":
+        return False
+    import subprocess
+    no_win = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-ano", "-p", "TCP"],
+            stderr=subprocess.DEVNULL,
+            creationflags=no_win,
+            timeout=5,
+        ).decode("utf-8", errors="replace")
+        pids = set()
+        needle = f":{port}"
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[1].endswith(needle) and parts[3].upper() == "LISTENING":
+                if parts[4].isdigit():
+                    pids.add(int(parts[4]))
+        killed_any = False
+        for pid in pids:
+            tl = subprocess.check_output(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                stderr=subprocess.DEVNULL,
+                creationflags=no_win,
+                timeout=5,
+            ).decode("utf-8", errors="replace").lower()
+            if "llama-server.exe" in tl:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=no_win,
+                    timeout=5,
+                )
+                killed_any = True
+        return killed_any
+    except Exception:
+        return False
+
+
+def ensure_local_llama_server(wait: bool = False, max_wait_sec: float = 75.0) -> bool:
+    """
+    Ensures the local llama.cpp Vulkan server is running on 127.0.0.1:18080 with >= 16K unified context.
+    Atomic under _LLAMA_LOCK: checks health + n_ctx, restarts stale <16K servers cleanly without
+    tripping _LLAMA_STOPPING, and launches with 16K unified KV cache (-np 2 --kv-unified -fa off).
+    """
+    global _LLAMA_SERVER_PROC, _LLAMA_STOPPING
+    import subprocess
+    import time
+    from meeting_copilot.config import DATA_DIR
+
+    server_exe, model_path = _find_llama_server_and_model()
+    if not server_exe or not model_path:
+        return False
+
+    proc = None
+    touch_local_llama_activity()
+    with _LLAMA_LOCK:
+        _LLAMA_STOPPING = False
+        _ensure_idle_watchdog_locked()
+        if _is_llama_server_healthy(timeout=0.5):
+            cur_ctx = _get_running_llama_n_ctx(timeout=0.8)
+            if cur_ctx == 0 or cur_ctx >= _TARGET_LLAMA_CTX:
+                touch_local_llama_activity()
+                return True
+            print(f"[LLM] Running llama-server n_ctx={cur_ctx} < {_TARGET_LLAMA_CTX}, restarting with 16K unified KV...")
+            if _LLAMA_SERVER_PROC is not None and _LLAMA_SERVER_PROC.poll() is None:
+                _terminate_managed_llama_locked()
+            else:
+                if not _terminate_external_llama_on_port(_LLAMA_SERVER_PORT):
+                    # Cannot terminate external server; gracefully degrade to using it
+                    return True
+            t_wait_stop = time.time()
+            while (time.time() - t_wait_stop) < 3.0 and _is_llama_server_healthy(timeout=0.3):
+                time.sleep(0.25)
+
+        if _LLAMA_STOPPING:
+            return False
+        if _LLAMA_SERVER_PROC is None or _LLAMA_SERVER_PROC.poll() is not None:
+            no_win = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+            log_file = None
+            try:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                log_file = open(DATA_DIR / "llama_server.log", "a", encoding="utf-8", errors="replace")
+            except Exception:
+                log_file = None
+            try:
+                _LLAMA_SERVER_PROC = subprocess.Popen(
+                    [
+                        str(server_exe),
+                        "-m", str(model_path),
+                        "--host", "127.0.0.1",
+                        "--port", str(_LLAMA_SERVER_PORT),
+                        "-ngl", "99",
+                        "-c", "16384",
+                        "-np", "2",
+                        "--kv-unified",
+                        "-fa", "off",
+                        "--reasoning-budget", "0",
+                    ],
+                    cwd=str(server_exe.parent),
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_file if log_file is not None else subprocess.DEVNULL,
+                    creationflags=no_win,
+                )
+                _assign_job_kill_on_close(_LLAMA_SERVER_PROC.pid)
+            except Exception as e:
+                print(f"[LLM] Failed to start llama-server: {e}")
+                return False
+            finally:
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except Exception:
+                        pass
+        proc = _LLAMA_SERVER_PROC
+
+    if not wait:
+        return True
+
+    t0 = time.time()
+    while (time.time() - t0) < max_wait_sec:
+        if _LLAMA_STOPPING:
+            return False
+        if proc is not None and proc.poll() is not None:
+            return False
+        if _is_llama_server_healthy(timeout=0.8):
+            return True
+        time.sleep(0.8)
+    return False
+
+
+def stop_local_llama_server() -> None:
+    """Stops the managed llama-server.exe child process cleanly on application exit."""
+    global _LLAMA_STOPPING
+    with _LLAMA_LOCK:
+        _LLAMA_STOPPING = True
+        _terminate_managed_llama_locked()
+
+
+atexit.register(stop_local_llama_server)
+
+
+def has_meaningful_meeting_content(
+    clean_segs: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+) -> bool:
+    """
+    Returns True only if the session contains enough actual speech or slide text
+    to justify generating meeting minutes (prevents hallucinating minutes on empty/noise runs).
+    """
+    speech_chars = sum(len(_norm(str(s.get("text", "")))) for s in (clean_segs or []))
+    slide_chars = sum(len(_norm(str(sl.get("ocr_text", "")))) for sl in (slides or []))
+    return speech_chars >= 12 or slide_chars >= 25
+
+
+def _truncate_budget(text: str, max_chars: int) -> str:
+    """Caps long transcript/OCR blocks to keep prompts well inside the active context window."""
+    if len(text) <= max_chars:
+        return text
+    head = int(max_chars * 0.7)
+    tail = max_chars - head - 32
+    return text[:head] + "\n... [中间部分过长已省略] ...\n" + text[-max(0, tail):]
+
+
+def _is_refusal_no_valid_content(md: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", (md or "")).strip()
+    return cleaned == "NO_VALID_CONTENT" or (len(cleaned) < 120 and "NO_VALID_CONTENT" in cleaned)
+
+
+MINUTES_TEMPLATES: Dict[str, Dict[str, str]] = {
+    "general": {
+        "id": "general",
+        "label_zh": "通用标准纪要",
+        "label_en": "General Standard",
+        "prompt_zh": (
+            "请将下方会议转写与板书 OCR 提炼为精炼、高密度的结构化中文会议纪要（结论先行，严禁废话与流水账复述）：\n"
+            "1. 第一行：`# 会议主旨标题`（≤18字）\n"
+            "2. **## 会议核心速览**：2~3 句话概括背景、核心内容与结论。\n"
+            "3. **## 核心议题与结论**：按 1~4 个议题归纳（`### 议题一：...`），每议题 2~4 条精炼要点（关键论点/数据/时间锚点如 `[01:23]` + **【结论】**）。\n"
+            "4. **## 待办事项**：Markdown 表格 `| 待办任务 | 责任人 | 优先级 | 状态 |`（无明确派发待办则用一句话说明“暂无明确派发待办”，勿硬凑）。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the meeting transcript and slide OCR below into concise, structured English meeting minutes (conclusion-first):\n"
+            "1. First line: `# Meeting Title` (<= 10 words)\n"
+            "2. **## Executive Summary**: 2-3 sentences covering context, core discussion, and key outcome.\n"
+            "3. **## Key Topics & Decisions**: Group into 1-4 topics (`### Topic 1: ...`), each with 2-4 sharp bullets (key points/data/time anchors like `[01:23]` + **[Decision]**).\n"
+            "4. **## Action Items**: Markdown table `| Task | Owner | Priority | Status |` (if no explicit tasks were assigned, write one line: \"No explicit action items assigned.\").{speaker_sec}"
+        ),
+    },
+    "weekly": {
+        "id": "weekly",
+        "label_zh": "项目周会",
+        "label_en": "Weekly Sync",
+        "prompt_zh": (
+            "请按「项目周会」标准提炼下方会议内容（结论与进度优先，保留具体指标与时间锚点如 `[01:23]`）：\n"
+            "1. 第一行：`# 项目周会主旨标题`（≤18字）\n"
+            "2. **## 本周进展与核心产出**：分点列出已完成里程碑、关键数据与交付物。\n"
+            "3. **## 风险阻塞与跨组协调**：列出当前卡点、风险等级、影响范围及应对结论（无则写“暂无明显阻塞”）。\n"
+            "4. **## 下周计划与待办跟踪**：Markdown 表格 `| 待办任务 | 责任人 | 截止时间/优先级 | 状态 |`。\n"
+            "5. **## 关键决策记录**：列出本次周会确认的排期、资源或方案调整。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the meeting below as a **Weekly Project Sync** report (preserve metrics and `[MM:SS]` anchors):\n"
+            "1. First line: `# Weekly Sync Title` (<= 10 words)\n"
+            "2. **## Progress & Key Deliverables**: Bulleted completed milestones and metrics.\n"
+            "3. **## Risks, Blockers & Dependencies**: Current blockers, impact, and mitigation decisions.\n"
+            "4. **## Next Week Plan & Action Items**: Markdown table `| Task | Owner | Priority/DDL | Status |`.\n"
+            "5. **## Key Decisions**: Confirmed schedule, scope, or resource decisions.{speaker_sec}"
+        ),
+    },
+    "client": {
+        "id": "client",
+        "label_zh": "客户商务洽谈",
+        "label_en": "Client / Sales Call",
+        "prompt_zh": (
+            "请按「客户商务洽谈」标准提炼下方会议内容（聚焦客户诉求、报价/商务条款与推进节点，保留时间锚点如 `[01:23]`）：\n"
+            "1. 第一行：`# 客户沟通主旨标题`（≤18字）\n"
+            "2. **## 客户背景与核心诉求**：概括客户痛点、目标场景与核心关切。\n"
+            "3. **## 方案演示与商务要点**：提炼我方方案响应、客户反馈、价格/合同/排期关注点及共识。\n"
+            "4. **## 异议与待确认事项**：列出客户顾虑、竞争对比或需内部评估的问题。\n"
+            "5. **## 下一步推进计划 (Next Steps)**：Markdown 表格 `| 跟进事项 | 责任人 | 目标时间 | 状态 |`。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the meeting below as a **Client / Business Call** summary (preserve `[MM:SS]` anchors):\n"
+            "1. First line: `# Client Call Title` (<= 10 words)\n"
+            "2. **## Client Needs & Pain Points**: Core requirements, use cases, and priorities.\n"
+            "3. **## Solution & Commercial Highlights**: Proposed solution, client feedback, pricing/timeline agreements.\n"
+            "4. **## Objections & Open Questions**: Concerns, risks, or items needing follow-up verification.\n"
+            "5. **## Next Steps**: Markdown table `| Follow-up Action | Owner | Target Date | Status |`.{speaker_sec}"
+        ),
+    },
+    "tech_review": {
+        "id": "tech_review",
+        "label_zh": "产研技术评审",
+        "label_en": "Tech / Design Review",
+        "prompt_zh": (
+            "请按「产研技术评审」标准提炼下方会议内容（保留架构术语、接口/性能数据与时间锚点如 `[01:23]`）：\n"
+            "1. 第一行：`# 技术评审主旨标题`（≤18字）\n"
+            "2. **## 评审背景与目标**：简述本次评审的需求/架构范围与核心目标。\n"
+            "3. **## 技术方案与核心讨论**：按模块/议题归纳设计方案、方案对比、性能/兼容性/安全讨论与 **【评审结论】**。\n"
+            "4. **## 遗留风险与技术债**：列出待压测、待验证或需降级兜底的技术风险。\n"
+            "5. **## 研发改造与联调待办**：Markdown 表格 `| 改造项 | 责任人 | 优先级 | 状态 |`。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the meeting below as an **Engineering / Technical Review** (preserve exact terms, metrics, and `[MM:SS]` anchors):\n"
+            "1. First line: `# Tech Review Title` (<= 10 words)\n"
+            "2. **## Scope & Objectives**: Problem statement and review goals.\n"
+            "3. **## Architecture & Technical Discussions**: Key design trade-offs, benchmarks, edge cases, and **[Review Decisions]**.\n"
+            "4. **## Technical Risks & Fallbacks**: Open risks, compatibility concerns, or verification items.\n"
+            "5. **## Engineering Action Items**: Markdown table `| Task | Owner | Priority | Status |`.{speaker_sec}"
+        ),
+    },
+    "executive": {
+        "id": "executive",
+        "label_zh": "高层极简决策",
+        "label_en": "Executive Brief",
+        "prompt_zh": (
+            "请按「高层极简决策」风格输出超精炼中文纪要（全文严格控制在 300 字以内，直击结论，零废话）：\n"
+            "1. 第一行：`# 决策主旨标题`（≤15字）\n"
+            "2. **## 一句话结论**：1~2 句话给出核心定论。\n"
+            "3. **## 关键决策**：最多 3~5 条短句（每条 ≤30 字，附时间锚点如 `[01:23]`）。\n"
+            "4. **## 核心待办**：Markdown 表格 `| 待办任务 | 责任人 | 优先级 | 状态 |`（最多 4 行，无则一句话说明）。"
+        ),
+        "prompt_en": (
+            "Output an **Ultra-Concise Executive Brief** (strictly <= 200 words, zero fluff):\n"
+            "1. First line: `# Executive Brief Title` (<= 8 words)\n"
+            "2. **## Bottom Line**: 1-2 sentences stating the core outcome.\n"
+            "3. **## Key Decisions**: 3-5 crisp bullets with `[MM:SS]` anchors.\n"
+            "4. **## Top Action Items**: Markdown table `| Task | Owner | Priority | Status |` (max 4 rows)."
+        ),
+    },
+}
+
+
+def get_minutes_template_options(en_mode: bool = False) -> List[Tuple[str, str]]:
+    """Returns ordered (template_id, localized_label) pairs for UI selectors."""
+    key = "label_en" if en_mode else "label_zh"
+    return [(tid, meta[key]) for tid, meta in MINUTES_TEMPLATES.items()]
+
+
+def _split_transcript_chunks(raw_transcript: str, chunk_chars: int = 6000, overlap_lines: int = 2) -> List[str]:
+    """Splits a long transcript on line boundaries into ~chunk_chars blocks with overlap_lines overlap."""
+    lines = raw_transcript.splitlines()
+    if not lines:
+        return []
+    chunks: List[str] = []
+    start = 0
+    n = len(lines)
+    while start < n:
+        cur_lines: List[str] = []
+        cur_len = 0
+        idx = start
+        while idx < n:
+            ln = lines[idx]
+            if cur_lines and (cur_len + len(ln) + 1) > chunk_chars:
+                break
+            cur_lines.append(ln)
+            cur_len += len(ln) + 1
+            idx += 1
+        chunks.append("\n".join(cur_lines))
+        if idx >= n:
+            break
+        start = max(start + 1, idx - overlap_lines)
+    return chunks
+
+
+def _call_local_llama_chat(
+    system_content: str,
+    user_content: str,
+    max_tokens: int = 1200,
+    temperature: float = 0.2,
+    timeout: float = 180.0,
+) -> Optional[str]:
+    global _LLAMA_ACTIVE_REQUESTS
+    import urllib.request
+    import json
+    payload = json.dumps({
+        "messages": [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with llama_request_guard():
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            md = str(res["choices"][0]["message"]["content"]).strip()
+            return re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
+
+
+def _try_local_llm_minutes(
+    clean_segs: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    started_at: str,
+    duration_str: str,
+    language: Optional[str] = None,
+    template_id: str = "general",
+) -> Optional[str]:
+    """
+    Queries the built-in llama.cpp Vulkan server (16K unified ctx, with Map-Reduce for >14K-char meetings)
+    or local Ollama to synthesize executive-ready Markdown meeting minutes.
+    """
+    if not has_meaningful_meeting_content(clean_segs, slides):
+        return None
+    import urllib.request
+    import json
+    from meeting_copilot.i18n import get_language
+
+    lang_code = str(language or get_language() or "zh").strip().lower()
+    is_en_mode = lang_code.startswith("en")
+    tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
+    tpl = MINUTES_TEMPLATES[tpl_id]
+
+    raw_transcript = "\n".join(
+        f"[{fmt_ts(g['start'])}] {g['speaker']}：{g['text']}"
+        + (f" ({'English translation: ' if is_en_mode else '中文翻译：'}{g['translation']})" if g.get("translation") else "")
+        for g in clean_segs
+    ) or ("(No speech recorded)" if is_en_mode else "（无语音发言）")
+    raw_slides = "\n\n".join(
+        f"--- Slide {sl.get('slide_index')} ({fmt_ts(float(sl.get('timestamp_sec') or 0))}) ---\n{sl.get('ocr_text', '')}"
+        if is_en_mode
+        else f"--- 第 {sl.get('slide_index')} 页（{fmt_ts(float(sl.get('timestamp_sec') or 0))}）---\n{sl.get('ocr_text', '')}"
+        for sl in (slides or [])[:30]
+    ) or ("(No slides/whiteboard)" if is_en_mode else "（无板书/PPT）")
+
+    slides_txt = _truncate_budget(raw_slides, 4000)
+    unique_speakers = {str(g.get("speaker") or "发言人 1") for g in clean_segs}
+    multi_speaker = len(unique_speakers) >= 2
+
+    if is_en_mode:
+        speaker_sec = (
+            "\n5. **## Speaker Perspectives**: 1 concise sentence per speaker summarizing their key stance."
+            if (multi_speaker and tpl_id != "executive")
+            else ""
+        )
+        system_content = (
+            "You are a senior executive meeting secretary. Output concise, high-density structured English meeting minutes. "
+            "Be direct, avoid filler or verbatim repetition, and never fabricate facts."
+        )
+        tpl_body = tpl["prompt_en"].format(speaker_sec=speaker_sec)
+    else:
+        speaker_sec = (
+            "\n5. **## 各方观点**：每位主要发言人 1 句话概括核心立场。"
+            if (multi_speaker and tpl_id != "executive")
+            else ""
+        )
+        system_content = "你是资深会议纪要专家，擅长输出精炼、高密度的结构化中文纪要。言简意赅，禁止废话、禁止流水账、绝不编造事实。"
+        tpl_body = tpl["prompt_zh"].format(speaker_sec=speaker_sec)
+
+    def _build_final_prompt(body_text: str, tag_name: str = "TRANSCRIPT") -> str:
+        if is_en_mode:
+            return (
+                f"{tpl_body}\n\n"
+                f"Time: {started_at}  Duration: {duration_str}\n"
+                f"<{tag_name}>\n{body_text}\n</{tag_name}>\n"
+                f"<SLIDES>\n{slides_txt}\n</SLIDES>\n"
+            )
+        return (
+            f"{tpl_body}\n\n"
+            f"时间：{started_at}　时长：{duration_str}\n"
+            f"<{tag_name}>\n{body_text}\n</{tag_name}>\n"
+            f"<SLIDES>\n{slides_txt}\n</SLIDES>\n"
+        )
+
+    # Adaptive output token budget (600..1800; tighter for executive brief)
+    if tpl_id == "executive":
+        target_max_tokens = 600
+    elif len(raw_transcript) < 1200:
+        target_max_tokens = 680
+    elif len(raw_transcript) < 5000:
+        target_max_tokens = 1100
+    else:
+        target_max_tokens = 1800
+
+    # Always prepare a fallback prompt so Ollama fallback never hits UnboundLocalError
+    direct_transcript_txt = _truncate_budget(raw_transcript, 14000)
+    user_prompt = _build_final_prompt(direct_transcript_txt, "TRANSCRIPT")
+
+    # 1. Preferred: Built-in llama.cpp Vulkan server (16K unified ctx)
+    if ensure_local_llama_server(wait=True, max_wait_sec=90.0):
+        try:
+            if len(raw_transcript) <= 14000:
+                md = _call_local_llama_chat(
+                    system_content,
+                    user_prompt,
+                    max_tokens=target_max_tokens,
+                    temperature=0.2,
+                    timeout=180.0,
+                )
+                if md and _is_refusal_no_valid_content(md):
+                    return None
+                if md and len(md) >= 20:
+                    return md
+            else:
+                # Two-stage Map-Reduce for long meetings (> 14,000 chars)
+                chunks = _split_transcript_chunks(raw_transcript, chunk_chars=6000, overlap_lines=2)
+                map_notes: List[str] = []
+                for ci, ch in enumerate(chunks, 1):
+                    if is_en_mode:
+                        map_prompt = (
+                            f"Extract ALL substantive topics, decisions, exact metrics/numbers, `[MM:SS]` time anchors, "
+                            f"speaker stances, and action items from Segment {ci}/{len(chunks)} below. "
+                            f"If this segment contains ONLY trivial small-talk/chitchat with zero business value, reply exactly `NO_VALID_CONTENT`.\n\n"
+                            f"<SEGMENT_{ci}>\n{ch}\n</SEGMENT_{ci}>"
+                        )
+                    else:
+                        map_prompt = (
+                            f"请从下方会议第 {ci}/{len(chunks)} 段转写中，完整提取所有实质性议题、明确决策、关键数据指标、发言人立场、`[MM:SS]` 时间锚点与待办事项（严禁遗漏任何决策或待办）。"
+                            f"若本段纯属无实质意义的闲聊/寒暄，仅输出 `NO_VALID_CONTENT`。\n\n"
+                            f"<SEGMENT_{ci}>\n{ch}\n</SEGMENT_{ci}>"
+                        )
+                    note = _call_local_llama_chat(
+                        system_content,
+                        map_prompt,
+                        max_tokens=900,
+                        temperature=0.15,
+                        timeout=180.0,
+                    )
+                    if not note or _is_refusal_no_valid_content(note):
+                        continue
+                    map_notes.append(f"### Part {ci}\n{note}")
+
+                if not map_notes:
+                    return None
+
+                merged_notes = _truncate_budget("\n\n".join(map_notes), 14000)
+                reduce_prompt = _build_final_prompt(merged_notes, "SEGMENT_SUMMARIES")
+                user_prompt = reduce_prompt
+                md = _call_local_llama_chat(
+                    system_content,
+                    reduce_prompt,
+                    max_tokens=target_max_tokens,
+                    temperature=0.2,
+                    timeout=180.0,
+                )
+                if md and _is_refusal_no_valid_content(md):
+                    return None
+                if md and len(md) >= 20:
+                    return md
+        except Exception as e:
+            print(f"[LLM] llama-server inference error: {e}")
+
+    # 2. Fallback: Local Ollama server (http://127.0.0.1:11434) if installed
+    try:
+        req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=0.35) as resp:
+            tags_data = json.loads(resp.read().decode("utf-8"))
+            models = [m.get("name") for m in tags_data.get("models", []) if m.get("name")]
+        if models:
+            chosen_model = models[0]
+            for pref in ("qwen", "llama", "deepseek", "gemma"):
+                matched = next((m for m in models if pref in m.lower()), None)
+                if matched:
+                    chosen_model = matched
+                    break
+            payload = json.dumps({
+                "model": chosen_model,
+                "prompt": user_prompt,
+                "stream": False,
+            }).encode("utf-8")
+            gen_req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(gen_req, timeout=90.0) as gen_resp:
+                result = json.loads(gen_resp.read().decode("utf-8"))
+                md = str(result.get("response", "")).strip()
+                md = re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
+                if _is_refusal_no_valid_content(md):
+                    return None
+                if md and len(md) >= 20:
+                    return md
+    except Exception:
+        pass
+    return None
+
+
+def auto_generate_and_save_minutes(
+    session_dir: Path,
+    session_id: str,
+    started_at: str,
+    duration_str: str,
+    transcripts: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    slides_pdf_path: Optional[str] = None,
+    language: Optional[str] = None,
+    template_id: str = "general",
+) -> Optional[Path]:
+    """
+    Automatically generates and saves ai_minutes.md right when recording ends,
+    ONLY if the session actually has meaningful speech or slide content.
+    If there is no meaningful content, removes any stale ai_minutes.md and returns None.
+    """
+    import json
+    import time
+    clean_segs = clean_transcripts(transcripts)
+    out_file = session_dir / AI_MINUTES_FILENAME
+
+    # Do NOT generate fake minutes when there is no meaningful input!
+    if not has_meaningful_meeting_content(clean_segs, slides):
+        if out_file.exists():
+            try:
+                out_file.unlink()
+            except Exception:
+                pass
+        return None
+
+    # 1. Smart Title Inference
+    title = _infer_smart_title(clean_segs, slides, started_at)
+
+    tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
+    # Try local LLM first
+    llm_md = _try_local_llm_minutes(clean_segs, slides, started_at, duration_str, language=language, template_id=tpl_id)
+    if llm_md:
+        for line in llm_md.splitlines():
+            if line.startswith("# "):
+                title = line[2:].strip()[:36]
+                break
+        md_content = llm_md
+    else:
+        # 2. Speakers breakdown
+        spk_counts: Dict[str, int] = {}
+        total_chars = 0
+        for seg in clean_segs:
+            s = str(seg.get("speaker", "发言人 1"))
+            t = str(seg.get("text", ""))
+            spk_counts[s] = spk_counts.get(s, 0) + len(t)
+            total_chars += len(t)
+
+        speaker_list = []
+        for s, c in sorted(spk_counts.items(), key=lambda x: x[1], reverse=True):
+            pct = (c / total_chars * 100) if total_chars else 0
+            speaker_list.append(f"- **{s}**（发言字数占比约 {pct:.0f}%）")
+
+        # 3. Discussion Points
+        discussion_points = []
+        for seg in clean_segs:
+            spk = seg.get("speaker", "发言人")
+            txt = seg.get("text", "")
+            if len(txt) > 4:
+                discussion_points.append(f"- **{spk}**：{txt}")
+
+        # 4. Action items (only if explicitly mentioned!)
+        action_keywords = ("需要", "待办", "安排", "负责", "完成", "跟进", "计划", "测试", "优化", "修改", "确认", "下一步", "演示")
+        actions = []
+        for seg in clean_segs:
+            txt = str(seg.get("text", "")).strip()
+            spk = str(seg.get("speaker", "发言人 1"))
+            if any(k in txt for k in action_keywords):
+                actions.append((spk, txt))
+
+        if actions:
+            action_rows = [
+                "| 序号 | 待办事项 / 跟进内容 | 责任人 | 状态 |",
+                "| :---: | :--- | :---: | :---: |",
+            ]
+            for idx, (spk, act) in enumerate(actions[:6], 1):
+                action_rows.append(f"| {idx} | {act[:60]} | {spk} | 进行中 |")
+            action_section = "\n".join(action_rows)
+        else:
+            action_section = "- 本场会议暂无明确待办事项。"
+
+        # 5. Slide OCR excerpts
+        slide_excerpts = []
+        for sl in (slides or [])[:8]:
+            idx = sl.get("slide_index", 1)
+            ts = float(sl.get("timestamp_sec") or 0)
+            mins, secs = int(ts // 60), int(ts % 60)
+            ocr = str(sl.get("ocr_text", "")).replace("\n", "  ").strip()
+            if ocr:
+                slide_excerpts.append(f"- **第 {idx} 页 (`{mins:02d}:{secs:02d}`)**：{ocr[:100]}")
+
+        md_content = f"""# {title}
+
+## 一、 会议概述
+* **会议主题**：{title}
+* **会议时间**：{started_at}（历时 {duration_str}）
+* **参会人员**：
+{chr(10).join(speaker_list) if speaker_list else "- 参会人"}
+
+---
+
+## 二、 核心议题与发言要点
+{chr(10).join(discussion_points[:8]) if discussion_points else "- 详见下方板书或逐字稿记录。"}
+
+---
+
+## 三、 待办事项 (Action Items)
+{action_section}
+"""
+        if slide_excerpts:
+            md_content += f"""
+---
+
+## 四、 现场板书与演示重点 (共 {len(slides)} 页)
+{chr(10).join(slide_excerpts)}
+"""
+
+    from meeting_copilot.config import DATA_DIR, _atomic_write_text, update_history_item
+
+    out_file = session_dir / AI_MINUTES_FILENAME
+    _atomic_write_text(out_file, md_content)
+    try:
+        if session_id:
+            update_history_item(session_id, lambda old: {**old, "template_id": tpl_id})
+    except Exception:
+        pass
+
+    # Also write a finalized session event so Antigravity or plugins can pick it up
+    try:
+        event_file = DATA_DIR / "session_finalized.json"
+        _atomic_write_text(
+            event_file,
+            json.dumps({
+                "session_id": session_id,
+                "title": title,
+                "started_at": started_at,
+                "duration": duration_str,
+                "minutes_path": str(out_file.resolve()),
+                "slides_pdf_path": slides_pdf_path,
+                "slides_count": len(slides or []),
+                "transcripts_count": len(clean_segs),
+                "timestamp": time.time(),
+            }, ensure_ascii=False, indent=2),
+        )
+    except Exception:
+        pass
+
+    return out_file
+
+
+def _extract_smart_summary(
+    transcripts: List[Dict[str, object]], slides: List[Dict[str, object]]
+) -> Dict[str, object]:
+    """
+    Extracts structured summary points, decisions, and action items from actual speech & OCR,
+    aligned with Feishu Minutes and DingTalk AI Listen & Record design patterns.
+    """
+    clean_segs = [s for s in (transcripts or []) if str(s.get("text", "")).strip()]
+    ocr_blocks = [
+        str(sl.get("ocr_text", "")).strip()
+        for sl in (slides or [])
+        if str(sl.get("ocr_text", "")).strip()
+    ]
+
+    # 1. Filter filler words / short greeting noises
+    filler_set = {"好的", "对", "嗯", "喂", "啊", "收到", "是吧", "那个", "就是说"}
+    meaningful_segs = [
+        s for s in clean_segs
+        if str(s.get("text", "")).strip() not in filler_set and len(str(s.get("text", "")).strip()) >= 2
+    ]
+
+    # 2. Executive Summary Highlights (high-density sentences with timestamp & speaker)
+    highlights: List[str] = []
+    if meaningful_segs:
+        # Pick substantive sentences (longer sentences usually convey core proposals)
+        top_sentences = sorted(
+            meaningful_segs[:16], key=lambda s: len(str(s.get("text", ""))), reverse=True
+        )
+        for s in top_sentences[:5]:
+            t = str(s.get("text", "")).strip()
+            spk = str(s.get("speaker", "发言人"))
+            ts = fmt_ts(float(s.get("start") or 0))
+            highlights.append(f"[{ts}] {spk}：{t}")
+    if ocr_blocks:
+        for b in ocr_blocks[:2]:
+            clean_b = b.replace("\n", " ；")
+            highlights.append(f"【板书/演示要点】{clean_b[:80]}")
+
+    if not highlights:
+        highlights = ["本次录制期间未检测到有效语音发言或演示文档内容。"]
+
+    # 3. Action Items extraction (Verb phrases + modal verbs)
+    action_keywords = (
+        "需要", "待办", "安排", "负责", "完成", "跟进", "计划",
+        "测试", "优化", "修改", "确认", "下一步", "梳理", "上线", "排期", "落实",
+    )
+    actions: List[Dict[str, str]] = []
+    seen_tasks = set()
+    for seg in clean_segs:
+        txt = str(seg.get("text", "")).strip()
+        spk = str(seg.get("speaker", "发言人 1"))
+        # Skip agenda openings
+        if any(p in txt for p in ("开会讨论", "今天讨论", "本场会议", "讨论一下", "开个会")):
+            continue
+        if any(k in txt for k in action_keywords):
+            clean_task = txt
+            # Extract actionable phrase cleanly
+            m = re.search(r"(?:负责|需要|安排|计划|跟进|下一步|梳理|确认|落实)\s*(.*)", txt)
+            if m and len(m.group(1)) >= 4:
+                clean_task = m.group(1).lstrip("：:，, ")
+            else:
+                for prefix in ("我觉得", "我们可能", "大概", "然后", "就是", "对，所以", "同意，", "好的，"):
+                    if clean_task.startswith(prefix):
+                        clean_task = clean_task[len(prefix):].lstrip("，, ")
+            if clean_task not in seen_tasks and len(clean_task) >= 4:
+                seen_tasks.add(clean_task)
+                actions.append({
+                    "owner": spk,
+                    "task": clean_task,
+                    "ddl": "待定",
+                    "status": "待跟进",
+                })
+                if len(actions) >= 8:
+                    break
+
+    # 4. Speaker Perspectives
+    speaker_views: Dict[str, List[str]] = {}
+    for seg in meaningful_segs:
+        spk = str(seg.get("speaker", "发言人 1"))
+        txt = str(seg.get("text", "")).strip()
+        speaker_views.setdefault(spk, []).append(txt)
+
+    speaker_summary: List[str] = []
+    for spk, texts in speaker_views.items():
+        substantive = [t for t in texts if len(t) >= 6]
+        if substantive:
+            speaker_summary.append(f"**{spk}**：重点提及「{substantive[0][:40]}」等 {len(texts)} 条研讨内容。")
+
+    return {
+        "highlights": highlights,
+        "actions": actions,
+        "speaker_summary": speaker_summary,
+    }
+
+
+def build_meeting_markdown(
+    session_id: str,
+    title: str,
+    started_at: str,
+    ended_at: str,
+    duration_str: str,
+    transcripts: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    slides_pdf_path: Optional[str] = None,
+) -> str:
+    """
+    Honest meeting record (no fabricated summary / action items).
+    The intelligent summary is written by the connected Agent into ai_minutes.md.
+    """
+    groups = clean_transcripts(transcripts)
+    pdf_name = Path(slides_pdf_path).name if slides_pdf_path else "无"
+
+    slide_lines = []
+    for sl in slides or []:
+        ocr = str(sl.get("ocr_text", "")).replace("\n", " / ").strip()
+        slide_lines.append(
+            f"- **第 {sl.get('slide_index', 1)} 页 · {fmt_ts(float(sl.get('timestamp_sec', 0)))}**：{ocr}"
+        )
+    transcript_lines = [
+        f"**{g['speaker']}** `{fmt_ts(g['start'])}`  \n{g['text']}"
+        + (f"\n> 译：{g['translation']}\n" if g.get("translation") else "\n")
+        for g in groups
+    ]
+
+    return f"""# {title}
+
+> 时间：{started_at} – {ended_at[11:] if len(ended_at) > 11 else ended_at}　·　时长：{duration_str}　·　发言 {len(groups)} 段　·　板书 {len(slides or [])} 页（{pdf_name}）
+
+## 智能纪要
+
+> 由接入的 Agent（如 Antigravity）生成后保存为同目录下的 `{AI_MINUTES_FILENAME}`。
+
+## 现场板书 / PPT
+
+{chr(10).join(slide_lines) if slide_lines else "- 本场未抓拍到板书或演示文档。"}
+
+## 逐字稿
+
+{chr(10).join(transcript_lines) if transcript_lines else "本场未识别到有效语音。"}
+"""
+
+
+def _legacy_build_meeting_markdown(
+    session_id: str,
+    title: str,
+    started_at: str,
+    ended_at: str,
+    duration_str: str,
+    transcripts: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    slides_pdf_path: Optional[str] = None,
+) -> str:
+    """Builds clean, well-formatted Markdown meeting minutes without oversized raw images."""
+    speaker_counts: Dict[str, int] = {}
+    total_words = 0
+    for seg in transcripts:
+        spk = str(seg.get("speaker", "发言人 1"))
+        txt = str(seg.get("text", ""))
+        speaker_counts[spk] = speaker_counts.get(spk, 0) + len(txt)
+        total_words += len(txt)
+
+    speaker_stat_lines = []
+    for spk, count in sorted(speaker_counts.items(), key=lambda x: x[1], reverse=True):
+        ratio = (count / total_words * 100) if total_words > 0 else 0
+        speaker_stat_lines.append(f"- **{spk}**：共发言 {count} 字（占比 {ratio:.1f}%）")
+
+    summary_data = _extract_smart_summary(transcripts, slides)
+    highlight_lines = [f"- {h}" for h in summary_data["highlights"]]
+
+    action_lines = [
+        "| 序号 | 待办事项与跟进内容 | 负责人 | 状态 |",
+        "| :---: | :--- | :---: | :---: |",
+    ]
+    if summary_data["actions"]:
+        for idx, act in enumerate(summary_data["actions"], 1):
+            action_lines.append(f"| {idx} | {act['task']} | {act['owner']} | 待跟进 |")
+    else:
+        action_lines.append("| - | 本次会议暂无明确待办项 | - | - |")
+
+    slide_lines = []
+    if slides:
+        for sl in slides:
+            idx = sl.get("slide_index", 1)
+            ts = float(sl.get("timestamp_sec") or 0)
+            mins, secs = int(ts // 60), int(ts % 60)
+            ocr = str(sl.get("ocr_text", "")).replace("\n", " / ").strip()
+            slide_lines.append(f"- **第 {idx} 页 (`{mins:02d}:{secs:02d}`)**：{ocr}")
+    else:
+        slide_lines.append("- 本场会议未抓拍到板书或演示文档。")
+
+    transcript_lines = []
+    for seg in transcripts:
+        s_sec = float(seg.get("start") or 0)
+        e_sec = float(seg.get("end") or 0)
+        s_m, s_s = int(s_sec // 60), int(s_sec % 60)
+        e_m, e_s = int(e_sec // 60), int(e_sec % 60)
+        spk = seg.get("speaker", "发言人 1")
+        txt = seg.get("text", "")
+        transcript_lines.append(f"- **`[{s_m:02d}:{s_s:02d} - {e_m:02d}:{e_s:02d}]` {spk}**：{txt}")
+
+    pdf_name = Path(slides_pdf_path).name if slides_pdf_path else "无板书文档"
+
+    return f"""# {title}
+
+> **感知与生成引擎**：MeetingSense Copilot × Google Antigravity  
+> **时间**：{started_at} 至 {ended_at}（历时 {duration_str}） | **板书集锦**：`{pdf_name}`
+
+---
+
+## 一、 核心要点摘要
+
+{chr(10).join(highlight_lines)}
+
+---
+
+## 二、 参会人发言统计
+
+{chr(10).join(speaker_stat_lines) if speaker_stat_lines else "- 暂无发言统计"}
+
+---
+
+## 三、 待办事项 (Action Items)
+
+{chr(10).join(action_lines)}
+
+---
+
+## 四、 现场文档与板书摘录
+
+{chr(10).join(slide_lines)}
+
+---
+
+## 五、 逐句语音转写实录
+
+{chr(10).join(transcript_lines) if transcript_lines else "- 暂无语音转写记录。"}
+"""
+
+
+def build_meeting_html(item_data: Dict[str, object]) -> str:
+    """
+    Renders a clean, Quiet Studio style HTML document for HistoryDialog QTextBrowser.
+    Properly sizes circular speaker avatars to 24x24px so they never blow up to full size.
+    """
+    title = html.escape(str(item_data.get("title", "会议纪要")))
+    date = html.escape(str(item_data.get("date", "")))
+    duration = html.escape(str(item_data.get("duration", "0秒")))
+    slides_cnt = int(item_data.get("slides_count") or 0)
+    transcripts: List[Dict[str, object]] = item_data.get("transcripts") or []
+    slides: List[Dict[str, object]] = item_data.get("slides") or []
+
+    # Fallback if loading older history entry that only saved markdown file
+    if not transcripts and item_data.get("minutes_md_path"):
+        md_p = Path(str(item_data["minutes_md_path"]))
+        if md_p.exists():
+            raw_md = md_p.read_text(encoding="utf-8")
+            clean_md = re.sub(r"!\[avatar\]\([^)]+\)\s*", "", raw_md)
+            lines_html = "<br>".join(
+                html.escape(line) for line in clean_md.splitlines() if not line.startswith("# ")
+            )
+            return f"""
+            <div style="font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei UI', sans-serif; color: #1F1D1A; line-height: 1.6;">
+                <h2 style="color: #1F1D1A; margin-bottom: 6px; font-weight: 700;">{title}</h2>
+                <p style="color: #5E5A52; font-size: 12px; margin-top: 0;">{date} &nbsp;·&nbsp; {duration}</p>
+                <hr style="border: none; border-top: 1px solid #E7E3DA; margin: 14px 0;">
+                <div style="font-size: 13px; color: #1F1D1A;">{lines_html}</div>
+            </div>
+            """
+
+    summary_data = _extract_smart_summary(transcripts, slides)
+
+    # Highlights HTML
+    highlights_html = "".join(
+        f'<li style="margin-bottom: 6px; color: #1F1D1A;">{html.escape(str(h))}</li>'
+        for h in summary_data["highlights"]
+    )
+
+    # Actions HTML
+    if summary_data["actions"]:
+        actions_rows = "".join(
+            f"""
+            <tr>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #E7E3DA; color: #007AFF; font-weight: 600; width: 90px;">{html.escape(str(act['owner']))}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #E7E3DA; color: #1F1D1A;">{html.escape(str(act['task']))}</td>
+                <td style="padding: 8px 10px; border-bottom: 1px solid #E7E3DA; color: #2E9E6B; width: 65px; text-align: right; font-weight: 600;">待办</td>
+            </tr>
+            """
+            for act in summary_data["actions"]
+        )
+        actions_html = f'<table width="100%" cellspacing="0" cellpadding="0" style="font-size: 13px;">{actions_rows}</table>'
+    else:
+        actions_html = '<p style="color: #8F8A7F; font-size: 12px; margin: 4px 0;">本场会议暂无明确派发待办。</p>'
+
+    # Speakers Summary HTML (Feishu Style)
+    speakers_html = ""
+    if summary_data.get("speaker_summary"):
+        s_lis = "".join(
+            f'<li style="margin-bottom: 6px; color: #1F1D1A;">{html.escape(s).replace("**", "")}</li>'
+            for s in summary_data["speaker_summary"]
+        )
+        speakers_html = f"""
+        <!-- Section: Speaker Perspectives -->
+        <h3 style="color: #1F1D1A; font-size: 14px; font-weight: 600; margin-bottom: 8px;">各方观点速览</h3>
+        <div style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px;">
+            <ul style="margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6;">
+                {s_lis}
+            </ul>
+        </div>
+        """
+
+    # Slides HTML
+    slides_html = ""
+    if slides:
+        s_cards = []
+        for sl in slides:
+            idx = int(sl.get("slide_index") or 1)
+            ts = float(sl.get("timestamp_sec") or 0)
+            mins, secs = int(ts // 60), int(ts % 60)
+            ocr = html.escape(str(sl.get("ocr_text", ""))).replace("\n", "<br>")
+            img_p = str(sl.get("image_path", ""))
+            img_uri = html.escape(Path(img_p).as_uri()) if img_p and Path(img_p).exists() else ""
+            img_tag = f'<img src="{img_uri}" width="180" height="102" style="border-radius: 6px; border: 1px solid #E7E3DA;">' if img_uri else ""
+            s_cards.append(
+                f"""
+                <table width="100%" cellspacing="0" cellpadding="8" style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 8px; margin-bottom: 8px;">
+                    <tr>
+                        <td width="190" valign="top">{img_tag}</td>
+                        <td valign="top">
+                            <div style="color: #007AFF; font-size: 11px; font-weight: 600; margin-bottom: 4px;">
+                                板书/演示抓拍 #{idx} &nbsp;({mins:02d}:{secs:02d})
+                            </div>
+                            <div style="color: #5E5A52; font-size: 12px; line-height: 1.5;">{ocr}</div>
+                        </td>
+                    </tr>
+                </table>
+                """
+            )
+        slides_html = f"""
+        <h3 style="color: #1F1D1A; font-size: 14px; font-weight: 600; margin-top: 20px; margin-bottom: 8px;">现场板书与演示抓拍 ({len(slides)} 页)</h3>
+        {''.join(s_cards)}
+        """
+
+    # Transcript Timeline HTML
+    if transcripts:
+        t_rows = []
+        for seg in transcripts:
+            s_sec = float(seg.get("start") or 0)
+            s_m, s_s = int(s_sec // 60), int(s_sec % 60)
+            spk = html.escape(str(seg.get("speaker", "发言人 1")))
+            txt = html.escape(str(seg.get("text", "")))
+            av_p = seg.get("avatar_path")
+            av_uri = html.escape(Path(str(av_p)).as_uri()) if av_p and Path(str(av_p)).exists() else ""
+            av_tag = (
+                f'<img src="{av_uri}" width="24" height="24" style="vertical-align: middle; border-radius: 12px;">'
+                if av_uri
+                else '<span style="color: #007AFF; font-weight: bold;">●</span>'
+            )
+            t_rows.append(
+                f"""
+                <tr>
+                    <td width="30" valign="top" style="padding: 8px 4px 8px 0;">{av_tag}</td>
+                    <td valign="top" style="padding: 7px 0; border-bottom: 1px solid #EFECE5;">
+                        <div>
+                            <span style="color: #007AFF; font-size: 12px; font-weight: 600;">{spk}</span>
+                            <span style="color: #8F8A7F; font-size: 11px; margin-left: 8px; font-family: 'Cascadia Mono', Consolas, monospace;">{s_m:02d}:{s_s:02d}</span>
+                        </div>
+                        <div style="color: #1F1D1A; font-size: 13px; margin-top: 3px; line-height: 1.5;">{txt}</div>
+                    </td>
+                </tr>
+                """
+            )
+        transcript_html = f'<table width="100%" cellspacing="0" cellpadding="0">{"".join(t_rows)}</table>'
+    else:
+        transcript_html = '<p style="color: #8F8A7F; font-size: 13px;">本次录制未捕获到清晰语音片段。</p>'
+
+    return f"""
+    <div style="font-family: -apple-system, 'Segoe UI', 'Microsoft YaHei UI', sans-serif; color: #1F1D1A; padding: 4px;">
+        <!-- Header Card -->
+        <div style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+            <div style="color: #007AFF; font-size: 11px; font-weight: 600; letter-spacing: 0.5px;">MEETINGSENSE 智能纪要</div>
+            <h2 style="color: #1F1D1A; font-size: 18px; margin: 6px 0 8px 0; font-weight: 700;">{title}</h2>
+            <div style="color: #5E5A52; font-size: 12px;">
+                {date} &nbsp;&nbsp;|&nbsp;&nbsp; 历时 {duration} &nbsp;&nbsp;|&nbsp;&nbsp; 发言 {len(transcripts)} 句 &nbsp;&nbsp;|&nbsp;&nbsp; 板书 {slides_cnt} 页
+            </div>
+        </div>
+
+        <!-- Section 1: Summary -->
+        <h3 style="color: #1F1D1A; font-size: 14px; font-weight: 600; margin-bottom: 8px;">核心要点提炼</h3>
+        <div style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px;">
+            <ul style="margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.6;">
+                {highlights_html}
+            </ul>
+        </div>
+
+        <!-- Section 2: Action Items -->
+        <h3 style="color: #1F1D1A; font-size: 14px; font-weight: 600; margin-bottom: 8px;">待办与跟进事项</h3>
+        <div style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 8px; padding: 6px 12px; margin-bottom: 16px;">
+            {actions_html}
+        </div>
+
+        {speakers_html}
+
+        {slides_html}
+
+        <!-- Section 3: Dialogue Timeline -->
+        <h3 style="color: #1F1D1A; font-size: 14px; font-weight: 600; margin-top: 20px; margin-bottom: 8px;">对话时间轴实录</h3>
+        <div style="background-color: #FFFFFF; border: 1px solid #E7E3DA; border-radius: 8px; padding: 8px 14px;">
+            {transcript_html}
+        </div>
+    </div>
+    """
+
+
+def build_standalone_meeting_html(item_data: Dict[str, object]) -> str:
+    """
+    Generates a full, standalone, responsive HTML report file ready for browser viewing or printing.
+    """
+    body_content = build_meeting_html(item_data)
+    title = html.escape(str(item_data.get("title", "会议纪要")))
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{title} - MeetingSense 智能会议报告</title>
+<style>
+  body {{
+    margin: 0;
+    padding: 32px 16px;
+    background-color: #F6F4EF;
+    color: #1F1D1A;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .container {{
+    max-width: 860px;
+    margin: 0 auto;
+    background-color: #F6F4EF;
+  }}
+  @media print {{
+    body {{ background: #FFFFFF; padding: 0; }}
+    .container {{ max-width: 100%; }}
+  }}
+</style>
+</head>
+<body>
+<div class="container">
+{body_content}
+<div style="text-align: center; color: #8F8A7F; font-size: 11px; margin-top: 32px; padding: 16px 0;">
+  Generated by MeetingSense Copilot · Quiet Studio
+</div>
+</div>
+</body>
+</html>
+"""

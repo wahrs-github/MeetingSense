@@ -1,0 +1,800 @@
+# -*- coding: utf-8 -*-
+"""
+Apple Dynamic Island Style Desktop Floating Capsule (灵动岛桌面悬浮胶囊)
+- 100% borderless on Windows 11 (removes DWM rectangular border in showEvent)
+- Authentic Apple Voice Memos vector microphone icon
+- Smart inward expansion so the recording capsule is NEVER cut off at screen edge
+- Smooth 20fps waveform animation & one-click Subtitle ('词') / Pause / Stop controls
+"""
+
+import math
+import time
+from PySide6.QtCore import Qt, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QMenu,
+    QWidget,
+)
+from meeting_copilot.ui.win_effects import remove_win11_border
+from meeting_copilot.i18n import get_language, is_english, set_language, tr
+from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G, R, T
+
+C_ACCENT = _LC.accent
+
+_GLASS_FILL = QColor(255, 255, 255, 246)
+_GLASS_LINE = QColor(220, 216, 206, 220)
+_CHIP = QColor(239, 236, 229, 240)
+_CHIP_HOVER = QColor(228, 223, 213, 255)
+
+
+class WelcomeTipPopup(QWidget):
+    """
+    Sleek macOS-style floating banner pointing to the floating orb on startup.
+    Fades in/out gracefully and auto-dismisses after 6 seconds or upon click.
+    """
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(270, 52)
+
+        self._title = "MeetingSense 已就绪"
+        self._subtitle = "点击悬浮球一键开启会议 →"
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def mousePressEvent(self, event):
+        self.hide()
+        self.clicked.emit()
+
+    def show_tip_near(
+        self,
+        x: int,
+        y: int,
+        duration_ms: int = 6000,
+        title: str = "MeetingSense 已就绪",
+        subtitle: str = "点击悬浮球一键开启会议 →",
+    ):
+        self._title = title
+        self._subtitle = subtitle
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        remove_win11_border(self)
+        self.update()
+        self._hide_timer.start(duration_ms)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        painter.setBrush(_GLASS_FILL)
+        painter.setPen(QPen(_GLASS_LINE, 1.0))
+        rect = QRectF(2, 2, self.width() - 4, self.height() - 4)
+        painter.drawRoundedRect(rect, float(R.md), float(R.md))
+
+        painter.setBrush(QColor(G.accent))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QRectF(14, 21, 10, 10))
+
+        painter.setPen(QColor(G.text))
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(
+            QRectF(32, 9, 225, 16),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._title,
+        )
+
+        font.setPixelSize(10)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor(G.text_dim))
+        painter.drawText(
+            QRectF(32, 27, 230, 16),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._subtitle,
+        )
+
+
+class DesktopFloatingBall(QWidget):
+    """
+    Apple Dynamic Island inspired floating orb & recording capsule.
+    """
+    start_requested = Signal()
+    stop_requested = Signal()
+    pause_toggled = Signal()
+    subtitle_toggled = Signal()
+    camera_toggled = Signal()
+    history_requested = Signal()
+    settings_requested = Signal()
+    bookmark_requested = Signal()
+    quit_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._allow_close = False
+        self._audio_monitoring = False
+        self._silent_sec = 0
+        self._silence_warning = False
+        self._bookmark_flash_ticks = 0
+        self._silence_pill = QLabel()
+        self._silence_pill.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self._silence_pill.setStyleSheet(
+            f"background:#FFF8E6; color:#B45309; border:1px solid #F59E0B; border-radius:10px;"
+            f" padding:4px 10px; font-family:{FONT_UI}; font-size:11.5px; font-weight:600;"
+        )
+        self._silence_pill.hide()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.state = "idle"  # "idle", "recording", "paused", "finalizing"
+        self.elapsed_sec = 0
+        self.subtitles_visible = True
+
+        self.current_volume = 0.0
+        self._target_volume = 0.0
+
+        self._drag_pos = QPoint()
+        self.is_dragging = False
+        self._hover_zone = None  # "sub", "pause", "stop", or None
+        self._is_hovered = False
+        self.setMouseTracking(True)
+
+        self.anim_timer = QTimer(self)
+        self.anim_timer.timeout.connect(self._on_anim_tick)
+
+        self.sec_timer = QTimer(self)
+        self.sec_timer.timeout.connect(self._on_sec_tick)
+
+        self._pulse_ticks = 0
+        self.pulse_timer = QTimer(self)
+        self.pulse_timer.timeout.connect(self._on_pulse_tick)
+
+        self.welcome_tip = WelcomeTipPopup()
+        self.welcome_tip.clicked.connect(self._on_tip_clicked)
+        self._tip_mode = "start"
+
+        self._setup_initial_geometry()
+
+    def _on_tip_clicked(self):
+        if self._tip_mode == "subtitle":
+            self.subtitle_toggled.emit()
+        elif self.state == "idle":
+            self.start_requested.emit()
+
+    def _current_screen(self):
+        return (
+            QGuiApplication.screenAt(self.frameGeometry().center())
+            or self.screen()
+            or QApplication.primaryScreen()
+        )
+
+    def show_welcome_tip(self):
+        """Displays the stylish floating banner pointing to the orb."""
+        self._tip_mode = "start"
+        screen = self._current_screen()
+        geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        tip_x = max(geom.x() + 10, self.x() - 280)
+        tip_y = max(geom.y() + 10, min(self.y() - 2, geom.y() + geom.height() - 62))
+        self.welcome_tip.show_tip_near(
+            tip_x,
+            tip_y,
+            duration_ms=6000,
+            title="MeetingSense Ready" if is_english() else "MeetingSense 已就绪",
+            subtitle="Click orb to start meeting →" if is_english() else "点击悬浮球一键开启会议 →",
+        )
+
+    def show_subtitle_closed_tip(self):
+        """Prompts user how to re-open the subtitle bar when they close it."""
+        self._tip_mode = "subtitle"
+        screen = self._current_screen()
+        geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        tip_x = max(geom.x() + 10, self.x() - 280)
+        tip_y = max(geom.y() + 10, min(self.y() - 4, geom.y() + geom.height() - 62))
+        self.welcome_tip.show_tip_near(
+            tip_x,
+            tip_y,
+            duration_ms=4200,
+            title="Live Captions Hidden" if is_english() else "实时字幕已隐藏",
+            subtitle="Click caption button or right-click to reopen →" if is_english() else "点击胶囊上「词」按钮或右键即可重新打开 →",
+        )
+
+    def set_subtitles_visible(self, visible: bool):
+        if self.subtitles_visible != visible:
+            self.subtitles_visible = bool(visible)
+            self.update()
+
+    def pulse(self, duration_ms: int = 3000):
+        """Breathing blue glow ring around the idle orb for a few seconds."""
+        self._pulse_ticks = max(1, duration_ms // 40)
+        self.pulse_timer.start(40)
+
+    def _on_pulse_tick(self):
+        self._pulse_ticks -= 1
+        if self._pulse_ticks <= 0:
+            self.pulse_timer.stop()
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        remove_win11_border(self)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if getattr(self, "_silence_warning", False):
+            self._position_silence_pill()
+
+    def _setup_initial_geometry(self):
+        self.relocate_to_default_position()
+
+    def relocate_to_default_position(self):
+        """Emergency recovery: brings floating ball back to primary screen visible right margin."""
+        screen = QApplication.primaryScreen()
+        w = 56 if self.state == "idle" else (178 if self.state == "finalizing" else 262)
+        h = 56 if self.state == "idle" else 46
+        self.resize(w, h)
+        if screen:
+            geom = screen.availableGeometry()
+            self.move(geom.x() + geom.width() - w - 18, geom.y() + (geom.height() // 2) - 80)
+        else:
+            self.move(1200, 400)
+        self.show()
+        self.raise_()
+        self.pulse(3000)
+
+    def set_audio_monitoring(self, enabled: bool):
+        self._audio_monitoring = bool(enabled)
+        self._silent_sec = 0
+        self.set_silence_warning(False)
+
+    def set_silence_warning(self, active: bool):
+        active = bool(active)
+        if self._silence_warning == active:
+            if active:
+                self._position_silence_pill()
+            return
+        self._silence_warning = active
+        if active and self.state == "recording":
+            self._silence_pill.setText(
+                "⚠ No audio — check mic" if is_english() else "⚠ 未检测到声音，请检查麦克风"
+            )
+            self._silence_pill.adjustSize()
+            self._position_silence_pill()
+            self._silence_pill.show()
+            self._silence_pill.raise_()
+        else:
+            self._silence_pill.hide()
+        self.update()
+
+    def _position_silence_pill(self):
+        if not hasattr(self, "_silence_pill"):
+            return
+        px = self.x() + (self.width() - self._silence_pill.width()) // 2
+        py = max(8, self.y() - self._silence_pill.height() - 6)
+        self._silence_pill.move(px, py)
+
+    def flash_bookmark_saved(self):
+        self._bookmark_flash_ticks = 24
+        self.update()
+
+    def set_volume_level(self, vol: float):
+        self._target_volume = max(0.0, min(1.0, vol))
+        if vol >= 0.015:
+            self._silent_sec = 0
+            if self._silence_warning:
+                self.set_silence_warning(False)
+
+    def set_state(self, new_state: str):
+        old_right = self.x() + self.width()
+        old_center_x = self.x() + self.width() // 2
+        y = self.y()
+
+        screen = self._current_screen()
+        geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        on_right_half = old_center_x > (geom.x() + geom.width() // 2)
+
+        prev_state = self.state
+        self.state = new_state
+        if new_state in ["recording", "paused", "finalizing"]:
+            self.welcome_tip.hide()
+            new_w, new_h = (178, 46) if new_state == "finalizing" else (262, 46)
+            if new_state == "recording":
+                if prev_state == "idle":
+                    self.elapsed_sec = 0
+                    self._silent_sec = 0
+                    self.set_silence_warning(False)
+                if not self.sec_timer.isActive():
+                    self.sec_timer.start(1000)
+                if not self.anim_timer.isActive():
+                    self.anim_timer.start(50)
+            elif new_state == "finalizing":
+                self.sec_timer.stop()
+                self.set_silence_warning(False)
+                if not self.anim_timer.isActive():
+                    self.anim_timer.start(50)
+            else:
+                self.sec_timer.stop()
+                self.set_silence_warning(False)
+
+            self.resize(new_w, new_h)
+            if on_right_half:
+                new_x = min(old_right - new_w, geom.x() + geom.width() - new_w - 14)
+            else:
+                new_x = max(geom.x() + 14, self.x())
+            self.move(new_x, y)
+        else:
+            self.sec_timer.stop()
+            self.anim_timer.stop()
+            self.elapsed_sec = 0
+            self.current_volume = 0.0
+            self._silent_sec = 0
+            self.set_silence_warning(False)
+            new_w, new_h = 56, 56
+            self.resize(new_w, new_h)
+            if on_right_half:
+                new_x = min(old_right - new_w, geom.x() + geom.width() - new_w - 14)
+            else:
+                new_x = max(geom.x() + 14, self.x())
+            self.move(new_x, y)
+
+        remove_win11_border(self)
+        self.update()
+
+    def _on_sec_tick(self):
+        if self.state == "recording":
+            self.elapsed_sec += 1
+            if self._audio_monitoring:
+                if self._target_volume < 0.015 and self.current_volume < 0.015:
+                    self._silent_sec += 1
+                    if self._silent_sec >= 12 and not self._silence_warning:
+                        self.set_silence_warning(True)
+                else:
+                    self._silent_sec = 0
+                    if self._silence_warning:
+                        self.set_silence_warning(False)
+            self.update()
+
+    def _on_anim_tick(self):
+        self.current_volume += (self._target_volume - self.current_volume) * 0.4
+        self._target_volume *= 0.82
+        if self._bookmark_flash_ticks > 0:
+            self._bookmark_flash_ticks -= 1
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_state = self.state
+            self._press_consumed = False
+            if self.state in ["recording", "paused"]:
+                x = event.position().x()
+                if 112 <= x <= 144:
+                    self._press_consumed = True
+                    self.subtitle_toggled.emit()
+                    event.accept()
+                    return
+                elif 148 <= x <= 180:
+                    self._press_consumed = True
+                    self.flash_bookmark_saved()
+                    self.bookmark_requested.emit()
+                    event.accept()
+                    return
+                elif 184 <= x <= 216:
+                    self._press_consumed = True
+                    self.pause_toggled.emit()
+                    event.accept()
+                    return
+                elif 220 <= x <= 254:
+                    self._press_consumed = True
+                    self.stop_requested.emit()
+                    event.accept()
+                    return
+
+            self.is_dragging = False
+            self._press_global_pos = event.globalPosition().toPoint()
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._show_context_menu(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.MouseButton.LeftButton and not self._drag_pos.isNull():
+            if not self.is_dragging:
+                press_pos = getattr(self, "_press_global_pos", event.globalPosition().toPoint())
+                if (event.globalPosition().toPoint() - press_pos).manhattanLength() < QApplication.startDragDistance():
+                    event.accept()
+                    return
+                self.is_dragging = True
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            if self._silence_warning:
+                self._position_silence_pill()
+            event.accept()
+            return
+
+        if self.state in ["recording", "paused"]:
+            x = event.position().x()
+            if 112 <= x <= 144:
+                new_zone = "sub"
+                self.setToolTip(tr("ball_btn_subtitles"))
+            elif 148 <= x <= 180:
+                new_zone = "bookmark"
+                self.setToolTip("Mark Highlight (Ctrl+Alt+M)" if is_english() else "标记重点 (Ctrl+Alt+M)")
+            elif 184 <= x <= 216:
+                new_zone = "pause"
+                self.setToolTip(tr("ball_btn_resume") if self.state == "paused" else tr("ball_btn_pause"))
+            elif 220 <= x <= 254:
+                new_zone = "stop"
+                self.setToolTip(tr("ball_btn_stop"))
+            else:
+                new_zone = None
+                mins = int(getattr(self, "elapsed_sec", 0) // 60)
+                secs = int(getattr(self, "elapsed_sec", 0) % 60)
+                dur_str = f"{mins:02d}:{secs:02d}"
+                if is_english():
+                    spk = getattr(self, "_current_speaker", "") or "Listening"
+                    self.setToolTip(f"MeetingSense Recording\n⏱ {dur_str} · 💬 {spk}\nDrag to move · Right-click for menu")
+                else:
+                    spk = getattr(self, "_current_speaker", "") or "正在聆听"
+                    self.setToolTip(f"MeetingSense 正在录制\n⏱ 历时 {dur_str} · 💬 {spk}\n按住可拖拽 (松开自动吸附边缘) · 右键菜单")
+            if new_zone != self._hover_zone:
+                self._hover_zone = new_zone
+                self.update()
+        else:
+            if not getattr(self, "_is_hovered", False):
+                self._is_hovered = True
+                self.update()
+            self.setToolTip(tr("ball_tip_idle"))
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self.state == "idle":
+            self._is_hovered = True
+            self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if self._hover_zone is not None:
+            self._hover_zone = None
+            self.update()
+        if getattr(self, "_is_hovered", False):
+            self._is_hovered = False
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            consumed = getattr(self, "_press_consumed", False)
+            press_state = getattr(self, "_press_state", None)
+            self._press_consumed = False
+            self._press_state = None
+            if consumed:
+                self._drag_pos = QPoint()
+                self.is_dragging = False
+                event.accept()
+                return
+            if not self.is_dragging:
+                if self.state == "idle" and press_state == "idle":
+                    self.start_requested.emit()
+            else:
+                self._snap_to_screen_edge()
+            self.is_dragging = False
+            self._drag_pos = QPoint()
+            event.accept()
+
+    def _snap_to_screen_edge(self):
+        screen = self._current_screen()
+        if not screen:
+            return
+        geom = screen.availableGeometry()
+        cur_pos = self.pos()
+        center_x = cur_pos.x() + self.width() / 2.0
+        screen_center_x = geom.x() + geom.width() / 2.0
+
+        # Magnetic snap to closest horizontal edge (left or right)
+        margin = 12
+        if center_x < screen_center_x:
+            target_x = geom.x() + margin
+        else:
+            target_x = geom.x() + geom.width() - self.width() - margin
+
+        target_y = max(geom.y() + margin, min(cur_pos.y(), geom.y() + geom.height() - self.height() - margin))
+        target_pos = QPoint(int(target_x), int(target_y))
+
+        # Check if offscreen platform (test mode)
+        if QApplication.platformName() == "offscreen":
+            self.move(target_pos)
+            return
+
+        # Smooth OutCubic animation
+        if hasattr(self, "_snap_anim") and self._snap_anim is not None:
+            self._snap_anim.stop()
+        self._snap_anim = QPropertyAnimation(self, b"pos", self)
+        self._snap_anim.setDuration(220)
+        self._snap_anim.setStartValue(cur_pos)
+        self._snap_anim.setEndValue(target_pos)
+        self._snap_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._snap_anim.start()
+
+    def _show_context_menu(self, pos: QPoint):
+        menu = QMenu(self)
+        remove_win11_border(menu)
+        menu.setStyleSheet(
+            f"QMenu{{background-color:{_LC.bg_surface}; border:1px solid {_LC.line_strong}; border-radius:{R.md}px; padding:6px;}}"
+            f"QMenu::item{{padding:8px 22px 8px 14px; font-family:{FONT_UI}; font-size:{T.caption.size}px;"
+            f" color:{_LC.ink_primary}; border-radius:{R.xs}px; margin:1px 4px;}}"
+            f"QMenu::item:selected{{background-color:{_LC.accent_tint}; color:{_LC.accent};}}"
+            f"QMenu::item:disabled{{color:{_LC.ink_disabled};}}"
+            f"QMenu::separator{{height:1px; background:{_LC.line_subtle}; margin:4px 8px;}}"
+        )
+
+        if self.state == "idle":
+            act_start = menu.addAction(tr("ball_menu_start"))
+            act_start.triggered.connect(self.start_requested.emit)
+        elif self.state in ("recording", "paused"):
+            if is_english():
+                sub_label = "Hide Live Captions" if self.subtitles_visible else "Show Live Captions"
+                cam_label = "Toggle Camera Window"
+                stop_label = "Stop & Generate Summary"
+            else:
+                sub_label = "隐藏实时字幕框" if self.subtitles_visible else "打开实时字幕框"
+                cam_label = "显示/隐藏摄像头悬浮窗"
+                stop_label = "停止录制并生成纪要"
+            act_sub = menu.addAction(sub_label)
+            act_sub.triggered.connect(self.subtitle_toggled.emit)
+
+            act_cam = menu.addAction(cam_label)
+            act_cam.triggered.connect(self.camera_toggled.emit)
+
+            act_bm = menu.addAction("★ Mark Highlight (Ctrl+Alt+M)" if is_english() else "★ 标记重点 (Ctrl+Alt+M)")
+            act_bm.triggered.connect(lambda: (self.flash_bookmark_saved(), self.bookmark_requested.emit()))
+
+            menu.addSeparator()
+
+            act_stop = menu.addAction(stop_label)
+            act_stop.triggered.connect(self.stop_requested.emit)
+        else:
+            act_fin = menu.addAction("Generating summary..." if is_english() else "正在整理纪要...")
+            act_fin.setEnabled(False)
+
+        menu.addSeparator()
+
+        act_history = menu.addAction(tr("ball_menu_history"))
+        act_history.triggered.connect(self.history_requested.emit)
+
+        act_settings = menu.addAction(tr("ball_menu_settings"))
+        act_settings.triggered.connect(self.settings_requested.emit)
+
+        act_lang = menu.addAction(tr("menu_switch_lang"))
+        act_lang.triggered.connect(lambda: set_language("en" if get_language() == "zh" else "zh"))
+
+        menu.addSeparator()
+
+        act_quit = menu.addAction(tr("ball_menu_quit"))
+        act_quit.triggered.connect(self.quit_requested.emit)
+
+        menu.exec(pos)
+
+    def closeEvent(self, event):
+        if not self._allow_close and self.state != "idle":
+            event.ignore()
+            self.quit_requested.emit()
+            return
+        if hasattr(self, "_silence_pill"):
+            self._silence_pill.hide()
+        super().closeEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        w, h = self.width(), self.height()
+
+        if self.state == "idle":
+            is_hover = getattr(self, "_is_hovered", False)
+            cx, cy = w / 2.0, h / 2.0
+
+            try:
+                from meeting_copilot.ui.brand_icon import draw_floating_orb
+                if self._pulse_ticks > 0:
+                    glow_alpha = int(90 + 90 * (0.5 + 0.5 * math.sin(self._pulse_ticks * 0.35)))
+                    painter.setPen(QPen(QColor(37, 99, 235, glow_alpha), 2.0))
+                    painter.setBrush(QColor(37, 99, 235, 22))
+                    painter.drawEllipse(QPointF(cx, cy), 26.5, 26.5)
+                draw_floating_orb(painter, w, h, hover=is_hover)
+            except Exception:
+                # Guaranteed failsafe paint: clean vector orb
+                painter.setBrush(QColor(37, 99, 235))
+                painter.setPen(QPen(QColor(255, 255, 255), 1.5))
+                painter.drawEllipse(QPointF(cx, cy), 24.0, 24.0)
+
+        elif self.state == "finalizing":
+            pill_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            painter.setBrush(_GLASS_FILL)
+            painter.setPen(QPen(_GLASS_LINE, 1.0))
+            painter.drawRoundedRect(pill_rect, h / 2.0 - 1.0, h / 2.0 - 1.0)
+
+            t = time.time() * 6.0
+            spin_x, spin_y = 22.0, h / 2.0
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(0, 122, 255, 56), 2.0))
+            painter.drawEllipse(QPoint(int(spin_x), int(spin_y)), 7, 7)
+            painter.setPen(QPen(QColor(G.accent), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            start_angle = int((t * 180.0) % 360) * 16
+            painter.drawArc(QRectF(spin_x - 7, spin_y - 7, 14, 14), start_angle, 120 * 16)
+
+            painter.setPen(QColor(G.text))
+            font = QFont("Microsoft YaHei UI")
+            font.setPixelSize(12)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(
+                QRect(38, 0, w - 46, h),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                "Summarizing..." if is_english() else "正在智能提炼纪要...",
+            )
+
+        else:
+            # Apple Dynamic Island Capsule (226 x 46)
+            pill_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+
+            # Soft ambient drop shadow around pill
+            painter.setPen(QPen(QColor(0, 0, 0, 14), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(pill_rect.adjusted(-1.0, 0.0, 1.0, 1.5), h / 2.0, h / 2.0)
+
+            # Pure warm-white surface + 1px subtle hairline (no dirty gray border)
+            painter.setBrush(_GLASS_FILL)
+            painter.setPen(QPen(QColor(0, 0, 0, 22), 1.0))
+            painter.drawRoundedRect(pill_rect, h / 2.0 - 1.0, h / 2.0 - 1.0)
+
+            # 1. Authentic Vertical Dual-Column Drag Handle (⋮⋮, inset safely at x = 17.5..22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(175, 170, 160))
+            for col in range(2):
+                hx = 17.5 + col * 4.5
+                for row in range(3):
+                    hy = 17.0 + row * 6.0
+                    painter.drawEllipse(QRectF(hx, hy, 2.0, 2.0))
+
+            # 2. Modern Clean Sans-Serif Timer (x = 30..80, balanced medium-semibold weight)
+            mins = self.elapsed_sec // 60
+            secs = self.elapsed_sec % 60
+            time_str = f"{mins:02d}:{secs:02d}"
+
+            painter.setPen(QColor(G.text))
+            timer_font = QFont("Segoe UI", 12, QFont.Weight.DemiBold)
+            timer_font.setStyleHint(QFont.StyleHint.SansSerif)
+            painter.setFont(timer_font)
+            painter.drawText(
+                QRectF(30.5, 0.0, 50.0, float(h)),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                time_str,
+            )
+
+            # 3. Mini Live Audio Equalizer (x = 80..106, ılıl baseline pattern, never dots)
+            n_bars = 4
+            bar_w = 2.4
+            bar_gap = 2.4
+            base_x = 82.0
+            t = time.time() * 10.0
+            base_h = [4.0, 9.5, 6.5, 4.0]
+
+            for i in range(n_bars):
+                osc = (math.sin(t + i * 1.2) + 1.0) * 0.5
+                if self.state == "paused":
+                    bar_h = 3.0
+                else:
+                    bar_h = base_h[i] + self.current_volume * 12.0 * (0.35 + osc * 0.65)
+                bar_h = max(base_h[i], min(18.0, bar_h))
+                bx = base_x + i * (bar_w + bar_gap)
+                by = (h - bar_h) / 2.0
+
+                col = QColor(G.warning) if (self.state == "paused" or self._silence_warning) else (
+                    QColor(G.success) if self.current_volume > 0.08 else QColor(195, 190, 180)
+                )
+                painter.setBrush(col)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRectF(bx, by, bar_w, bar_h), 1.2, 1.2)
+
+            # 4. Subtitle Toggle Button: Minimalist Geometric CC Vector Icon (114..142)
+            if self.subtitles_visible:
+                sub_bg = QColor(_LC.accent_hover) if self._hover_zone == "sub" else QColor(_LC.accent)
+                sub_fg = QColor("#FFFFFF")
+            else:
+                sub_bg = _CHIP_HOVER if self._hover_zone == "sub" else _CHIP
+                sub_fg = QColor(G.text_dim)
+            painter.setBrush(sub_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(114.0, 9.0, 28.0, 28.0))
+
+            # Minimalist vector Subtitle badge (harmonizes with Pause/Stop geometry)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(sub_fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawRoundedRect(QRectF(121.0, 17.5, 14.0, 11.0), 2.0, 2.0)
+            painter.drawLine(QPointF(124.0, 21.0), QPointF(132.0, 21.0))
+            painter.drawLine(QPointF(124.0, 24.5), QPointF(129.5, 24.5))
+
+            # 5. Highlight Bookmark Circle (150..178)
+            if self._bookmark_flash_ticks > 0:
+                bm_bg = QColor("#F59E0B")
+                bm_fg = QColor("#FFFFFF")
+            else:
+                bm_bg = _CHIP_HOVER if self._hover_zone == "bookmark" else _CHIP
+                bm_fg = QColor("#D97706") if self._hover_zone == "bookmark" else QColor(G.text)
+            painter.setBrush(bm_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(150.0, 9.0, 28.0, 28.0))
+            painter.setPen(bm_fg)
+            bm_font = QFont("Segoe UI Symbol", 12, QFont.Weight.Bold)
+            painter.setFont(bm_font)
+            painter.drawText(QRectF(150.0, 9.0, 28.0, 28.0), Qt.AlignmentFlag.AlignCenter, "★")
+
+            # 6. Pause/Resume Circle (186..214)
+            pause_bg = _CHIP_HOVER if self._hover_zone == "pause" else _CHIP
+            painter.setBrush(pause_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(186.0, 9.0, 28.0, 28.0))
+
+            if self.state == "paused":
+                tri = QPainterPath()
+                tri.moveTo(197.0, 18.0)
+                tri.lineTo(206.0, 23.0)
+                tri.lineTo(197.0, 28.0)
+                tri.closeSubpath()
+                painter.setBrush(QColor(G.text))
+                painter.drawPath(tri)
+            else:
+                painter.setBrush(QColor(G.text))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(QRectF(195.0, 18.0, 3.0, 10.0), 1.2, 1.2)
+                painter.drawRoundedRect(QRectF(202.0, 18.0, 3.0, 10.0), 1.2, 1.2)
+
+            # 7. Stop Circle (222..250, Flat Crimson - ZERO black border)
+            stop_bg = QColor(G.rec).lighter(112) if self._hover_zone == "stop" else QColor(G.rec)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(stop_bg)
+            painter.drawEllipse(QRectF(222.0, 9.0, 28.0, 28.0))
+
+            # Inner white square (strictly borderless)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawRoundedRect(QRectF(231.0, 18.0, 10.0, 10.0), 2.0, 2.0)
