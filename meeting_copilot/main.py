@@ -23,6 +23,7 @@ from meeting_copilot.agent_bridge.antigravity_bridge import (
     build_meeting_markdown,
     derive_meeting_title,
     ensure_local_llama_server,
+    generate_two_stage_minutes,
     stop_local_llama_server,
 )
 from meeting_copilot.config import (
@@ -75,6 +76,8 @@ class WorkerSignalBridge(QObject):
     slide_captured = Signal(dict)                       # slide entry dict
     slide_ocr_updated = Signal(dict)                    # deferred OCR completion dict
     finalize_completed = Signal(str)                    # emitted with session_id when post-processing finishes
+    minutes_stream_chunk = Signal(str, str, str)        # (session_id, stage, accumulated_md)
+    minutes_stage_changed = Signal(str, str, str)       # (session_id, stage, template_id)
 
 
 class MeetingCopilotApp:
@@ -97,6 +100,9 @@ class MeetingCopilotApp:
         self.bus.slide_captured.connect(self._gui_on_slide_captured)
         self.bus.slide_ocr_updated.connect(self._gui_on_slide_ocr_updated)
         self.bus.finalize_completed.connect(self._gui_on_finalize_completed)
+        self.bus.minutes_stream_chunk.connect(self._gui_on_minutes_stream_chunk)
+        self.bus.minutes_stage_changed.connect(self._gui_on_minutes_stage_changed)
+        self._live_minutes_stream_state: Dict[str, Dict[str, str]] = {}
 
         # UI Components
         self.floating_ball = DesktopFloatingBall()
@@ -141,7 +147,8 @@ class MeetingCopilotApp:
         self._connect_ui_signals()
         self._setup_global_hotkeys()
         self._setup_agent_trigger_watcher()
-        QTimer.singleShot(900, self._check_crashed_session_recovery)
+        QTimer.singleShot(600, self._maybe_show_onboarding)
+        QTimer.singleShot(1100, self._check_crashed_session_recovery)
 
     def _setup_system_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -208,6 +215,8 @@ class MeetingCopilotApp:
         self.act_history.triggered.connect(lambda: self.on_history_requested())
         self.act_settings = tray_menu.addAction(tr("tray_settings"))
         self.act_settings.triggered.connect(self.on_settings_requested)
+        self.act_about = tray_menu.addAction("About & Tools" if is_english() else "关于与系统工具")
+        self.act_about.triggered.connect(self.on_about_tools_requested)
         self.act_lang = tray_menu.addAction(tr("menu_switch_lang"))
         self.act_lang.triggered.connect(lambda: set_language("en" if get_language() == "zh" else "zh"))
         self.act_unload_llm = tray_menu.addAction("Release LLM Memory" if is_english() else "释放大模型内存")
@@ -232,6 +241,7 @@ class MeetingCopilotApp:
             self.act_click_through.blockSignals(False)
             self.act_history.setText(tr("tray_history"))
             self.act_settings.setText(tr("tray_settings"))
+            self.act_about.setText("About & Tools" if en else "关于与系统工具")
             self.act_lang.setText(tr("menu_switch_lang"))
             self.act_unload_llm.setText("Release LLM Memory" if en else "释放大模型内存")
             try:
@@ -272,6 +282,7 @@ class MeetingCopilotApp:
         self.floating_ball.camera_toggled.connect(self.on_camera_pip_toggled)
         self.floating_ball.history_requested.connect(self.on_history_requested)
         self.floating_ball.settings_requested.connect(self.on_settings_requested)
+        self.floating_ball.about_tools_requested.connect(self.on_about_tools_requested)
         self.floating_ball.bookmark_requested.connect(self.on_bookmark_requested)
         self.floating_ball.quit_requested.connect(self.request_quit)
         self.live_subtitles.bookmark_requested.connect(self.on_bookmark_requested)
@@ -469,16 +480,24 @@ class MeetingCopilotApp:
                     camera_view=opts.get("camera_view", "both"),
                     system_audio=opts.get("system_audio", self.settings.get("enable_system_audio", True)),
                     auto_ocr_slides=opts.get("auto_ocr_slides", self.settings.get("enable_ocr_slides", True)),
-                    slide_source=opts.get("slide_source", self.settings.get("slide_source", "camera")),
+                    screen_capture=opts.get("screen_capture", self.settings.get("enable_screen_capture", False)),
+                    slide_source=opts.get("slide_source"),
                 )
         else:
+            screen_pref = bool(
+                self.settings.get(
+                    "enable_screen_capture",
+                    str(self.settings.get("slide_source") or "camera") == "screen",
+                )
+            )
             self.start_meeting(
                 mic=self.settings.get("enable_microphone", True),
                 cam=self.settings.get("enable_camera", True),
                 camera_view=self.settings.get("camera_view", "both"),
                 system_audio=self.settings.get("enable_system_audio", True),
                 auto_ocr_slides=self.settings.get("enable_ocr_slides", self.settings.get("auto_ocr_slides", True)),
-                slide_source=self.settings.get("slide_source", "camera"),
+                screen_capture=screen_pref,
+                slide_source="screen" if screen_pref else "camera",
             )
 
     def _rollback_failed_start(self, err: Exception):
@@ -529,6 +548,7 @@ class MeetingCopilotApp:
         system_audio: Optional[bool] = None,
         auto_ocr_slides: Optional[bool] = None,
         slide_source: Optional[str] = None,
+        screen_capture: Optional[bool] = None,
     ):
         if self.floating_ball.state != "idle" or self._shutting_down:
             return
@@ -536,11 +556,20 @@ class MeetingCopilotApp:
             system_audio = bool(self.settings.get("enable_system_audio", True))
         if auto_ocr_slides is None:
             auto_ocr_slides = bool(self.settings.get("enable_ocr_slides", self.settings.get("auto_ocr_slides", True)))
-        if slide_source is None:
-            slide_source = str(self.settings.get("slide_source") or "camera")
-        if slide_source not in ("camera", "screen"):
-            slide_source = "camera"
-        if not mic and not system_audio and not cam and not (auto_ocr_slides and slide_source == "screen"):
+        if screen_capture is None:
+            if slide_source is not None:
+                screen_capture = (slide_source == "screen")
+            else:
+                screen_capture = bool(
+                    self.settings.get(
+                        "enable_screen_capture",
+                        str(self.settings.get("slide_source") or "camera") == "screen",
+                    )
+                )
+        else:
+            screen_capture = bool(screen_capture)
+        slide_source = "screen" if screen_capture else "camera"
+        if not mic and not system_audio and not cam and not screen_capture:
             try:
                 release_prewarmed_camera()
             except Exception:
@@ -613,8 +642,8 @@ class MeetingCopilotApp:
 
         # 1. Pre-initialize Vision Analyzer BEFORE starting audio so YuNet/SFace model init
         # never shifts face_timeline t=0 behind raw_audio.wav!
-        # Also supports desktop screen-share PPT capture even when camera is OFF.
-        need_vision = bool((cam and vr is not None) or (auto_ocr_slides and slide_source == "screen"))
+        # Also supports desktop screen-share PPT capture when screen_capture is enabled.
+        need_vision = bool((cam and vr is not None) or screen_capture)
         self.speaker_matcher.reset_session()
         try:
             if need_vision:
@@ -624,7 +653,7 @@ class MeetingCopilotApp:
                     poll_interval=1.8,
                 )
                 self.vision_analyzer.auto_dewarp = bool(self.settings.get("auto_dewarp", True))
-                self.vision_analyzer.enable_ocr_slides = bool(auto_ocr_slides)
+                self.vision_analyzer.enable_ocr_slides = bool(auto_ocr_slides or screen_capture)
                 self.vision_analyzer.on_status_updated = (
                     lambda f, t, av: self.bus.vision_status_updated.emit(f, t, av or "")
                 )
@@ -683,7 +712,7 @@ class MeetingCopilotApp:
 
             # 3. Start Asynchronous Low-Impact Vision Worker locked to pause-aware shared session clock
             if self.vision_analyzer is not None:
-                eff_slide_src = slide_source if auto_ocr_slides else "none"
+                eff_slide_src = "screen" if screen_capture else ("camera" if auto_ocr_slides else "none")
                 eff_slide_provider = capture_desktop_screen if eff_slide_src == "screen" else None
                 eff_cam_provider = vr.get_latest_frame if (cam and vr is not None) else None
                 try:
@@ -1168,8 +1197,13 @@ class MeetingCopilotApp:
             pdf_path = session_dir / "slides_and_whiteboards.pdf"
             minutes_path = session_dir / "meeting_minutes.md"
 
+            default_tpl = str(load_settings().get("default_minutes_template") or "general")
+            from meeting_copilot.agent_bridge.antigravity_bridge import has_meaningful_meeting_content, clean_transcripts as _clean_tr
+            has_content_for_ai = has_meaningful_meeting_content(_clean_tr(transcripts), slides)
+            init_stage = "streaming_fast" if has_content_for_ai else "empty"
+
             # Save a provisional history entry & markdown immediately after refinement so the user
-            # never sees an empty/missing meeting even while AI minutes or video muxing are finishing.
+            # sees the History window IMMEDIATELY while fast brief streams and full minutes build in background.
             provisional_title = derive_meeting_title({
                 "session_dir": str(session_dir.resolve()),
                 "slides": slides,
@@ -1202,6 +1236,8 @@ class MeetingCopilotApp:
                         "transcripts": transcripts,
                         "slides": slides,
                         "bookmarks": list(snap.get("bookmarks") or []),
+                        "template_id": default_tpl,
+                        "minutes_stage": init_stage,
                     }
                 )
                 history_inserted = True
@@ -1209,7 +1245,16 @@ class MeetingCopilotApp:
                 print(f"[Meeting Copilot] Provisional history save error: {e}")
                 history_inserted = False
 
-            # Overlap CPU/disk media packaging (FFmpeg mux + PDF) with GPU LLM minutes generation
+            # Open HistoryDialog IMMEDIATELY (unless quitting) so the user watches Stage 1 stream live!
+            emitted_open = False
+            if not self._quit_after_finalize:
+                try:
+                    self.bus.finalize_completed.emit(session_id)
+                    emitted_open = True
+                except Exception:
+                    pass
+
+            # Overlap CPU/disk media packaging (FFmpeg mux + PDF) with GPU two-stage LLM minutes generation
             media_state = {"pdf_generated": False}
 
             def _package_media():
@@ -1239,20 +1284,26 @@ class MeetingCopilotApp:
             media_thread = threading.Thread(target=_package_media, daemon=True)
             media_thread.start()
 
-            # Automatically generate and save structured ai_minutes.md (runs in parallel with media packaging)
-            try:
-                auto_generate_and_save_minutes(
-                    session_dir=session_dir,
-                    session_id=session_id,
-                    started_at=started_at,
-                    duration_str=duration_str,
-                    transcripts=transcripts,
-                    slides=slides,
-                    slides_pdf_path=str(pdf_path.resolve()) if slides else None,
-                    language=session_lang,
-                )
-            except Exception as e:
-                print(f"[Meeting Copilot] Auto minutes generation error: {e}")
+            # Two-stage post-meeting summary:
+            # Stage 1 streams 200-300 char ultra-fast brief into HistoryDialog;
+            # Stage 2 silently upgrades to full template minutes in background (reusing KV prefix cache).
+            if has_content_for_ai and not self._shutting_down:
+                try:
+                    generate_two_stage_minutes(
+                        session_dir=session_dir,
+                        session_id=session_id,
+                        started_at=started_at,
+                        duration_str=duration_str,
+                        transcripts=transcripts,
+                        slides=slides,
+                        slides_pdf_path=str(pdf_path.resolve()) if slides else None,
+                        language=session_lang,
+                        template_id=default_tpl,
+                        on_stream_chunk=lambda stage, acc: self.bus.minutes_stream_chunk.emit(session_id, stage, acc),
+                        on_stage_changed=lambda stage, tpl: self.bus.minutes_stage_changed.emit(session_id, stage, tpl),
+                    )
+                except Exception as e:
+                    print(f"[Meeting Copilot] Two-stage minutes generation error: {e}")
 
             media_thread.join(timeout=60.0)
             pdf_generated = media_state["pdf_generated"] or pdf_path.exists()
@@ -1295,16 +1346,19 @@ class MeetingCopilotApp:
 
                 def _merge_final_preserve_edits(old: dict) -> dict:
                     merged = {**old, **final_entry}
-                    # Preserve any manual speaker rename / transcript edit made while AI minutes generated
+                    # Preserve any manual speaker rename / transcript / title edit made while AI minutes generated
                     if old.get("transcripts"):
                         merged["transcripts"] = old["transcripts"]
+                    if str(old.get("custom_title") or "").strip():
+                        merged["custom_title"] = old["custom_title"]
+                        merged["title"] = old["custom_title"]
                     return merged
 
                 if not update_history_item(session_id, _merge_final_preserve_edits):
-                    final_entry.setdefault("template_id", "general")
+                    final_entry.setdefault("template_id", default_tpl)
                     add_history_entry(final_entry)
             else:
-                final_entry.setdefault("template_id", "general")
+                final_entry.setdefault("template_id", default_tpl)
                 add_history_entry(final_entry)
         except Exception as e:
             import traceback
@@ -1316,10 +1370,31 @@ class MeetingCopilotApp:
                         stale_file.unlink()
                 except Exception:
                     pass
-            try:
-                self.bus.finalize_completed.emit(session_id)
-            except Exception:
-                pass
+            if not locals().get("emitted_open", False):
+                try:
+                    self.bus.finalize_completed.emit(session_id)
+                except Exception:
+                    pass
+
+    def _gui_on_minutes_stream_chunk(self, session_id: str, stage: str, accumulated_md: str):
+        self._live_minutes_stream_state[session_id] = {
+            "stage": f"streaming_{stage}" if not stage.startswith("streaming_") else stage,
+            "md": accumulated_md,
+        }
+        if self.history_dialog is not None and not self.history_dialog.isHidden():
+            if hasattr(self.history_dialog, "on_minutes_stream_chunk"):
+                self.history_dialog.on_minutes_stream_chunk(session_id, stage, accumulated_md)
+
+    def _gui_on_minutes_stage_changed(self, session_id: str, stage: str, template_id: str):
+        if stage in ("full_ready", "empty", "error"):
+            self._live_minutes_stream_state.pop(session_id, None)
+        else:
+            st = self._live_minutes_stream_state.setdefault(session_id, {})
+            st["stage"] = stage
+            st["template_id"] = template_id
+        if self.history_dialog is not None and not self.history_dialog.isHidden():
+            if hasattr(self.history_dialog, "on_minutes_stage_changed"):
+                self.history_dialog.on_minutes_stage_changed(session_id, stage, template_id)
 
     def _gui_on_finalize_completed(self, session_id: str = ""):
         self.floating_ball.set_state("idle")
@@ -1585,11 +1660,46 @@ class MeetingCopilotApp:
         self.history_dialog.show()
         self.history_dialog.raise_()
         self.history_dialog.activateWindow()
+        if focus_session_id and focus_session_id in self._live_minutes_stream_state:
+            st = self._live_minutes_stream_state[focus_session_id]
+            if st.get("stage"):
+                self.history_dialog.on_minutes_stage_changed(
+                    focus_session_id, st["stage"], st.get("template_id", "")
+                )
+            if st.get("md"):
+                self.history_dialog.on_minutes_stream_chunk(
+                    focus_session_id, st.get("stage", "fast"), st["md"]
+                )
 
     def on_settings_requested(self):
         dlg = StartRecordingDialog(settings_only=True)
         if dlg.exec():
             self.settings = load_settings()
+
+    def on_about_tools_requested(self):
+        from meeting_copilot.ui.oem_dialogs import AboutAndToolsDialog, OnboardingDialog
+        dlg = AboutAndToolsDialog(
+            parent=self.floating_ball,
+            on_rerun_oobe=lambda: OnboardingDialog(self.floating_ball).exec(),
+        )
+        dlg.exec()
+        self.settings = load_settings()
+
+    def _maybe_show_onboarding(self):
+        if self._shutting_down or self.floating_ball.state != "idle":
+            return
+        if os.environ.get("MEETINGSENSE_SKIP_OOBE", "").strip().lower() in ("1", "true", "yes"):
+            return
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+            return
+        if not self.settings.get("onboarding_completed", False):
+            try:
+                from meeting_copilot.ui.oem_dialogs import OnboardingDialog
+                dlg = OnboardingDialog(self.floating_ball)
+                dlg.exec()
+                self.settings = load_settings()
+            except Exception as e:
+                print(f"[Meeting Copilot] Onboarding dialog skipped: {e}")
 
 
 def main():

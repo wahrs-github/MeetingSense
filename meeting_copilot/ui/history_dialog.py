@@ -26,10 +26,11 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QLinearGradient,
     QPainter,
@@ -47,22 +48,27 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
     QTextBrowser,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from meeting_copilot.agent_bridge.antigravity_bridge import (
     ai_minutes_path,
+    begin_session_minutes_job,
     build_agent_prompt,
     build_meeting_markdown,
     build_standalone_meeting_html,
@@ -72,7 +78,9 @@ from meeting_copilot.agent_bridge.antigravity_bridge import (
     get_minutes_template_options,
     has_meaningful_meeting_content,
     load_ai_minutes,
+    load_fast_minutes,
     load_meeting_minutes_content,
+    sync_speaker_rename_in_ai_minutes,
 )
 from meeting_copilot.config import (
     load_history,
@@ -589,12 +597,9 @@ class _AutoHeightBrowser(QTextBrowser):
         doc_h = int(self.document().size().height()) + 28
         return QSize(180, max(doc_h, 240))
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        if e.oldSize().width() != e.size().width():
-            self._sync_height()
-
     def _sync_height(self):
+        if self.isHidden():
+            return
         doc_h = int(self.document().size().height()) + 28
         target_h = max(doc_h, 240)
         self.setFixedHeight(target_h)
@@ -610,7 +615,7 @@ class _AutoHeightBrowser(QTextBrowser):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if e.oldSize().width() != e.size().width():
+        if not self.isHidden() and e.oldSize().width() != e.size().width():
             QTimer.singleShot(0, self._sync_height)
 
 
@@ -1257,6 +1262,229 @@ _AppleRenameSpeakerDialog = WinRenameSpeakerDialog
 _AppleSlideLightbox = WinSlideLightbox
 
 
+class WinInputDialog(QDialog):
+    """Unified frameless rounded input modal matching MeetingSense design tokens."""
+
+    def __init__(
+        self,
+        parent,
+        title: str,
+        subtitle: str = "",
+        mode: str = "text",  # "text" | "multiline" | "choice"
+        text: str = "",
+        placeholder: str = "",
+        items: Optional[List[str]] = None,
+        editable: bool = True,
+        ok_text: Optional[str] = None,
+        allow_empty: bool = False,
+    ):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._mode = mode
+        self._allow_empty = allow_empty
+        self._drag_pos = QPoint()
+
+        if mode == "multiline":
+            self.setFixedSize(468, 280)
+        else:
+            self.setFixedSize(436, 206)
+
+        en = is_english()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 18, 22, 22)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        hdr.addWidget(_label(title, 15.5, C_TEXT, 700))
+        hdr.addStretch()
+        btn_close = WinCaptionButton("close", tr("close"), parent=self)
+        btn_close.clicked.connect(self.reject)
+        hdr.addWidget(btn_close)
+        lay.addLayout(hdr)
+
+        if subtitle:
+            lay.addWidget(_label(subtitle, 12.5, C_SUB, 400, wrap=True))
+
+        chevron_p = (Path(__file__).resolve().parent / "resources" / "chevron_down.png").as_posix()
+        if mode == "multiline":
+            self._editor = QTextEdit()
+            self._editor.setPlainText(text or "")
+            if placeholder:
+                self._editor.setPlaceholderText(placeholder)
+            self._editor.setStyleSheet(
+                f"QTextEdit{{background:{C.bg_canvas}; color:{C_TEXT}; border:1px solid {C.line_strong};"
+                f" border-radius:{R.sm}px; padding:10px 12px; font-family:{FONT}; font-size:13px;"
+                f" selection-background-color:{C.accent_tint}; selection-color:{C_TEXT};}}"
+                f"QTextEdit:focus{{background:{C.bg_surface}; border:1.5px solid {C.accent};}}"
+            )
+            lay.addWidget(self._editor, 1)
+        elif mode == "choice":
+            self._combo = QComboBox()
+            self._combo.setEditable(editable)
+            self._combo.setFixedHeight(36)
+            self._combo.setStyleSheet(
+                f"QComboBox{{background:{C.bg_canvas}; color:{C_TEXT}; border:1px solid {C.line_strong};"
+                f" border-radius:{R.sm}px; padding:4px 32px 4px 12px; font-family:{FONT}; font-size:13px;}}"
+                f"QComboBox:focus{{background:{C.bg_surface}; border:1.5px solid {C.accent};}}"
+                f"QComboBox::drop-down{{subcontrol-origin:padding; subcontrol-position:top right; width:28px; border:none; background:transparent;}}"
+                f"QComboBox::down-arrow{{image:url('{chevron_p}'); width:11px; height:11px;}}"
+                f"QComboBox QAbstractItemView{{background:{C.bg_surface}; color:{C_TEXT};"
+                f" selection-background-color:{C.accent_tint}; selection-color:{C.accent};"
+                f" border:1px solid {C.line_strong}; border-radius:{R.sm}px; padding:4px; outline:none;}}"
+                f"QComboBox QAbstractItemView::item{{min-height:28px; padding:4px 8px; border-radius:4px; font-size:13px;}}"
+            )
+            for it in (items or []):
+                self._combo.addItem(str(it))
+            if text:
+                idx = self._combo.findText(text)
+                if idx >= 0:
+                    self._combo.setCurrentIndex(idx)
+                elif editable:
+                    self._combo.setEditText(text)
+            if editable and self._combo.lineEdit():
+                if placeholder:
+                    self._combo.lineEdit().setPlaceholderText(placeholder)
+                self._combo.lineEdit().returnPressed.connect(self._on_accept)
+            lay.addWidget(self._combo)
+        else:
+            self._line = QLineEdit(text or "")
+            self._line.setFixedHeight(38)
+            if placeholder:
+                self._line.setPlaceholderText(placeholder)
+            self._line.setStyleSheet(
+                f"QLineEdit{{background:{C.bg_canvas}; color:{C_TEXT}; border:1px solid {C.line_strong};"
+                f" border-radius:{R.sm}px; padding:6px 12px; font-family:{FONT}; font-size:13.5px;"
+                f" selection-background-color:{C.accent_tint}; selection-color:{C_TEXT};}}"
+                f"QLineEdit:focus{{background:{C.bg_surface}; border:1.5px solid {C.accent};}}"
+            )
+            self._line.returnPressed.connect(self._on_accept)
+            lay.addWidget(self._line)
+
+        lay.addStretch()
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        btns.addStretch()
+
+        b_cancel = QPushButton("Cancel" if en else "取消")
+        b_cancel.setFixedHeight(34)
+        b_cancel.setMinimumWidth(82)
+        b_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_cancel.setStyleSheet(qss.button("secondary", R.sm))
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_cancel)
+
+        b_ok = QPushButton(ok_text or ("Save" if en else "保存"))
+        b_ok.setFixedHeight(34)
+        b_ok.setMinimumWidth(88)
+        b_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_ok.setStyleSheet(qss.button("primary", R.sm))
+        b_ok.clicked.connect(self._on_accept)
+        btns.addWidget(b_ok)
+        lay.addLayout(btns)
+
+    def _on_accept(self):
+        val = self.value().strip()
+        if not val and not self._allow_empty:
+            if self._mode == "text":
+                self._line.setFocus()
+            elif self._mode == "multiline":
+                self._editor.setFocus()
+            return
+        self.accept()
+
+    def value(self) -> str:
+        if self._mode == "multiline":
+            return self._editor.toPlainText()
+        if self._mode == "choice":
+            return self._combo.currentText()
+        return self._line.text()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        if (
+            self._mode == "multiline"
+            and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and (e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            self._on_accept()
+            return
+        super().keyPressEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 44:
+            self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() == Qt.MouseButton.LeftButton and not self._drag_pos.isNull():
+            self.move(e.globalPosition().toPoint() - self._drag_pos)
+            e.accept()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        remove_win11_border(self)
+        if self._mode == "text":
+            self._line.setFocus()
+            self._line.selectAll()
+        elif self._mode == "multiline":
+            self._editor.setFocus()
+        elif self._mode == "choice":
+            self._combo.setFocus()
+            if self._combo.isEditable() and self._combo.lineEdit():
+                self._combo.lineEdit().selectAll()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        p.setBrush(QColor(C.bg_surface))
+        p.setPen(QPen(QColor(C.line_strong), 1.0))
+        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+
+    @classmethod
+    def get_text(cls, parent, title: str, subtitle: str = "", text: str = "", placeholder: str = "", ok_text: Optional[str] = None) -> Tuple[str, bool]:
+        dlg = cls(parent, title=title, subtitle=subtitle, mode="text", text=text, placeholder=placeholder, ok_text=ok_text)
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        return (dlg.value(), ok)
+
+    @classmethod
+    def get_multiline(cls, parent, title: str, subtitle: str = "", text: str = "", ok_text: Optional[str] = None) -> Tuple[str, bool]:
+        dlg = cls(parent, title=title, subtitle=subtitle, mode="multiline", text=text, ok_text=ok_text)
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        return (dlg.value(), ok)
+
+    @classmethod
+    def get_choice(
+        cls,
+        parent,
+        title: str,
+        subtitle: str = "",
+        items: Optional[List[str]] = None,
+        current: str = "",
+        editable: bool = True,
+        allow_empty: bool = False,
+        ok_text: Optional[str] = None,
+    ) -> Tuple[str, bool]:
+        dlg = cls(
+            parent,
+            title=title,
+            subtitle=subtitle,
+            mode="choice",
+            text=current,
+            items=items,
+            editable=editable,
+            allow_empty=allow_empty,
+            ok_text=ok_text,
+        )
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        return (dlg.value(), ok)
+
+
 # ---------------------------------------------------------------- Interactive Audio Timeline & Player Bar
 class _AppleTimelineScrubber(QWidget):
     """
@@ -1371,12 +1599,148 @@ class _AppleTimelineScrubber(QWidget):
         p.drawEllipse(QPoint(int(knob_x), int(cy)), int(knob_r), int(knob_r))
 
 
+class _VideoPlaybackDialog(QDialog):
+    """Embedded PySide6 QtMultimedia video player dialog for recorded meeting MP4s."""
+
+    def __init__(self, video_path: Path, title: str = "", parent=None):
+        super().__init__(parent)
+        self.video_path = Path(video_path)
+        en = is_english()
+        self.setWindowTitle(title or ("Meeting Video Replay" if en else "会议录像回放"))
+        self.resize(860, 540)
+        self.setMinimumSize(640, 420)
+        self.setStyleSheet(f"QDialog{{background:#141518; color:#F5F5F7;}}")
+
+        self._player = None
+        self._audio_out = None
+        self._seeking = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        try:
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            from PySide6.QtMultimediaWidgets import QVideoWidget
+            self._video_widget = QVideoWidget(self)
+            self._video_widget.setMinimumHeight(320)
+            lay.addWidget(self._video_widget, 1)
+
+            self._audio_out = QAudioOutput(self)
+            self._audio_out.setVolume(1.0)
+            self._player = QMediaPlayer(self)
+            self._player.setAudioOutput(self._audio_out)
+            self._player.setVideoOutput(self._video_widget)
+            self._player.setSource(QUrl.fromLocalFile(str(self.video_path.resolve())))
+        except Exception as e:
+            lbl = QLabel(
+                f"Embedded player unavailable ({e}). Use external player below."
+                if en else
+                f"内嵌播放器不可用（{e}），可点击下方按钮用系统播放器打开。"
+            )
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setWordWrap(True)
+            lay.addWidget(lbl, 1)
+
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(10)
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setFixedSize(36, 32)
+        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_play.setStyleSheet(
+            f"QPushButton{{background:{C.accent}; color:#FFFFFF; border:none; border-radius:8px; font-weight:bold;}}"
+            f"QPushButton:hover{{background:{C.accent_hover};}}"
+        )
+        self.btn_play.clicked.connect(self._toggle_play)
+        ctrl.addWidget(self.btn_play)
+
+        self.lbl_pos = QLabel("00:00 / 00:00")
+        self.lbl_pos.setStyleSheet("color:#D1D5DB; font-size:12px;")
+        ctrl.addWidget(self.lbl_pos)
+
+        self.slider_pos = QSlider(Qt.Orientation.Horizontal)
+        self.slider_pos.setRange(0, 1000)
+        self.slider_pos.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.slider_pos.sliderReleased.connect(self._commit_seek)
+        ctrl.addWidget(self.slider_pos, 1)
+
+        lbl_vol = QLabel("🔊")
+        ctrl.addWidget(lbl_vol)
+        self.slider_vol = QSlider(Qt.Orientation.Horizontal)
+        self.slider_vol.setRange(0, 100)
+        self.slider_vol.setValue(100)
+        self.slider_vol.setFixedWidth(80)
+        self.slider_vol.valueChanged.connect(self._on_vol_changed)
+        ctrl.addWidget(self.slider_vol)
+
+        btn_ext = QPushButton("External Player" if en else "系统播放器打开")
+        btn_ext.setFixedHeight(30)
+        btn_ext.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ext.setStyleSheet(
+            "QPushButton{background:#2A2D34; color:#F5F5F7; border:1px solid #3F4450; border-radius:7px; padding:0 10px; font-size:12px;}"
+            "QPushButton:hover{background:#373B44;}"
+        )
+        btn_ext.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.video_path.resolve()))))
+        ctrl.addWidget(btn_ext)
+        lay.addLayout(ctrl)
+
+        if self._player is not None:
+            self._player.positionChanged.connect(self._on_pos_changed)
+            self._player.durationChanged.connect(self._on_dur_changed)
+            self._player.playbackStateChanged.connect(self._on_state_changed)
+            self._player.play()
+
+    def _toggle_play(self):
+        if self._player is None:
+            return
+        from PySide6.QtMultimedia import QMediaPlayer
+        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._player.pause()
+        else:
+            self._player.play()
+
+    def _on_state_changed(self, state):
+        from PySide6.QtMultimedia import QMediaPlayer
+        self.btn_play.setText("⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶")
+
+    def _on_dur_changed(self, dur_ms: int):
+        self.slider_pos.setRange(0, max(1, int(dur_ms)))
+        self._update_time_lbl(self._player.position() if self._player else 0, dur_ms)
+
+    def _on_pos_changed(self, pos_ms: int):
+        if not self._seeking:
+            self.slider_pos.setValue(int(pos_ms))
+        dur_ms = self._player.duration() if self._player else 0
+        self._update_time_lbl(pos_ms, dur_ms)
+
+    def _update_time_lbl(self, pos_ms: int, dur_ms: int):
+        self.lbl_pos.setText(f"{fmt_ts(pos_ms / 1000.0)} / {fmt_ts(dur_ms / 1000.0)}")
+
+    def _commit_seek(self):
+        self._seeking = False
+        if self._player is not None:
+            self._player.setPosition(int(self.slider_pos.value()))
+
+    def _on_vol_changed(self, val: int):
+        if self._audio_out is not None:
+            self._audio_out.setVolume(max(0.0, min(1.0, val / 100.0)))
+
+    def closeEvent(self, event):
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
+        super().closeEvent(event)
+
+
 class _AudioPlayerBar(QFrame):
     """
     Bottom Audio Player Dock for synchronized transcript playback.
     Emits `position_changed(sec)` at ~12Hz during playback so transcript cards highlight & auto-scroll.
     """
     position_changed = Signal(float)
+    watch_video_requested = Signal()
     _audio_loaded = Signal(int, object, int, float)  # (gen, samples, sample_rate, duration_sec)
 
     def __init__(self, parent=None):
@@ -1393,6 +1757,8 @@ class _AudioPlayerBar(QFrame):
         self.current_sec: float = 0.0
         self.is_playing: bool = False
         self.speed: float = 1.0
+        self.volume: float = 1.0
+        self.is_muted: bool = False
         self._play_wall_t0: float = 0.0
         self._play_offset_sec: float = 0.0
         self._segment_end_sec: Optional[float] = None
@@ -1518,7 +1884,60 @@ class _AudioPlayerBar(QFrame):
         )
         self.btn_speed.clicked.connect(self._cycle_speed)
         lay.addWidget(self.btn_speed)
+
+        # 9. Mute toggle + Volume slider
+        self.btn_mute = QPushButton("🔊")
+        self.btn_mute.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mute.setFixedSize(28, 26)
+        self.btn_mute.setToolTip("Mute / Unmute" if is_english() else "静音 / 取消静音")
+        self.btn_mute.setStyleSheet(
+            f"QPushButton{{background:transparent; color:{C_TEXT}; border:none; border-radius:6px; font-size:13px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover};}}"
+        )
+        self.btn_mute.clicked.connect(self._toggle_mute)
+        lay.addWidget(self.btn_mute)
+
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(100)
+        self.vol_slider.setFixedWidth(64)
+        self.vol_slider.setToolTip("Volume" if is_english() else "调节音量")
+        self.vol_slider.valueChanged.connect(self._on_volume_slider_changed)
+        lay.addWidget(self.vol_slider)
+
+        # 10. Watch Video button (shown when recording MP4 exists)
+        self.btn_video = QPushButton("▶ Video" if is_english() else "▶ 录像")
+        self.btn_video.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_video.setFixedHeight(26)
+        self.btn_video.setToolTip("Replay recorded meeting video" if is_english() else "播放本场会议录像")
+        self.btn_video.setStyleSheet(
+            f"QPushButton{{background:{C.accent_tint}; color:{C.accent}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;"
+            f" font-family:{FONT}; font-size:11.5px; font-weight:600; padding:0 9px;}}"
+            f"QPushButton:hover{{background:{C.accent}; color:#FFFFFF;}}"
+        )
+        self.btn_video.clicked.connect(self.watch_video_requested.emit)
+        self.btn_video.hide()
+        lay.addWidget(self.btn_video)
+
         self.refresh_language()
+
+    def set_video_available(self, available: bool):
+        if hasattr(self, "btn_video"):
+            self.btn_video.setVisible(bool(available))
+
+    def _toggle_mute(self):
+        self.is_muted = not self.is_muted
+        self.btn_mute.setText("🔇" if (self.is_muted or self.volume <= 0.001) else "🔊")
+        if self.is_playing:
+            self._start_sd_from(self.current_sec, self._segment_end_sec)
+
+    def _on_volume_slider_changed(self, val: int):
+        self.volume = max(0.0, min(1.0, float(val) / 100.0))
+        if self.volume > 0.0 and self.is_muted:
+            self.is_muted = False
+        self.btn_mute.setText("🔇" if (self.is_muted or self.volume <= 0.001) else "🔊")
+        if self.is_playing:
+            self._start_sd_from(self.current_sec, self._segment_end_sec)
 
     def refresh_language(self):
         en = is_english()
@@ -1526,6 +1945,13 @@ class _AudioPlayerBar(QFrame):
         self.btn_play.setToolTip("Play / Pause audio" if en else "播放 / 暂停会议录音")
         self.btn_fwd.setToolTip("Forward 5s" if en else "快进 5 秒")
         self.btn_speed.setToolTip("Playback speed" if en else "切换回放倍速")
+        if hasattr(self, "btn_mute"):
+            self.btn_mute.setToolTip("Mute / Unmute" if en else "静音 / 取消静音")
+        if hasattr(self, "vol_slider"):
+            self.vol_slider.setToolTip("Volume" if en else "调节音量")
+        if hasattr(self, "btn_video"):
+            self.btn_video.setText("▶ Video" if en else "▶ 录像")
+            self.btn_video.setToolTip("Replay recorded meeting video" if en else "播放本场会议录像")
         if self.lbl_speaker_now.text() in ("点击逐字稿即可定位", "点击逐字稿定位回放", "Click transcript to seek audio", ""):
             self.lbl_speaker_now.setText(tr("hist_player_hint"))
 
@@ -1549,7 +1975,7 @@ class _AudioPlayerBar(QFrame):
 
         if wav_path and wav_path.exists() and wav_path.stat().st_size > 44:
             self.btn_play.setEnabled(False)
-            self.lbl_speaker_now.setText("正在加载音频...")
+            self.lbl_speaker_now.setText("Loading audio..." if is_english() else "正在加载音频...")
             target_path = Path(wav_path)
 
             def _bg_decode():
@@ -1684,6 +2110,10 @@ class _AudioPlayerBar(QFrame):
                 xp = np.arange(len(slice_samples), dtype=np.float32)
                 x_new = np.linspace(0, len(slice_samples) - 1, out_len, dtype=np.float32)
                 play_samples = np.interp(x_new, xp, slice_samples).astype(np.float32)
+            # Apply volume / mute gain cleanly before playback
+            gain = 0.0 if self.is_muted else float(self.volume)
+            if abs(gain - 1.0) > 1e-3:
+                play_samples = (play_samples * gain).astype(np.float32)
             # Keep native hardware sample rate so audio drivers don't reject 1.25x/1.5x rates
             sd.play(play_samples, samplerate=self._sample_rate)
             self._play_offset_sec = start_sec
@@ -1801,12 +2231,17 @@ class _TranscriptSegmentCard(QFrame):
         avatar_pm: QPixmap,
         on_play_click: Callable[[float, float], None],
         on_rename_click: Callable[[str, QPixmap, Optional[str]], None],
+        on_edit_click: Optional[Callable[[Dict], None]] = None,
+        on_reassign_click: Optional[Callable[[Dict], None]] = None,
+        on_delete_click: Optional[Callable[[Dict], None]] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.setObjectName("tcard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+        self.group = group
+        self.raw_indices = list(group.get("raw_indices") or [])
         self.speaker = str(group.get("speaker", "发言人 1"))
         self.avatar_path = str(group.get("avatar_path") or "")
         self.start_sec = float(group.get("start", 0) or 0)
@@ -1871,6 +2306,37 @@ class _TranscriptSegmentCard(QFrame):
         btn_ren.clicked.connect(lambda: on_rename_click(self.speaker, self.avatar_pm, self.avatar_path))
         h_row.addWidget(btn_ren)
         h_row.addStretch()
+
+        _act_css = (
+            f"QPushButton{{background:transparent; color:{C_TER}; border:none; border-radius:4px;"
+            f" font-family:{FONT}; font-size:11px; padding:1px 5px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; color:{C_BLUE};}}"
+        )
+        if on_reassign_click is not None:
+            btn_re = QPushButton("⇄" if en else "改人")
+            btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_re.setToolTip("Reassign speaker for this line only" if en else "仅修改本句的发言人")
+            btn_re.setStyleSheet(_act_css)
+            btn_re.clicked.connect(lambda _=False, g=group: on_reassign_click(g))
+            h_row.addWidget(btn_re)
+        if on_edit_click is not None:
+            btn_ed = QPushButton("✎")
+            btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_ed.setToolTip("Edit transcript text" if en else "编辑本句文字")
+            btn_ed.setStyleSheet(_act_css)
+            btn_ed.clicked.connect(lambda _=False, g=group: on_edit_click(g))
+            h_row.addWidget(btn_ed)
+        if on_delete_click is not None:
+            btn_del = QPushButton("✕")
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_del.setToolTip("Delete this line" if en else "删除本句")
+            btn_del.setStyleSheet(
+                f"QPushButton{{background:transparent; color:{C_TER}; border:none; border-radius:4px;"
+                f" font-family:{FONT}; font-size:11px; padding:1px 5px;}}"
+                f"QPushButton:hover{{background:#FDECEC; color:{C.rec};}}"
+            )
+            btn_del.clicked.connect(lambda _=False, g=group: on_delete_click(g))
+            h_row.addWidget(btn_del)
         col.addLayout(h_row)
 
         self.body_lbl = _label(_html.escape(self.raw_text).replace("\n", "<br>"), 14, C_TEXT, wrap=True)
@@ -2042,17 +2508,6 @@ class _MeetingListItemWidget(QWidget):
         row.addWidget(self.lbl_title, 1)
 
         self._badge: Optional[QLabel] = None
-        if has_ai:
-            badge = _label("AI Summary" if is_english() else "AI 纪要", 10, C.accent, 600)
-            badge.setStyleSheet(
-                badge.styleSheet()
-                + f"background:{C.accent_tint}; border-radius:4px; padding:1px 6px;"
-            )
-            badge.setFixedHeight(18)
-            badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-            self._badge = badge
-            row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-
         lay.addLayout(row)
 
         m = _label(meta, 11.5, C.ink_tertiary)
@@ -2098,6 +2553,9 @@ class HistoryDialog(QDialog):
     _backfill_tr_ready = Signal(str, float)
     _bg_toast_requested = Signal(str)
     _bg_import_completed = Signal(str)
+    _bg_import_progress = Signal(int, str)
+    _minutes_stream_sig = Signal(str, str, str)
+    _minutes_stage_sig = Signal(str, str, str)
 
     def __init__(self, parent=None, focus_session_id: Optional[str] = None, on_start_recording: Optional[Callable] = None):
         super().__init__(parent)
@@ -2116,6 +2574,13 @@ class HistoryDialog(QDialog):
         self._transcript_cards: List[_TranscriptSegmentCard] = []
         self._transcript_scroll: Optional[QScrollArea] = None
         self._last_active_card: Optional[_TranscriptSegmentCard] = None
+        self._ai_search_cache: Dict[str, Tuple[float, str]] = {}
+        self._minutes_editing: bool = False
+        self._active_stream_buffers: Dict[str, str] = {}
+        self._active_stream_stages: Dict[str, str] = {}
+        self._live_min_browser: Optional[_AutoHeightBrowser] = None
+        self._live_min_tag: Optional[QLabel] = None
+        self._live_min_session_id: str = ""
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._on_toast_timeout)
@@ -2125,6 +2590,10 @@ class HistoryDialog(QDialog):
         self._backfill_tr_ready.connect(self._on_backfill_tr_ready)
         self._bg_toast_requested.connect(self._show_toast)
         self._bg_import_completed.connect(self._on_import_completed)
+        self._bg_import_progress.connect(self._on_import_progress)
+        self._minutes_stream_sig.connect(self.on_minutes_stream_chunk)
+        self._minutes_stage_sig.connect(self.on_minutes_stage_changed)
+        self._import_progress_dlg: Optional[QProgressDialog] = None
 
         self._build_ui()
         self._floating_toast = _FloatingToast(self)
@@ -2325,11 +2794,36 @@ class HistoryDialog(QDialog):
         cl.setSpacing(0)
 
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(8)
         self.lbl_title = _label("", 19, C_TEXT, 700, wrap=True)
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.lbl_title.setMinimumWidth(220)
+        self.lbl_title.setMinimumWidth(180)
         head.addWidget(self.lbl_title, 1)
+
+        _hdr_icon_css = (
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:1px solid transparent; border-radius:{R.sm}px;"
+            f" padding:0;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.line_subtle};}}"
+        )
+        self.btn_edit_title = QPushButton("")
+        self.btn_edit_title.setIcon(self._make_hdr_icon("edit", C_SUB))
+        self.btn_edit_title.setIconSize(QSize(15, 15))
+        self.btn_edit_title.setFixedSize(30, 30)
+        self.btn_edit_title.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_edit_title.setToolTip("Edit meeting title" if is_english() else "修改会议标题")
+        self.btn_edit_title.setStyleSheet(_hdr_icon_css)
+        self.btn_edit_title.clicked.connect(self._rename_current_meeting_title)
+        head.addWidget(self.btn_edit_title)
+
+        self.btn_pin_meeting = QPushButton("")
+        self.btn_pin_meeting.setIcon(self._make_hdr_icon("pin", C_SUB))
+        self.btn_pin_meeting.setIconSize(QSize(15, 15))
+        self.btn_pin_meeting.setFixedSize(30, 30)
+        self.btn_pin_meeting.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pin_meeting.setToolTip("Pin / Unpin meeting" if is_english() else "置顶 / 取消置顶")
+        self.btn_pin_meeting.setStyleSheet(_hdr_icon_css)
+        self.btn_pin_meeting.clicked.connect(lambda: self._toggle_pin_meeting(self._current))
+        head.addWidget(self.btn_pin_meeting)
 
         btn_bar = QHBoxLayout()
         btn_bar.setSpacing(6)
@@ -2410,6 +2904,7 @@ class HistoryDialog(QDialog):
         # Bottom Interactive Audio Playback Bar (synchronized with Transcripts!)
         self.audio_player = _AudioPlayerBar(self)
         self.audio_player.position_changed.connect(self._on_audio_position_changed)
+        self.audio_player.watch_video_requested.connect(self._open_video_player)
         cl.addWidget(self.audio_player)
 
         # Empty-state overlay page (with custom Apple vector illustration)
@@ -2422,13 +2917,20 @@ class HistoryDialog(QDialog):
         illus_row.addStretch()
         el.addLayout(illus_row)
         el.addSpacing(12)
-        e1 = _label("还没有会议记录", 19, C_TEXT, 700)
-        e1.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        e2 = _label("点击桌面右侧悬浮球即可开始录制，结束后智能纪要与原声回放会出现在这里。", 13, C_SUB)
-        e2.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        el.addWidget(e1)
+        en_empty = is_english()
+        self.lbl_empty_title = _label("No meetings recorded yet" if en_empty else "还没有会议记录", 19, C_TEXT, 700)
+        self.lbl_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_empty_desc = _label(
+            "Click the floating orb on the right edge to start recording. AI minutes and audio replay will appear here."
+            if en_empty else
+            "点击桌面右侧悬浮球即可开始录制，结束后智能纪要与原声回放会出现在这里。",
+            13,
+            C_SUB,
+        )
+        self.lbl_empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(self.lbl_empty_title)
         el.addSpacing(6)
-        el.addWidget(e2)
+        el.addWidget(self.lbl_empty_desc)
         el.addStretch()
 
         self.global_speakers_page = self._build_global_speakers_page()
@@ -2461,12 +2963,57 @@ class HistoryDialog(QDialog):
                     first_match_card = card
 
         n_cards = len(self._transcript_cards)
+        en = is_english()
         if query and total_matches > 0:
-            self.seg_buttons[1].setText(f"逐字稿 ({total_matches} 处匹配)")
+            self.seg_buttons[1].setText(f"Transcript ({total_matches} hits)" if en else f"逐字稿 ({total_matches} 处匹配)")
             if self.stack.currentIndex() == 1 and first_match_card and self._transcript_scroll:
                 self._transcript_scroll.ensureWidgetVisible(first_match_card, 0, 70)
         else:
-            self.seg_buttons[1].setText(f"逐字稿 {n_cards}" if n_cards else "逐字稿")
+            self.seg_buttons[1].setText(tr("hist_tab_trans_n", n=n_cards) if n_cards else tr("hist_tab_trans"))
+
+    def _get_cached_ai_minutes_text(self, data: Dict) -> str:
+        p = ai_minutes_path(data)
+        if not p or not p.exists():
+            return ""
+        key = str(p)
+        try:
+            mt = p.stat().st_mtime
+        except Exception:
+            return ""
+        cached = self._ai_search_cache.get(key)
+        if cached and cached[0] == mt:
+            return cached[1]
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            txt = ""
+        self._ai_search_cache[key] = (mt, txt)
+        return txt
+
+    def _matches_fulltext_search(self, data: Dict, title_str: str, query_lower: str) -> bool:
+        if not query_lower:
+            return True
+        if query_lower in title_str.lower():
+            return True
+        if query_lower in str(data.get("folder") or "").lower():
+            return True
+        for t in (data.get("transcripts") or []):
+            if (
+                query_lower in str(t.get("text") or "").lower()
+                or query_lower in str(t.get("translation") or "").lower()
+                or query_lower in str(t.get("speaker") or "").lower()
+            ):
+                return True
+        for sl in (data.get("slides") or []):
+            if query_lower in str(sl.get("ocr_text") or "").lower():
+                return True
+        for bm in (data.get("bookmarks") or []):
+            if query_lower in str(bm.get("note") or "").lower() or query_lower in str(bm.get("speaker") or "").lower():
+                return True
+        ai_txt = self._get_cached_ai_minutes_text(data)
+        if ai_txt and query_lower in ai_txt.lower():
+            return True
+        return False
 
     def _load_list(self, focus_session_id: Optional[str] = None, reload: bool = False):
         if reload:
@@ -2483,17 +3030,21 @@ class HistoryDialog(QDialog):
                 return
             self.content_stack.setCurrentIndex(0)
 
+            # Sort pinned meetings first while keeping original chronological order within groups
+            indexed_items = list(enumerate(self.history_items))
+            indexed_items.sort(key=lambda pair: (0 if pair[1].get("pinned") else 1, pair[0]))
+
             last_group = None
             focus_item = None
             first_item = None
-            for idx, data in enumerate(self.history_items):
+            en = is_english()
+            for idx, data in indexed_items:
                 title_str = derive_meeting_title(data)
-                if query:
-                    trans_blob = " ".join(str(t.get("text", "")) for t in (data.get("transcripts") or []))
-                    if query not in title_str.lower() and query not in trans_blob.lower():
-                        continue
+                if query and not self._matches_fulltext_search(data, title_str, query):
+                    continue
 
-                grp = _group_label(str(data.get("date", "")))
+                is_pinned = bool(data.get("pinned"))
+                grp = ("📌 Pinned" if en else "📌 已置顶") if is_pinned else _group_label(str(data.get("date", "")))
                 if grp != last_group:
                     hdr = QListWidgetItem(grp)
                     hdr.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -2510,16 +3061,20 @@ class HistoryDialog(QDialog):
                 date = str(data.get("date", ""))
                 dur_disp = fmt_duration_i18n(str(data.get("duration", "")))
                 meta_bits = [date[11:16] if len(date) >= 16 else date, dur_disp]
+                fld = str(data.get("folder") or "").strip()
+                if fld:
+                    meta_bits.append(f"📁 {fld}")
                 if data.get("slides_count"):
                     sc = data.get("slides_count")
-                    meta_bits.append(f"{sc} slides" if is_english() else f"{sc} 页板书")
+                    meta_bits.append(f"{sc} slides" if en else f"{sc} 页板书")
                 has_valid_content = has_meaningful_meeting_content(
                     clean_transcripts(data.get("transcripts") or []),
                     data.get("slides") or [],
                 )
                 min_content, _ = load_meeting_minutes_content(data, auto_generate=False)
+                disp_title = f"📌 {title_str}" if is_pinned else title_str
                 w = _MeetingListItemWidget(
-                    title_str,
+                    disp_title,
                     "  ·  ".join(b for b in meta_bits if b),
                     bool(has_valid_content and min_content),
                 )
@@ -2596,10 +3151,22 @@ class HistoryDialog(QDialog):
             f"QMenu::item{{padding:7px 18px; border-radius:{R.xs}px; color:{C_TEXT}; font-family:{FONT}; font-size:12px;}}"
             f"QMenu::item:selected{{background:{C_BLUE}; color:{C.accent_on};}}"
         )
+        en = is_english()
+        is_pinned = bool(target_data.get("pinned"))
+        a_pin = menu.addAction(("Unpin" if is_pinned else "📌 Pin to Top") if en else ("取消置顶" if is_pinned else "📌 置顶会议"))
+        a_cat = menu.addAction("📁 Set Folder..." if en else "📁 设置分类文件夹...")
+        a_ren = menu.addAction("✎ Rename Title..." if en else "✎ 修改会议标题...")
+        menu.addSeparator()
         a_folder = menu.addAction(tr("hist_menu_folder"))
         a_del = menu.addAction(tr("hist_menu_delete"))
         act = menu.exec(self.list_widget.mapToGlobal(pos))
-        if act == a_folder:
+        if act == a_pin:
+            self._toggle_pin_meeting(target_data)
+        elif act == a_cat:
+            self._set_meeting_folder(target_data)
+        elif act == a_ren:
+            self._rename_meeting_title(target_data)
+        elif act == a_folder:
             self._open_folder(target_data)
         elif act == a_del:
             confirmed, del_disk = self._confirm(
@@ -2632,35 +3199,23 @@ class HistoryDialog(QDialog):
                     self._show_toast("已从列表中移除")
 
     def _refresh_meta_label(self, data: Dict):
-        slides = data.get("slides") or []
         groups = clean_transcripts(data.get("transcripts") or [])
-        d_str = _html.escape(_friendly_date(str(data.get("date", ""))))
-        dur_str = _html.escape(fmt_duration_i18n(str(data.get("duration", "-"))))
-        spk_cnt = len(groups)
-        sld_cnt = len(slides)
+        d_str = _friendly_date(str(data.get("date", "")))
+        dur_str = fmt_duration_i18n(str(data.get("duration", "-")))
+        spk_cnt = len({g["speaker"] for g in groups})
+        total_chars = sum(len(str(g.get("text") or "")) for g in groups)
         en = is_english()
 
-        spk_txt = f"{spk_cnt} segments" if en else f"{spk_cnt} 段发言"
-        sld_txt = f"{sld_cnt} slides" if en else f"{sld_cnt} 页板书"
-        dur_txt = f"Duration {dur_str}" if en else f"时长 {dur_str}"
-        spk_badge = (
-            f"<span style='background:{C.accent_tint}; color:{C_BLUE}; border-radius:6px; font-size:11.5px; font-weight:600;'>&nbsp;&nbsp;{spk_txt}&nbsp;&nbsp;</span>"
-            if spk_cnt > 0 else
-            f"<span style='background:{C.bg_sunken}; color:{C_SUB}; border-radius:6px; font-size:11.5px; font-weight:500;'>&nbsp;&nbsp;{spk_txt}&nbsp;&nbsp;</span>"
-        )
-        sld_badge = (
-            f"<span style='background:{C.bg_sunken}; color:{C.ink_primary}; border-radius:6px; font-size:11.5px; font-weight:600;'>&nbsp;&nbsp;{sld_txt}&nbsp;&nbsp;</span>"
-            if sld_cnt > 0 else
-            f"<span style='background:{C.bg_sunken}; color:{C_SUB}; border-radius:6px; font-size:11.5px; font-weight:500;'>&nbsp;&nbsp;{sld_txt}&nbsp;&nbsp;</span>"
-        )
-        html_meta = (
-            f"<span style='color:{C_SUB}; font-size:12px; font-weight:500;'>{d_str}</span>"
-            f" &nbsp;·&nbsp; "
-            f"<span style='background:{C.bg_sunken}; color:{C_SUB}; border-radius:6px; font-size:11.5px; font-weight:600;'>&nbsp;&nbsp;{dur_txt}&nbsp;&nbsp;</span>"
-            f" &nbsp; {spk_badge} &nbsp; {sld_badge}"
-        )
-        self.lbl_meta.setTextFormat(Qt.TextFormat.RichText)
-        self.lbl_meta.setText(html_meta)
+        parts = [d_str]
+        if dur_str and dur_str != "-":
+            parts.append(dur_str)
+        if spk_cnt > 0:
+            parts.append(f"{spk_cnt} speaker{'s' if spk_cnt != 1 else ''}" if en else f"{spk_cnt} 位发言人")
+        if total_chars > 0:
+            parts.append(f"{total_chars:,} chars" if en else f"{total_chars:,} 字")
+        meta_text = "  ·  ".join(parts)
+        self.lbl_meta.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_meta.setText(meta_text)
 
     # ---------------------------------------------------------- detail
     def _show_meeting(self, data: Dict):
@@ -2676,7 +3231,9 @@ class HistoryDialog(QDialog):
 
         has_valid_content = has_meaningful_meeting_content(groups, slides)
         min_content, min_kind = load_meeting_minutes_content(data, auto_generate=False)
-        if has_valid_content and not min_content:
+        cur_stage = self._active_stream_stages.get(str(data.get("session_id") or "")) or str(data.get("minutes_stage") or "")
+        is_already_streaming = cur_stage in ("streaming_fast", "fast_ready", "streaming_full")
+        if has_valid_content and not min_content and not is_already_streaming:
             sid_gen = str(data.get("session_id") or "")
             sdir_str = str(data.get("session_dir") or "")
             sdir_p = Path(sdir_str) if sdir_str else None
@@ -2743,6 +3300,17 @@ class HistoryDialog(QDialog):
             timeline_segs.append((s_t, e_t, cp[0]))
 
         self.audio_player.load_session_audio(wav_path, timeline_segs, fallback_duration=max_end)
+        self.audio_player.set_video_available(bool(self._resolve_session_video(data)))
+        self._minutes_editing = False
+        if hasattr(self, "btn_pin_meeting"):
+            is_p = bool(data.get("pinned"))
+            self.btn_pin_meeting.setIcon(self._make_hdr_icon("pin", C.accent if is_p else C_SUB))
+            self.btn_pin_meeting.setStyleSheet(
+                f"QPushButton{{background:{C.accent_tint if is_p else 'transparent'};"
+                f" border:1px solid {('rgba(37, 99, 235, 0.25)' if is_p else 'transparent')};"
+                f" border-radius:{R.sm}px; padding:0;}}"
+                f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.line_subtle};}}"
+            )
 
         cur_page = max(0, self.stack.currentIndex())
         while self.stack.count():
@@ -2778,9 +3346,10 @@ class HistoryDialog(QDialog):
             ir.addStretch()
             el.addLayout(ir)
             el.addSpacing(10)
-            t1 = _label("本场会议未检测到有效发言或板书内容", 16, C_TEXT, 600)
+            en_e = is_english()
+            t1 = _label("No speech or slides detected in this session" if en_e else "本场会议未检测到有效发言或板书内容", 16, C_TEXT, 600)
             t1.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            t2 = _label("未识别到足够的有效语音或演示画面，因此未生成会议纪要。", 13, C_SUB)
+            t2 = _label("Not enough voice or visual content was captured to generate meeting minutes." if en_e else "未识别到足够的有效语音或演示画面，因此未生成会议纪要。", 13, C_SUB)
             t2.setAlignment(Qt.AlignmentFlag.AlignCenter)
             el.addWidget(t1)
             el.addSpacing(6)
@@ -2790,96 +3359,311 @@ class HistoryDialog(QDialog):
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 10, 16, 16)
-        lay.setSpacing(14)
+        lay.setContentsMargins(0, 12, 16, 16)
+        lay.setSpacing(12)
 
-        # 1. Executive Metrics Ribbon (Compact single bar replacing the 4 hollow cards)
-        total_chars = sum(len(str(g["text"])) for g in groups)
-        speakers = len({g["speaker"] for g in groups})
-        ribbon = _MetricsRibbon(
-            duration=str(data.get("duration", "-")),
-            speakers=speakers or 0,
-            total_chars=total_chars,
-            slides_count=len(slides),
-            parent=inner,
-        )
-        lay.addWidget(ribbon)
-
-        # 2. Executive Summary Card (Always show minutes directly, never block behind CTA)
-        min_content, min_kind = load_meeting_minutes_content(data, auto_generate=False) if has_valid else (None, "")
-        if min_content:
-            src = QHBoxLayout()
-            src.setSpacing(10)
-            tpl_combo = QComboBox()
-            tpl_combo.setFixedHeight(28)
-            tpl_combo.setMinimumWidth(138)
-            tpl_combo.setStyleSheet(
-                f"QComboBox{{background:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong};"
-                f" border-radius:{R.sm}px; padding:2px 10px; font-family:{FONT}; font-size:12px;}}"
-                f"QComboBox::drop-down{{border:none; width:20px;}}"
-                f"QComboBox QAbstractItemView{{background:{C.bg_surface}; color:{C.ink_primary};"
-                f" selection-background-color:{C.accent_tint}; selection-color:{C.accent}; border:1px solid {C.line_strong};}}"
+        # 1. Highlight Bookmarks Strip (only shown when bookmarks exist)
+        bookmarks = data.get("bookmarks") or []
+        if bookmarks:
+            bm_frame = QFrame()
+            bm_frame.setFixedHeight(44)
+            bm_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            bm_frame.setStyleSheet(
+                f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
             )
-            cur_tpl = str(data.get("template_id") or "general")
-            sel_tpl_idx = 0
-            for idx_t, (tid, tlabel) in enumerate(get_minutes_template_options(is_english())):
-                tpl_combo.addItem(tlabel, tid)
-                if tid == cur_tpl:
-                    sel_tpl_idx = idx_t
-            tpl_combo.setCurrentIndex(sel_tpl_idx)
+            bm_lay = QHBoxLayout(bm_frame)
+            bm_lay.setContentsMargins(16, 0, 16, 0)
+            bm_lay.setSpacing(8)
+            bm_lbl = QLabel(
+                f"<span style='color:{C.accent}; font-size:13px;'>★</span>&nbsp;&nbsp;"
+                + ("Highlights" if is_english() else "会议重点")
+            )
+            bm_lbl.setTextFormat(Qt.TextFormat.RichText)
+            bm_lbl.setStyleSheet(
+                f"QLabel{{background:transparent; border:none; color:{C.ink_secondary};"
+                f" font-family:{FONT}; font-size:12px; font-weight:600;}}"
+            )
+            bm_lay.addWidget(bm_lbl)
 
-            if min_kind == "ai":
-                tag = _label(tr("hist_ai_badge"), 11.5, C.accent, 600)
-                tag.setStyleSheet(
-                    tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
+            vsep = QFrame()
+            vsep.setFixedSize(1, 14)
+            vsep.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+            bm_lay.addWidget(vsep)
+
+            for bm in bookmarks[:8]:
+                ts_val = float(bm.get("timestamp_sec") or 0.0)
+                ts_s = str(bm.get("time_str") or fmt_ts(ts_val))
+                raw_note = str(bm.get("note") or "").strip()
+                if raw_note in ("重点标记", "Highlight", ""):
+                    chip_txt = f"{ts_s} · " + ("Highlight" if is_english() else "重点")
+                else:
+                    chip_txt = f"{ts_s} · {raw_note[:20]}"
+                chip = QPushButton(chip_txt)
+                chip.setCursor(Qt.CursorShape.PointingHandCursor)
+                chip.setFixedHeight(26)
+                chip.setStyleSheet(
+                    f"QPushButton{{background:{C.bg_sunken}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
+                    f" border-radius:13px; font-family:{FONT}; font-size:11.5px; font-weight:500; padding:0 11px;}}"
+                    f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37, 99, 235, 0.30);}}"
                 )
-                src.addWidget(tag)
-                src.addStretch()
-                src.addWidget(tpl_combo)
+                chip.clicked.connect(lambda _=False, t=ts_val: self.audio_player.play_from(t, None))
+                bm_lay.addWidget(chip)
+            bm_lay.addStretch()
+            lay.addWidget(bm_frame)
 
-                regen = _pill_button(tr("hist_regen"))
-                regen.setFixedHeight(28)
-                regen.clicked.connect(lambda _=False, cb=tpl_combo: self._request_agent_summary(None, template_id=cb.currentData()))
-                src.addWidget(regen)
-            else:
-                tag = _label(tr("hist_auto_badge"), 11.5, C.accent, 600)
-                tag.setStyleSheet(
-                    tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
-                )
-                src.addWidget(tag)
-                src.addStretch()
-                src.addWidget(tpl_combo)
+        # 2. Unified Executive Summary Document Card (Toolbar cleanly integrated into card header)
+        sid_cur = str(data.get("session_id") or "")
+        cur_stage = self._active_stream_stages.get(sid_cur) or str(data.get("minutes_stage") or "")
+        stream_buf = self._active_stream_buffers.get(sid_cur, "")
+        is_streaming_now = cur_stage in ("streaming_fast", "streaming_full") or bool(stream_buf)
+        min_content, min_kind = load_meeting_minutes_content(data, auto_generate=False) if has_valid else (None, "")
+        fast_md = load_fast_minutes(data) if has_valid else None
+        ai_full_md = load_ai_minutes(data) if has_valid else None
+        has_dual_versions = bool(
+            fast_md
+            and ai_full_md
+            and fast_md.strip() != ai_full_md.strip()
+            and cur_stage not in ("streaming_fast", "streaming_full")
+        )
 
-                deepen = _pill_button(tr("hist_deepen"))
-                deepen.setFixedHeight(28)
-                deepen.clicked.connect(lambda _=False, cb=tpl_combo: self._request_agent_summary(None, template_id=cb.currentData()))
-                src.addWidget(deepen)
+        self._live_min_browser = None
+        self._live_min_tag = None
+        self._live_min_session_id = sid_cur
 
-            lay.addLayout(src)
+        if min_content or (has_valid and is_streaming_now):
+            en = is_english()
+            chevron_p = (Path(__file__).resolve().parent / "resources" / "chevron_down.png").as_posix()
 
-            # Elegant document card container
             doc_card = QFrame()
             doc_card.setObjectName("doc_card")
             doc_card.setStyleSheet(
                 f"QFrame#doc_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle};"
-                f" border-radius:{R.md}px; padding:18px 22px;}}"
+                f" border-radius:{R.md}px;}}"
             )
             doc_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
             dcl = QVBoxLayout(doc_card)
             dcl.setContentsMargins(0, 0, 0, 0)
+            dcl.setSpacing(0)
 
+            # Integrated sleek card header bar (uniform 28px controls, crisp vector icons)
+            hdr_wrap = QWidget()
+            hdr_wrap.setFixedHeight(52)
+            hdr_wrap.setStyleSheet("background:transparent;")
+            src = QHBoxLayout(hdr_wrap)
+            src.setContentsMargins(22, 0, 18, 0)
+            src.setSpacing(8)
+
+            if cur_stage == "streaming_fast":
+                badge_text = "Streaming Fast Brief..." if en else "极速速览生成中..."
+            elif cur_stage in ("fast_ready", "streaming_full"):
+                badge_text = "Fast Brief · Generating full minutes..." if en else "极速速览 · 后台生成完整版中..."
+            elif min_kind == "ai":
+                badge_text = "AI Structured Summary" if en else "本地大模型纪要"
+            else:
+                badge_text = "Auto Summary" if en else "自动结构化纪要"
+
+            tag = QLabel(f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;{badge_text}")
+            tag.setTextFormat(Qt.TextFormat.RichText)
+            tag.setStyleSheet(
+                f"QLabel{{background:transparent; border:none; color:{C.ink_secondary};"
+                f" font-family:{FONT}; font-size:12.5px; font-weight:600;}}"
+            )
+            src.addWidget(tag)
+            self._live_min_tag = tag
+
+            # Compact「速览 | 完整」toggle pill when both fast brief and full minutes are available
+            btn_view_fast = None
+            btn_view_full = None
+            if has_dual_versions:
+                vt_wrap = QFrame()
+                vt_wrap.setFixedHeight(28)
+                vt_wrap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+                vt_wrap.setStyleSheet(f"QFrame{{background:{C.bg_sunken}; border-radius:6px; border:none;}}")
+                vt_l = QHBoxLayout(vt_wrap)
+                vt_l.setContentsMargins(2, 2, 2, 2)
+                vt_l.setSpacing(2)
+                _vt_css = (
+                    f"QPushButton{{background:transparent; color:{C.ink_secondary}; border:none; border-radius:4px;"
+                    f" font-family:{FONT}; font-size:11.5px; font-weight:500; padding:0 9px;}}"
+                    f"QPushButton:checked{{background:{C.bg_surface}; color:{C.ink_primary}; font-weight:600;}}"
+                    f"QPushButton:hover:!checked{{color:{C.ink_primary};}}"
+                )
+                btn_view_fast = QPushButton("Brief" if en else "速览")
+                btn_view_full = QPushButton("Full" if en else "完整")
+                for b_v in (btn_view_fast, btn_view_full):
+                    b_v.setCheckable(True)
+                    b_v.setFixedHeight(22)
+                    b_v.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_v.setStyleSheet(_vt_css)
+                    vt_l.addWidget(b_v)
+                btn_view_full.setChecked(True)
+                src.addWidget(vt_wrap)
+
+            src.addStretch()
+
+            tpl_combo = QComboBox()
+            tpl_combo.setFixedHeight(28)
+            tpl_combo.setMinimumWidth(134)
+            tpl_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+            tpl_combo.setStyleSheet(
+                f"QComboBox{{background:{C.bg_canvas}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
+                f" border-radius:6px; padding:0 26px 0 10px; font-family:{FONT}; font-size:12px; font-weight:500;}}"
+                f"QComboBox:hover{{background:{C.bg_hover}; border-color:{C.line_strong};}}"
+                f"QComboBox::drop-down{{subcontrol-origin:padding; subcontrol-position:top right; border:none; width:22px; background:transparent;}}"
+                f"QComboBox::down-arrow{{image:url('{chevron_p}'); width:10px; height:10px;}}"
+                f"QComboBox QAbstractItemView{{background:{C.bg_surface}; color:{C.ink_primary};"
+                f" selection-background-color:{C.accent_tint}; selection-color:{C.accent};"
+                f" border:1px solid {C.line_strong}; border-radius:{R.sm}px; padding:4px; outline:none;}}"
+                f"QComboBox QAbstractItemView::item{{min-height:26px; padding:3px 8px; border-radius:4px;}}"
+            )
+            cur_tpl = str(data.get("template_id") or "general")
+            sel_tpl_idx = 0
+            for idx_t, (tid, tlabel) in enumerate(get_minutes_template_options(en)):
+                tpl_combo.addItem(tlabel, tid)
+                if tid == cur_tpl:
+                    sel_tpl_idx = idx_t
+            tpl_combo.setCurrentIndex(sel_tpl_idx)
+            src.addWidget(tpl_combo)
+
+            _bar_btn_css = (
+                f"QPushButton{{background:{C.bg_surface}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
+                f" border-radius:6px; font-family:{FONT}; font-size:12px; font-weight:500; padding:0 10px;}}"
+                f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_strong};}}"
+                f"QPushButton:disabled{{color:{C.ink_disabled}; background:{C.bg_canvas};}}"
+            )
+
+            if min_kind == "ai" or is_streaming_now:
+                btn_regen = QPushButton("Regenerate" if en else "重新生成")
+            else:
+                btn_regen = QPushButton("AI Enhance" if en else "AI 深化")
+            btn_regen.setIcon(self._make_hdr_icon("refresh", C_SUB))
+            btn_regen.setIconSize(QSize(13, 13))
+            btn_regen.setFixedHeight(28)
+            btn_regen.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_regen.setStyleSheet(_bar_btn_css)
+            btn_regen.clicked.connect(lambda _=False, cb=tpl_combo: self._request_agent_summary(None, template_id=cb.currentData()))
+            src.addWidget(btn_regen)
+
+            btn_edit_min = QPushButton("Edit" if en else "编辑")
+            btn_edit_min.setIcon(self._make_hdr_icon("edit", C_SUB))
+            btn_edit_min.setIconSize(QSize(13, 13))
+            btn_edit_min.setFixedHeight(28)
+            btn_edit_min.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_edit_min.setStyleSheet(_bar_btn_css)
+            src.addWidget(btn_edit_min)
+
+            dcl.addWidget(hdr_wrap)
+
+            # Subtle hairline divider between card header and Markdown body
+            hdr_sep = QFrame()
+            hdr_sep.setFixedHeight(1)
+            hdr_sep.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+            dcl.addWidget(hdr_sep)
+
+            # Document body container
+            body_wrap = QWidget()
+            body_wrap.setStyleSheet("background:transparent;")
+            body_l = QVBoxLayout(body_wrap)
+            body_l.setContentsMargins(22, 16, 22, 20)
+            body_l.setSpacing(10)
+
+            init_display_md = (
+                (stream_buf + " ▍")
+                if stream_buf
+                else (
+                    min_content
+                    if min_content
+                    else (
+                        "Generating ultra-fast 200-word summary..."
+                        if en
+                        else "正在极速提炼 200~300 字会议速览，请稍候..."
+                    )
+                )
+            )
             tb = _AutoHeightBrowser()
             f = QFont("Microsoft YaHei UI")
             f.setPixelSize(14)
             tb.document().setDefaultFont(f)
-            tb.document().setDocumentMargin(4)
-            tb.setHtml(_md_to_html(min_content))
+            tb.document().setDocumentMargin(2)
+            tb.setHtml(_md_to_html(init_display_md))
             tb.setStyleSheet(
-                f"QTextBrowser{{background:transparent; color:{C_TEXT}; border:none; padding:4px;"
+                f"QTextBrowser{{background:transparent; color:{C_TEXT}; border:none; padding:0;"
                 f" selection-background-color:{C.accent_tint};}}"
             )
-            dcl.addWidget(tb)
+            body_l.addWidget(tb)
             tb._sync_height()
+            self._live_min_browser = tb
+
+            ed_wrap = QWidget()
+            ed_lay = QVBoxLayout(ed_wrap)
+            ed_lay.setContentsMargins(0, 0, 0, 0)
+            ed_lay.setSpacing(8)
+            min_editor = QTextEdit()
+            min_editor.setPlainText(min_content or stream_buf or "")
+            min_editor.setMinimumHeight(340)
+            min_editor.setStyleSheet(
+                f"QTextEdit{{background:{C.bg_canvas}; color:{C_TEXT}; border:1px solid {C.line_strong};"
+                f" border-radius:{R.sm}px; padding:10px; font-family:{FONT}; font-size:13.5px; line-height:150%;}}"
+            )
+            ed_lay.addWidget(min_editor)
+            ed_btns = QHBoxLayout()
+            ed_btns.addStretch()
+            btn_ed_cancel = _pill_button(tr("cancel"))
+            btn_ed_cancel.setFixedHeight(28)
+            btn_ed_save = _pill_button("Save Minutes" if en else "保存纪要", primary=True)
+            btn_ed_save.setFixedHeight(28)
+            ed_btns.addWidget(btn_ed_cancel)
+            ed_btns.addWidget(btn_ed_save)
+            ed_lay.addLayout(ed_btns)
+            ed_wrap.hide()
+            body_l.addWidget(ed_wrap)
+            dcl.addWidget(body_wrap)
+
+            if btn_view_fast is not None and btn_view_full is not None:
+                def _show_fast_v():
+                    btn_view_fast.setChecked(True)
+                    btn_view_full.setChecked(False)
+                    if fast_md:
+                        tb.setHtml(_md_to_html(fast_md))
+                        tb._sync_height()
+                def _show_full_v():
+                    btn_view_full.setChecked(True)
+                    btn_view_fast.setChecked(False)
+                    if ai_full_md:
+                        tb.setHtml(_md_to_html(ai_full_md))
+                        tb._sync_height()
+                btn_view_fast.clicked.connect(_show_fast_v)
+                btn_view_full.clicked.connect(_show_full_v)
+
+            def _enter_edit():
+                self._minutes_editing = True
+                tb.hide()
+                doc_card.setMinimumHeight(420)
+                doc_card.setMaximumHeight(16777215)
+                ed_wrap.show()
+                btn_edit_min.setEnabled(False)
+
+            def _cancel_edit():
+                self._minutes_editing = False
+                ed_wrap.hide()
+                tb.show()
+                tb._sync_height()
+                btn_edit_min.setEnabled(True)
+
+            def _save_edit():
+                new_md_text = min_editor.toPlainText().strip()
+                if self._save_edited_minutes_markdown(data, new_md_text):
+                    self._minutes_editing = False
+                    tb.setHtml(_md_to_html(new_md_text))
+                    ed_wrap.hide()
+                    tb.show()
+                    tb._sync_height()
+                    btn_edit_min.setEnabled(True)
+                    self._show_toast("Minutes saved" if is_english() else "会议纪要已保存")
+
+            btn_edit_min.clicked.connect(_enter_edit)
+            btn_ed_cancel.clicked.connect(_cancel_edit)
+            btn_ed_save.clicked.connect(_save_edit)
             lay.addWidget(doc_card)
         else:
             # Short / single-utterance session: Present an elegant "Key Highlights" card instead of desert blankness
@@ -2898,13 +3682,25 @@ class HistoryDialog(QDialog):
             sid_cur = str(data.get("session_id") or "")
             sdir_cur = str(data.get("session_dir") or "")
             inflight_key = sid_cur or (str(Path(sdir_cur).resolve()) if sdir_cur else "")
+            en_sc = is_english()
             is_generating = bool(has_valid and inflight_key and inflight_key in self._auto_gen_inflight)
-            t_tag = _label("✦ 正在提炼智能纪要" if is_generating else "✦ 实时感知速览", 11.5, C.accent, 600)
+            t_tag = _label(
+                ("✦ Generating AI Minutes" if is_generating else "✦ Quick Overview")
+                if en_sc else
+                ("✦ 正在提炼智能纪要" if is_generating else "✦ 实时感知速览"),
+                11.5,
+                C.accent,
+                600,
+            )
             t_tag.setStyleSheet(
                 t_tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
             )
             tag_row.addWidget(t_tag)
-            desc_txt = "正在后台生成结构化会议纪要，完成后将自动刷新" if is_generating else "本场会议内容精炼，已完整同步"
+            desc_txt = (
+                ("Generating structured AI minutes in background; will refresh automatically" if is_generating else "Concise session synced cleanly")
+                if en_sc else
+                ("正在后台生成结构化会议纪要，完成后将自动刷新" if is_generating else "本场会议内容精炼，已完整同步")
+            )
             tag_desc = _label(desc_txt, 12.5, C_SUB)
             tag_row.addWidget(tag_desc)
             tag_row.addStretch()
@@ -2919,7 +3715,7 @@ class HistoryDialog(QDialog):
                     p_row.setSpacing(4)
                     meta_row = QHBoxLayout()
                     meta_row.setSpacing(8)
-                    spk_lbl = _label(str(g.get("speaker", "发言人")), 12, C_TEXT, 600)
+                    spk_lbl = _label(display_speaker_name(str(g.get("speaker", "发言人 1"))), 12, C_TEXT, 600)
                     ts_lbl = _label(fmt_ts(float(g.get("start", 0))), 11.5, C_SUB)
                     meta_row.addWidget(spk_lbl)
                     meta_row.addWidget(ts_lbl)
@@ -2941,8 +3737,9 @@ class HistoryDialog(QDialog):
                         continue
                     p_row = QVBoxLayout()
                     p_row.setSpacing(4)
+                    sl_prefix = "Slide" if en_sc else "板书"
                     sl_lbl = _label(
-                        f"板书 #{sl.get('slide_index', 1)} · {fmt_ts(float(sl.get('timestamp_sec') or 0))}",
+                        f"{sl_prefix} #{sl.get('slide_index', 1)} · {fmt_ts(float(sl.get('timestamp_sec') or 0))}",
                         12,
                         C_TEXT,
                         600,
@@ -2958,10 +3755,16 @@ class HistoryDialog(QDialog):
             # Direct action button to jump to full transcripts or slides tab
             btn_row = QHBoxLayout()
             if groups:
-                go_trans = _pill_button("查看完整逐字稿与发言分析 →", primary=True)
+                go_trans = _pill_button(
+                    "View Full Transcript & Speakers →" if en_sc else "查看完整逐字稿与发言分析 →",
+                    primary=True,
+                )
                 go_trans.clicked.connect(lambda: self._switch_tab(1))
             else:
-                go_trans = _pill_button("查看完整板书抓拍 →", primary=True)
+                go_trans = _pill_button(
+                    "View All Captured Slides →" if en_sc else "查看完整板书抓拍 →",
+                    primary=True,
+                )
                 go_trans.clicked.connect(lambda: self._switch_tab(2))
             btn_row.addWidget(go_trans)
             btn_row.addStretch()
@@ -3003,7 +3806,7 @@ class HistoryDialog(QDialog):
             ir.addStretch()
             lay.addLayout(ir)
             lay.addSpacing(8)
-            e = _label("本场未识别到有效语音。", 14, C_SUB, 500)
+            e = _label("No speech detected in this meeting." if is_english() else "本场未识别到有效语音。", 14, C_SUB, 500)
             e.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lay.addWidget(e)
             lay.addStretch()
@@ -3032,6 +3835,9 @@ class HistoryDialog(QDialog):
                 avatar_pm=av_pm,
                 on_play_click=lambda st, ed: self.audio_player.play_from(st, ed),
                 on_rename_click=self._prompt_rename_speaker,
+                on_edit_click=self._edit_transcript_group,
+                on_reassign_click=self._reassign_transcript_group_speaker,
+                on_delete_click=self._delete_transcript_group,
                 parent=inner,
             )
             self._transcript_cards.append(card)
@@ -3221,6 +4027,16 @@ class HistoryDialog(QDialog):
                 else:
                     self._save_history()
 
+                # Also sync ai_minutes.md so action-item owners & speaker stances update immediately
+                try:
+                    if sync_speaker_rename_in_ai_minutes(self._current, old_name, new_name):
+                        p_ai = self._ai_file(self._current)
+                        if p_ai and p_ai.exists():
+                            self._ai_mtime = p_ai.stat().st_mtime
+                            self._ai_search_cache.pop(str(p_ai), None)
+                except Exception as e:
+                    print(f"[HistoryDialog] Sync ai_minutes speaker rename error: {e}")
+
                 # Also update meeting_minutes.md on disk if it exists
                 if sdir and Path(sdir).exists():
                     try:
@@ -3393,6 +4209,8 @@ class HistoryDialog(QDialog):
         lay.addWidget(header)
 
         # 2. Enrolled Speakers List
+        if hasattr(self, "btn_speakers_mic"):
+            self.btn_speakers_mic.setText("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
         from meeting_copilot.core.speaker_matcher import SpeakerMatcher
         from meeting_copilot.config import SPEAKERS_FILE
         sm = SpeakerMatcher(SPEAKERS_FILE, lazy_model=True)
@@ -3601,17 +4419,358 @@ class HistoryDialog(QDialog):
             return None
         return ai_minutes_path(data)
 
+    # ---------------------------------------------------------- Batch 3: Editing, Video, Pin & Folder
+    def _resolve_session_video(self, data: Optional[Dict]) -> Optional[Path]:
+        if not data:
+            return None
+        for key in ("final_video_path",):
+            vp = data.get(key)
+            if vp:
+                p_vp = Path(str(vp))
+                if p_vp.is_file() and p_vp.stat().st_size > 1024:
+                    return p_vp
+        sdir = data.get("session_dir")
+        if sdir:
+            sd_p = Path(str(sdir))
+            for fname in ("meeting_final.mp4", "raw_camera.mp4", "meeting.mp4"):
+                cand = sd_p / fname
+                if cand.is_file() and cand.stat().st_size > 1024:
+                    return cand
+        sid = data.get("session_id")
+        if sid:
+            from meeting_copilot.config import RECORDINGS_DIR
+            for fname in ("meeting_final.mp4", "raw_camera.mp4", "meeting.mp4"):
+                cand = RECORDINGS_DIR / str(sid) / fname
+                if cand.is_file() and cand.stat().st_size > 1024:
+                    return cand
+        return None
+
+    def _open_video_player(self):
+        vp = self._resolve_session_video(self._current)
+        if not vp:
+            self._show_toast("No video file found" if is_english() else "未找到本场会议录像文件")
+            return
+        self.audio_player.pause_playback()
+        title = derive_meeting_title(self._current) if self._current else ""
+        dlg = _VideoPlaybackDialog(vp, title=title, parent=self)
+        dlg.exec()
+
+    @staticmethod
+    def _make_hdr_icon(kind: str, color_hex: str = C_SUB):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QIcon, QPolygonF
+        pm = QPixmap(30, 30)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color_hex), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "edit":
+            # Crisp minimal pencil icon
+            poly = QPolygonF([
+                QPointF(19.5, 6.5),
+                QPointF(23.5, 10.5),
+                QPointF(11.5, 22.5),
+                QPointF(6.5, 23.5),
+                QPointF(7.5, 18.5),
+            ])
+            p.drawPolygon(poly)
+            p.drawLine(QPointF(16.8, 9.2), QPointF(20.8, 13.2))
+        elif kind == "pin":
+            # Crisp minimal pushpin icon (tilted 45deg)
+            p.drawLine(QPointF(16.0, 6.5), QPointF(23.5, 14.0))
+            p.drawLine(QPointF(17.5, 8.0), QPointF(11.5, 13.5))
+            p.drawLine(QPointF(22.0, 12.5), QPointF(16.5, 18.5))
+            p.drawLine(QPointF(9.5, 11.5), QPointF(18.5, 20.5))
+            p.drawLine(QPointF(13.5, 16.5), QPointF(6.5, 23.5))
+        elif kind == "refresh":
+            # Crisp circular refresh arrow
+            p.drawArc(QRectF(6.5, 6.5, 17.0, 17.0), 40 * 16, 290 * 16)
+            p.drawLine(QPointF(20.5, 6.5), QPointF(22.2, 11.5))
+            p.drawLine(QPointF(17.2, 11.2), QPointF(22.2, 11.5))
+        p.end()
+        return QIcon(pm)
+
+    def _rename_current_meeting_title(self):
+        if self._current:
+            self._rename_meeting_title(self._current)
+
+    def _rename_meeting_title(self, target_data: Optional[Dict]):
+        if not target_data:
+            return
+        en = is_english()
+        cur_t = derive_meeting_title(target_data)
+        new_t, ok = WinInputDialog.get_text(
+            self,
+            "Rename Meeting" if en else "修改会议标题",
+            "Enter a new title for this meeting:" if en else "输入新的会议标题：",
+            text=cur_t,
+            placeholder="Meeting title..." if en else "请输入会议标题...",
+        )
+        new_t = (new_t or "").strip()
+        if not ok or not new_t or new_t == cur_t:
+            return
+        target_data["custom_title"] = new_t
+        target_data["title"] = new_t
+        sid = str(target_data.get("session_id") or "")
+        if sid:
+            update_history_item(sid, lambda d, t=new_t: {**d, "custom_title": t, "title": t})
+        else:
+            self._save_history()
+        if self._current is target_data or (sid and self._current and sid == str(self._current.get("session_id") or "")):
+            self._current["custom_title"] = new_t
+            self._current["title"] = new_t
+            self.lbl_title.setText(new_t)
+            self.lbl_title.setToolTip(new_t)
+        self._load_list(focus_session_id=sid or None)
+        self._show_toast("Title updated" if en else "会议标题已更新")
+
+    def _toggle_pin_meeting(self, target_data: Optional[Dict]):
+        if not target_data:
+            return
+        en = is_english()
+        new_pinned = not bool(target_data.get("pinned"))
+        target_data["pinned"] = new_pinned
+        sid = str(target_data.get("session_id") or "")
+        if sid:
+            update_history_item(sid, lambda d, p=new_pinned: {**d, "pinned": p})
+        else:
+            self._save_history()
+        if self._current is target_data or (sid and self._current and sid == str(self._current.get("session_id") or "")):
+            self._current["pinned"] = new_pinned
+        self._load_list(focus_session_id=sid or None)
+        if self._current is target_data:
+            self._show_meeting(self._current)
+        self._show_toast(
+            ("Pinned to top" if new_pinned else "Unpinned") if en else ("已置顶会议" if new_pinned else "已取消置顶")
+        )
+
+    def _set_meeting_folder(self, target_data: Optional[Dict]):
+        if not target_data:
+            return
+        en = is_english()
+        cur_f = str(target_data.get("folder") or "").strip()
+        existing = sorted({str(d.get("folder") or "").strip() for d in self.history_items if str(d.get("folder") or "").strip()})
+        choices = [""] + existing
+        if cur_f and cur_f not in choices:
+            choices.append(cur_f)
+        new_f, ok = WinInputDialog.get_choice(
+            self,
+            "Set Folder / Category" if en else "设置分类文件夹",
+            "Select or enter folder name (leave empty to clear):" if en else "选择或输入分类名称（留空则清除分类）：",
+            items=choices,
+            current=cur_f,
+            editable=True,
+            allow_empty=True,
+        )
+        if not ok:
+            return
+        clean_f = (new_f or "").strip()[:30]
+        target_data["folder"] = clean_f
+        sid = str(target_data.get("session_id") or "")
+        if sid:
+            update_history_item(sid, lambda d, fl=clean_f: {**d, "folder": fl})
+        else:
+            self._save_history()
+        if self._current is target_data or (sid and self._current and sid == str(self._current.get("session_id") or "")):
+            self._current["folder"] = clean_f
+        self._load_list(focus_session_id=sid or None)
+        self._show_toast(
+            (f"Moved to folder '{clean_f}'" if clean_f else "Folder cleared")
+            if en else
+            (f"已归入分类「{clean_f}」" if clean_f else "已清除分类")
+        )
+
+    def _save_edited_minutes_markdown(self, data: Dict, new_md: str) -> bool:
+        if not data or not new_md:
+            return False
+        p = ai_minutes_path(data)
+        if not p:
+            return False
+        try:
+            from meeting_copilot.config import _atomic_write_text
+            _atomic_write_text(p, new_md)
+            self._ai_mtime = p.stat().st_mtime if p.exists() else 0.0
+            self._ai_search_cache.pop(str(p), None)
+            # Update derived title if user hasn't set a custom_title
+            if not str(data.get("custom_title") or "").strip():
+                for line in new_md.splitlines():
+                    if line.startswith("# "):
+                        t_h1 = line[2:].strip()[:40]
+                        if t_h1:
+                            data["title"] = t_h1
+                            sid = str(data.get("session_id") or "")
+                            if sid:
+                                update_history_item(sid, lambda d, t=t_h1: {**d, "title": t})
+                            self.lbl_title.setText(t_h1)
+                        break
+            return True
+        except Exception as e:
+            print(f"[HistoryDialog] Save edited minutes error: {e}")
+            return False
+
+    def _persist_transcripts_change(self, updated_transcripts: List[Dict]):
+        if not self._current:
+            return
+        self._current["transcripts"] = updated_transcripts
+        sid = str(self._current.get("session_id") or "")
+        if sid:
+            update_history_item(sid, lambda d, trs=updated_transcripts: {**d, "transcripts": list(trs)})
+        else:
+            self._save_history()
+        sdir = self._current.get("session_dir")
+        if sdir and Path(str(sdir)).exists():
+            try:
+                from meeting_copilot.config import _atomic_write_text
+                md_p = Path(str(sdir)) / "meeting_minutes.md"
+                new_md = build_meeting_markdown(
+                    session_id=sid,
+                    title=derive_meeting_title(self._current),
+                    started_at=str(self._current.get("date", "")),
+                    ended_at=str(self._current.get("date", "")),
+                    duration_str=str(self._current.get("duration", "")),
+                    transcripts=updated_transcripts,
+                    slides=self._current.get("slides") or [],
+                    slides_pdf_path=str(self._current.get("slides_pdf_path") or ""),
+                )
+                _atomic_write_text(md_p, new_md)
+            except Exception as e:
+                print(f"[HistoryDialog] Persist transcripts markdown error: {e}")
+        self._show_meeting(self._current)
+        self._switch_tab(1)
+
+    def _resolve_group_raw_indices(self, group: Dict, all_t: List[Dict]) -> List[int]:
+        raw_idxs = [int(i) for i in (group.get("raw_indices") or []) if 0 <= int(i) < len(all_t)]
+        if raw_idxs:
+            return raw_idxs
+        st = float(group.get("start", 0) or 0)
+        ed = float(group.get("end", st) or st)
+        spk = str(group.get("speaker") or "")
+        matched = [
+            i for i, seg in enumerate(all_t)
+            if str(seg.get("speaker") or "") == spk
+            and (st - 0.1) <= float(seg.get("start", 0) or 0) <= (ed + 0.1)
+        ]
+        return matched
+
+    def _edit_transcript_group(self, group: Dict):
+        if not self._current:
+            return
+        all_t = [dict(t) for t in (self._current.get("transcripts") or [])]
+        idxs = self._resolve_group_raw_indices(group, all_t)
+        if not idxs:
+            return
+        en = is_english()
+        cur_txt = str(group.get("text") or "")
+        new_txt, ok = WinInputDialog.get_multiline(
+            self,
+            "Edit Transcript" if en else "编辑逐字稿",
+            "Modify the transcript text for this segment:" if en else "修改本段逐字稿文字（Ctrl+Enter 快速保存）：",
+            text=cur_txt,
+        )
+        new_txt = (new_txt or "").strip()
+        if not ok or not new_txt or new_txt == cur_txt:
+            return
+        # Collapse merged group cleanly into its first raw segment so edits stick without duplication
+        first_idx = idxs[0]
+        all_t[first_idx]["text"] = new_txt
+        all_t[first_idx]["end"] = max(float(all_t[i].get("end", 0) or 0) for i in idxs)
+        for drop_i in sorted(idxs[1:], reverse=True):
+            all_t.pop(drop_i)
+        self._persist_transcripts_change(all_t)
+        self._show_toast("Transcript updated" if en else "逐字稿已更新")
+
+    def _delete_transcript_group(self, group: Dict):
+        if not self._current:
+            return
+        all_t = [dict(t) for t in (self._current.get("transcripts") or [])]
+        idxs = self._resolve_group_raw_indices(group, all_t)
+        if not idxs:
+            return
+        en = is_english()
+        ok, _ = self._confirm(
+            "Delete this transcript line?" if en else "删除这条逐字稿？",
+            "This removes the selected sentence from this meeting record." if en else "将从当前会议记录中删除该条发言文本。",
+            show_disk_option=False,
+        )
+        if not ok:
+            return
+        for drop_i in sorted(idxs, reverse=True):
+            all_t.pop(drop_i)
+        self._persist_transcripts_change(all_t)
+        self._show_toast("Line deleted" if en else "已删除该条逐字稿")
+
+    def _reassign_transcript_group_speaker(self, group: Dict):
+        if not self._current:
+            return
+        all_t = [dict(t) for t in (self._current.get("transcripts") or [])]
+        idxs = self._resolve_group_raw_indices(group, all_t)
+        if not idxs:
+            return
+        en = is_english()
+        cur_spk = str(group.get("speaker") or "发言人 1")
+        # Build speaker candidate list (current meeting speakers + enrolled DB speakers)
+        spk_avatar_map: Dict[str, str] = {}
+        cands: List[str] = []
+        for seg in all_t:
+            sn = str(seg.get("speaker") or "").strip()
+            if sn:
+                if sn not in cands:
+                    cands.append(sn)
+                if seg.get("avatar_path") and sn not in spk_avatar_map:
+                    spk_avatar_map[sn] = str(seg["avatar_path"])
+        try:
+            from meeting_copilot.core.speaker_matcher import load_speakers_db
+            from meeting_copilot.config import SPEAKERS_FILE
+            db = load_speakers_db(SPEAKERS_FILE)
+            for sn, info in db.items():
+                if sn not in cands:
+                    cands.append(sn)
+                if info.get("avatar_path") and sn not in spk_avatar_map:
+                    spk_avatar_map[sn] = str(info["avatar_path"])
+        except Exception:
+            pass
+        if cur_spk not in cands:
+            cands.insert(0, cur_spk)
+
+        new_spk, ok = WinInputDialog.get_choice(
+            self,
+            "Reassign Speaker (Single Line)" if en else "单句修改发言人",
+            "Assign this line to speaker (select or type new name):" if en else "将该句归属给发言人（可下拉选择或直接输入姓名）：",
+            items=cands,
+            current=cur_spk,
+            editable=True,
+        )
+        new_spk = (new_spk or "").strip()
+        if not ok or not new_spk or new_spk == cur_spk:
+            return
+        new_av = spk_avatar_map.get(new_spk)
+        for i in idxs:
+            all_t[i]["speaker"] = new_spk
+            if new_av:
+                all_t[i]["avatar_path"] = new_av
+            elif all_t[i].get("avatar_path") == group.get("avatar_path"):
+                all_t[i]["avatar_path"] = None
+        self._persist_transcripts_change(all_t)
+        self._show_toast(
+            f"Reassigned line to {new_spk}" if en else f"已将本句发言人修改为「{new_spk}」"
+        )
+
     def _check_ai_minutes(self):
+        if getattr(self, "_minutes_editing", False):
+            return
         p = self._ai_file(self._current)
         if not p or not self._current:
             return
         mt = p.stat().st_mtime if p.exists() else 0.0
         if mt != self._ai_mtime:
             self._ai_mtime = mt
+            self._ai_search_cache.pop(str(p), None)
             ai_md = load_ai_minutes(self._current)
             sid = str(self._current.get("session_id") or "")
             new_title = None
-            if ai_md:
+            if ai_md and not str(self._current.get("custom_title") or "").strip():
                 for line in ai_md.splitlines():
                     if line.startswith("# "):
                         new_title = line[2:].strip()[:40]
@@ -3640,18 +4799,24 @@ class HistoryDialog(QDialog):
 
             cur_it = self.list_widget.currentItem()
             if cur_it is not None:
+                en_now = is_english()
                 date = str(self._current.get("date", ""))
-                meta_bits = [date[11:16] if len(date) >= 16 else date, str(self._current.get("duration", ""))]
+                dur_disp = fmt_duration_i18n(str(self._current.get("duration", "")))
+                meta_bits = [date[11:16] if len(date) >= 16 else date, dur_disp]
+                fld = str(self._current.get("folder") or "").strip()
+                if fld:
+                    meta_bits.append(f"📁 {fld}")
                 if self._current.get("slides_count"):
-                    meta_bits.append(f"{self._current.get('slides_count')} 页板书")
-                self.list_widget.setItemWidget(
-                    cur_it,
-                    _MeetingListItemWidget(
-                        title_str,
-                        "  ·  ".join(b for b in meta_bits if b),
-                        bool(has_valid_content and ai_md),
-                    ),
+                    sc = self._current.get("slides_count")
+                    meta_bits.append(f"{sc} slides" if en_now else f"{sc} 页板书")
+                disp_title = f"📌 {title_str}" if self._current.get("pinned") else title_str
+                new_w = _MeetingListItemWidget(
+                    disp_title,
+                    "  ·  ".join(b for b in meta_bits if b),
+                    bool(has_valid_content and ai_md),
                 )
+                new_w.set_selected(True)
+                self.list_widget.setItemWidget(cur_it, new_w)
 
             if self.stack.count() >= 1:
                 cur_idx = self.stack.currentIndex()
@@ -3665,10 +4830,115 @@ class HistoryDialog(QDialog):
                 self.stack.setCurrentIndex(cur_idx)
                 self._refresh_meta_label(self._current)
 
+    def _rebuild_minutes_tab_inplace(self):
+        """Rebuilds only tab 0 (minutes page) without touching audio playback or active tab."""
+        if not self._current or self.stack.count() < 1:
+            return
+        groups = clean_transcripts(self._current.get("transcripts") or [])
+        slides = self._current.get("slides") or []
+        cur_idx = self.stack.currentIndex()
+        old_min = self.stack.widget(0)
+        if old_min is not None:
+            old_min.hide()
+            self.stack.removeWidget(old_min)
+            old_min.setParent(None)
+            old_min.deleteLater()
+        self.stack.insertWidget(0, self._build_minutes_page(self._current, groups, slides))
+        self.stack.setCurrentIndex(cur_idx)
+        self._refresh_meta_label(self._current)
+
+    @Slot(str, str, str)
+    def on_minutes_stream_chunk(self, session_id: str, stage: str, accumulated_md: str):
+        """Live typewriter update inside the minutes document card while Stage 1 or template regen streams."""
+        if not session_id:
+            return
+        self._active_stream_buffers[session_id] = accumulated_md
+        if not self._current or str(self._current.get("session_id") or "") != session_id:
+            return
+        if getattr(self, "_minutes_editing", False):
+            return
+        # Update title live as soon as the first `# Heading` line completes
+        if not str(self._current.get("custom_title") or "").strip():
+            lines = accumulated_md.splitlines()
+            if len(lines) >= 2 and lines[0].startswith("# "):
+                live_t = lines[0][2:].strip()[:40]
+                if live_t and live_t != self.lbl_title.text():
+                    self._current["title"] = live_t
+                    self.lbl_title.setText(live_t)
+                    self.lbl_title.setToolTip(live_t)
+        if self._live_min_browser is not None and self._live_min_session_id == session_id:
+            try:
+                self._live_min_browser.setHtml(_md_to_html(accumulated_md + " ▍"))
+                self._live_min_browser._sync_height()
+            except RuntimeError:
+                self._live_min_browser = None
+                self._rebuild_minutes_tab_inplace()
+        else:
+            self._rebuild_minutes_tab_inplace()
+
+    @Slot(str, str, str)
+    def on_minutes_stage_changed(self, session_id: str, stage: str, template_id: str):
+        """Handles two-stage lifecycle transitions: streaming_fast -> fast_ready -> streaming_full -> full_ready."""
+        if not session_id:
+            return
+        en = is_english()
+        if stage in ("full_ready", "empty", "error"):
+            self._active_stream_stages.pop(session_id, None)
+            self._active_stream_buffers.pop(session_id, None)
+        else:
+            self._active_stream_stages[session_id] = stage
+            if stage == "fast_ready":
+                self._active_stream_buffers.pop(session_id, None)
+
+        if not self._current or str(self._current.get("session_id") or "") != session_id:
+            return
+        self._current["minutes_stage"] = stage
+        if template_id:
+            self._current["template_id"] = template_id
+
+        if getattr(self, "_minutes_editing", False):
+            if stage == "full_ready":
+                self._show_toast(
+                    "Full summary ready in background — exit edit mode to view."
+                    if en else "完整版纪要已在后台生成完毕，退出编辑后即可查看"
+                )
+            return
+
+        if stage == "streaming_fast":
+            if self._live_min_tag is not None and self._live_min_session_id == session_id:
+                try:
+                    self._live_min_tag.setText(
+                        f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;"
+                        + ("Streaming Fast Brief..." if en else "极速速览生成中...")
+                    )
+                except RuntimeError:
+                    pass
+            elif self._live_min_browser is None:
+                self._rebuild_minutes_tab_inplace()
+        elif stage in ("fast_ready", "streaming_full"):
+            # Refresh cleanly to remove typing cursor & show "后台生成完整版中..."
+            self._rebuild_minutes_tab_inplace()
+            if hasattr(self, "btn_export"):
+                self.btn_export.setEnabled(True)
+            if hasattr(self, "btn_copy"):
+                self.btn_copy.setEnabled(True)
+        elif stage == "full_ready":
+            p = self._ai_file(self._current)
+            if p and p.exists():
+                self._ai_mtime = p.stat().st_mtime
+                self._ai_search_cache.pop(str(p), None)
+            self._rebuild_minutes_tab_inplace()
+            if hasattr(self, "btn_export"):
+                self.btn_export.setEnabled(True)
+            if hasattr(self, "btn_copy"):
+                self.btn_copy.setEnabled(True)
+            self._show_toast("Full meeting summary ready" if en else "完整版会议纪要已就绪")
+
     def _request_agent_summary(self, hint: Optional[QLabel], template_id: Optional[str] = None):
         if not self._current:
             return
         from meeting_copilot.agent_bridge.antigravity_bridge import auto_generate_and_save_minutes
+        from meeting_copilot.config import load_settings, save_settings
 
         sdir = Path(str(self._current.get("session_dir", "")))
         sid = str(self._current.get("session_id", ""))
@@ -3679,31 +4949,38 @@ class HistoryDialog(QDialog):
         pdf = self._current.get("slides_pdf_path")
         tpl_id = str(template_id or self._current.get("template_id") or "general")
 
-        if not hasattr(self, "_auto_gen_inflight"):
-            self._auto_gen_inflight = set()
-        if sid and sid in self._auto_gen_inflight:
-            self._show_toast(tr("hist_tpl_busy"))
-            return
+        # Persist user's chosen template as default for future meetings
+        try:
+            st_cfg = load_settings()
+            if st_cfg.get("default_minutes_template") != tpl_id:
+                st_cfg["default_minutes_template"] = tpl_id
+                save_settings(st_cfg)
+        except Exception:
+            pass
 
+        # Cancel any prior background Stage-2 generation for this session before starting fresh
+        cancel_ev = begin_session_minutes_job(sid)
         self._current["template_id"] = tpl_id
-        msg = (
-            "⏳ Generating summary with local Qwen4 LLM (Vulkan GPU)..."
-            if is_english()
-            else "⏳ 正在调用本地 Qwen4 大模型 (Vulkan GPU) 提炼会议纪要，请稍候..."
-        )
-        if hint is not None:
-            hint.setText(msg)
-        else:
-            self.lbl_meta.setText(msg)
+        self._active_stream_stages[sid] = "streaming_fast"
+        self._active_stream_buffers[sid] = ""
+        if self._live_min_browser is None or self._live_min_session_id != sid:
+            self._rebuild_minutes_tab_inplace()
+        elif self._live_min_tag is not None:
+            try:
+                en_now = is_english()
+                self._live_min_tag.setText(
+                    f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;"
+                    + ("Generating with selected template..." if en_now else "正在按所选模板流式生成...")
+                )
+            except RuntimeError:
+                pass
 
         if sdir.exists():
-            if sid:
-                self._auto_gen_inflight.add(sid)
             lang_cur = get_language()
 
             def _run_gen():
                 try:
-                    auto_generate_and_save_minutes(
+                    res = auto_generate_and_save_minutes(
                         session_dir=sdir,
                         session_id=sid,
                         started_at=started,
@@ -3713,10 +4990,15 @@ class HistoryDialog(QDialog):
                         slides_pdf_path=pdf,
                         language=lang_cur,
                         template_id=tpl_id,
+                        on_delta=lambda acc: self._minutes_stream_sig.emit(sid, "full", acc),
+                        cancel_event=cancel_ev,
                     )
-                finally:
-                    if sid:
-                        self._auto_gen_inflight.discard(sid)
+                    if not cancel_ev.is_set():
+                        self._minutes_stage_sig.emit(sid, "full_ready" if res else "error", tpl_id)
+                except Exception as e:
+                    print(f"[HistoryDialog] Template streaming regen error: {e}")
+                    if not cancel_ev.is_set():
+                        self._minutes_stage_sig.emit(sid, "error", tpl_id)
 
             threading.Thread(target=_run_gen, daemon=True).start()
 
@@ -4229,6 +5511,17 @@ class HistoryDialog(QDialog):
         info_col.addWidget(self.lbl_speakers_sub)
         head.addLayout(info_col, 1)
 
+        self.btn_speakers_mic = QPushButton("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
+        self.btn_speakers_mic.setFixedHeight(34)
+        self.btn_speakers_mic.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_speakers_mic.setStyleSheet(
+            f"QPushButton{{background:{C.bg_surface}; color:{C.accent}; border:1px solid {C.accent}; border-radius:{R.sm}px;"
+            f" font-family:{FONT}; font-size:12.5px; font-weight:600; padding:0 14px;}}"
+            f"QPushButton:hover{{background:{C.accent_tint};}}"
+        )
+        self.btn_speakers_mic.clicked.connect(self._prompt_record_speaker_mic)
+        head.addWidget(self.btn_speakers_mic)
+
         self.btn_speakers_add = QPushButton(tr("hist_speakers_add"))
         self.btn_speakers_add.setFixedHeight(34)
         self.btn_speakers_add.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4268,6 +5561,8 @@ class HistoryDialog(QDialog):
                 w.setParent(None)
                 w.deleteLater()
 
+        if hasattr(self, "btn_speakers_mic"):
+            self.btn_speakers_mic.setText("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
         from meeting_copilot.core.speaker_matcher import SpeakerMatcher
         from meeting_copilot.config import SPEAKERS_FILE
         sm = SpeakerMatcher(SPEAKERS_FILE, lazy_model=True)
@@ -4324,13 +5619,112 @@ class HistoryDialog(QDialog):
 
         self.global_speakers_layout.addStretch()
 
+    def _prompt_record_speaker_mic(self):
+        from meeting_copilot.ui.oem_dialogs import MicVoiceprintEnrollDialog
+        dlg = MicVoiceprintEnrollDialog(self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.enrolled_name:
+            self._refresh_global_speakers()
+            en = is_english()
+            self._show_toast(
+                f"✓ Enrolled '{dlg.enrolled_name}' via microphone"
+                if en else
+                f"✓ 已通过麦克风成功录入「{dlg.enrolled_name}」声纹"
+            )
+
+    @staticmethod
+    def _extract_slides_from_video_file(
+        video_path: Path,
+        slides_dir: Path,
+        cancel_event: threading.Event,
+        sample_interval_sec: float = 6.0,
+        max_slides: int = 25,
+    ) -> List[Dict]:
+        """Extracts deduplicated PPT/whiteboard slides from an imported video file using NPU OCR + ROI crop."""
+        slides_out: List[Dict] = []
+        try:
+            import cv2
+            from meeting_copilot.core.visual_extractor import (
+                AsyncVisionAnalyzer,
+                compute_effective_text_roi,
+                crop_and_dewarp_slide_region,
+                cv2_imwrite_unicode,
+            )
+            cap = cv2.VideoCapture(str(video_path))
+            if not cap.isOpened():
+                return []
+            try:
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                if fps <= 0.1 or total_frames <= 0:
+                    return []
+                slides_dir.mkdir(parents=True, exist_ok=True)
+                va = AsyncVisionAnalyzer(slides_dir=slides_dir, avatars_dir=slides_dir.parent / "avatars")
+                va._ensure_ocr()
+                step_frames = max(1, int(round(fps * sample_interval_sec)))
+                last_texts: List[str] = []
+                idx_frame = 0
+                while idx_frame < total_frames and len(slides_out) < max_slides and not cancel_event.is_set():
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, idx_frame)
+                    ok, frame = cap.read()
+                    ts_sec = round(idx_frame / fps, 1)
+                    idx_frame += step_frames
+                    if not ok or frame is None:
+                        continue
+                    txt, _, boxes = va._extract_text_and_boxes_robust(frame, is_camera=False, fast_mode=True)
+                    if not boxes or len(txt.strip()) < 15:
+                        continue
+                    roi = compute_effective_text_roi(frame, boxes, enable_dewarp=False, auto_mode=True)
+                    if not va._is_valid_auto_slide_roi(roi, is_camera=False):
+                        continue
+                    if any(va._text_similarity(txt, prev_t) >= 0.72 for prev_t in last_texts[-5:]):
+                        continue
+                    cropped = crop_and_dewarp_slide_region(frame, roi)
+                    sl_idx = len(slides_out) + 1
+                    sl_path = slides_dir / f"slide_{sl_idx:03d}_{int(ts_sec)}s.jpg"
+                    if cv2_imwrite_unicode(sl_path, cropped, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                        slides_out.append({
+                            "slide_index": sl_idx,
+                            "timestamp_sec": ts_sec,
+                            "image_path": str(sl_path.resolve()),
+                            "ocr_text": txt,
+                        })
+                        last_texts.append(txt)
+            finally:
+                cap.release()
+        except Exception as e:
+            print(f"[HistoryDialog] Imported video slide extraction skipped: {e}")
+        return slides_out
+
+    @Slot(int, str)
+    def _on_import_progress(self, pct: int, label: str):
+        dlg = getattr(self, "_import_progress_dlg", None)
+        if dlg is None:
+            return
+        if pct < 0 or pct >= 100:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            self._import_progress_dlg = None
+            return
+        try:
+            dlg.setLabelText(label)
+            dlg.setValue(max(0, min(99, int(pct))))
+        except RuntimeError:
+            self._import_progress_dlg = None
+
     # ---------------------------------------------------------- P0 Media File Import Pipeline
     def _import_media_file(self):
+        en = is_english()
         file_path, _ = QFileDialog.getOpenFileName(
             self,
-            "选择音视频文件导入为会议",
+            "Import Audio/Video as Meeting" if en else "选择音视频文件导入为会议",
             "",
-            "音视频文件 (*.mp3 *.wav *.m4a *.aac *.flac *.mp4 *.mkv *.mov *.avi);;全部文件 (*.*)",
+            (
+                "Media Files (*.mp3 *.wav *.m4a *.aac *.flac *.mp4 *.mkv *.mov *.avi);;All Files (*.*)"
+                if en else
+                "音视频文件 (*.mp3 *.wav *.m4a *.aac *.flac *.mp4 *.mkv *.mov *.avi);;全部文件 (*.*)"
+            ),
         )
         if not file_path:
             return
@@ -4340,29 +5734,54 @@ class HistoryDialog(QDialog):
 
         from datetime import datetime
         import shutil, json, subprocess
-        from meeting_copilot.config import RECORDINGS_DIR, save_history, load_history
+        from meeting_copilot.config import RECORDINGS_DIR, add_history_entry, is_path_within_recordings
 
+        cur_lang = get_language()
+        is_en_lang = cur_lang.startswith("en")
         now_dt = datetime.now()
         sid = f"meeting_{now_dt.strftime('%Y%m%d_%H%M%S')}"
         sdir = RECORDINGS_DIR / sid
         sdir.mkdir(parents=True, exist_ok=True)
         target_wav = sdir / "raw_audio.wav"
         ffmpeg_bin = get_ffmpeg_path()
+        no_win = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 
-        self._show_toast("正在导入并转换音视频文件...")
+        cancel_ev = threading.Event()
+        prog = QProgressDialog(
+            "Converting audio track..." if is_en_lang else "正在提取并转换音轨...",
+            "Cancel" if is_en_lang else "取消",
+            0,
+            100,
+            self,
+        )
+        prog.setWindowTitle("Importing Meeting Media" if is_en_lang else "正在导入会议音视频")
+        prog.setWindowModality(Qt.WindowModality.NonModal)
+        prog.setMinimumDuration(0)
+        prog.setValue(5)
+        prog.canceled.connect(cancel_ev.set)
+        prog.show()
+        self._import_progress_dlg = prog
 
         def _bg_import():
+            history_saved = False
             try:
                 import wave
-                # 1. Convert to 16kHz mono WAV via ffmpeg
+                # 1. Convert to 16kHz mono WAV via LGPL ffmpeg (CREATE_NO_WINDOW — zero black console flash)
                 cmd = [
-                    ffmpeg_bin, "-y", "-i", str(p),
+                    ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(p),
                     "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
-                    str(target_wav)
+                    str(target_wav),
                 ]
-                subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, creationflags=no_win)
+                if cancel_ev.is_set():
+                    if is_path_within_recordings(sdir):
+                        shutil.rmtree(sdir, ignore_errors=True)
+                    self._bg_import_progress.emit(-1, "")
+                    self._bg_toast_requested.emit("Import canceled" if is_en_lang else "已取消导入")
+                    return
 
-                # Duration (via stdlib wave, no soundfile dependency)
+                self._bg_import_progress.emit(25, "Copying video & extracting slides..." if is_en_lang else "正在复制录像并提取 PPT 画面...")
+
                 dur_sec = 0.0
                 try:
                     with wave.open(str(target_wav), "rb") as wf:
@@ -4372,9 +5791,23 @@ class HistoryDialog(QDialog):
                     pass
                 dur_str = fmt_ts(dur_sec)
 
-                # Copy original video if video
-                if p.suffix.lower() in [".mp4", ".mkv", ".mov", ".avi"]:
-                    shutil.copy2(p, sdir / "meeting.mp4")
+                is_video = p.suffix.lower() in (".mp4", ".mkv", ".mov", ".avi")
+                slides_list: List[Dict] = []
+                saved_video_path = None
+                if is_video:
+                    dst_vid = sdir / "meeting.mp4"
+                    shutil.copy2(p, dst_vid)
+                    saved_video_path = str(dst_vid.resolve())
+                    slides_list = self._extract_slides_from_video_file(dst_vid, sdir / "slides", cancel_ev)
+
+                if cancel_ev.is_set():
+                    if is_path_within_recordings(sdir):
+                        shutil.rmtree(sdir, ignore_errors=True)
+                    self._bg_import_progress.emit(-1, "")
+                    self._bg_toast_requested.emit("Import canceled" if is_en_lang else "已取消导入")
+                    return
+
+                self._bg_import_progress.emit(55, "Transcribing & identifying speakers..." if is_en_lang else "正在语音转写与发言人识别...")
 
                 init_item = {
                     "session_id": sid,
@@ -4382,33 +5815,52 @@ class HistoryDialog(QDialog):
                     "date": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
                     "duration": dur_str,
                     "duration_sec": dur_sec,
-                    "session_dir": str(sdir),
-                    "raw_audio_path": str(target_wav),
+                    "slides_count": len(slides_list),
+                    "session_dir": str(sdir.resolve()),
+                    "raw_audio_path": str(target_wav.resolve()),
+                    "final_video_path": saved_video_path,
                     "transcripts": [],
-                    "slides": [],
+                    "slides": slides_list,
+                    "bookmarks": [],
                 }
 
-                # 2. Silero-VAD + ASR + Speaker Diarization via unified pipeline
+                # 2. Silero-VAD + ASR + Speaker Diarization via unified pipeline (honoring current UI language)
                 from meeting_copilot.core.asr_engine import refine_full_session_transcripts
                 from meeting_copilot.core.speaker_matcher import SpeakerMatcher
                 from meeting_copilot.config import SPEAKERS_FILE
 
                 sm = SpeakerMatcher(SPEAKERS_FILE)
-                raw_segments = refine_full_session_transcripts(
-                    target_wav,
-                    speaker_matcher=sm,
-                    slides=[],
-                ) or []
+                try:
+                    raw_segments = refine_full_session_transcripts(
+                        target_wav,
+                        speaker_matcher=sm,
+                        slides=slides_list,
+                        language=cur_lang,
+                    ) or []
+                except TypeError:
+                    raw_segments = refine_full_session_transcripts(
+                        target_wav,
+                        speaker_matcher=sm,
+                        slides=slides_list,
+                    ) or []
+
+                if cancel_ev.is_set():
+                    if is_path_within_recordings(sdir):
+                        shutil.rmtree(sdir, ignore_errors=True)
+                    self._bg_import_progress.emit(-1, "")
+                    self._bg_toast_requested.emit("Import canceled" if is_en_lang else "已取消导入")
+                    return
+
                 init_item["transcripts"] = raw_segments
-                slides_list = []
 
-                # Save metadata & history
+                # Atomic metadata & history save
                 (sdir / "metadata.json").write_text(json.dumps(init_item, ensure_ascii=False, indent=2), encoding="utf-8")
-                cur_hist = load_history()
-                cur_hist.insert(0, init_item)
-                save_history(cur_hist)
+                add_history_entry(init_item)
+                history_saved = True
 
-                # 4. Generate AI minutes
+                self._bg_import_progress.emit(82, "Generating AI meeting minutes..." if is_en_lang else "正在生成智能会议纪要...")
+
+                # 4. Generate AI minutes in the exact active UI language
                 try:
                     from meeting_copilot.agent_bridge.antigravity_bridge import auto_generate_and_save_minutes
                     auto_generate_and_save_minutes(
@@ -4417,24 +5869,33 @@ class HistoryDialog(QDialog):
                         started_at=init_item["date"],
                         duration_str=dur_str,
                         transcripts=raw_segments,
-                        slides=slides_list
+                        slides=slides_list,
+                        language=cur_lang,
                     )
                 except Exception:
                     pass
 
+                self._bg_import_progress.emit(100, "")
                 self._bg_import_completed.emit(sid)
             except Exception as e:
                 import traceback
                 traceback.print_exc()
-                self._bg_toast_requested.emit(f"导入失败: {str(e)[:30]}")
+                if not history_saved and is_path_within_recordings(sdir):
+                    shutil.rmtree(sdir, ignore_errors=True)
+                self._bg_import_progress.emit(-1, "")
+                self._bg_toast_requested.emit(
+                    f"Import failed: {str(e)[:40]}" if is_en_lang else f"导入失败: {str(e)[:30]}"
+                )
 
-        threading.Thread(target=_bg_import, daemon=True).start()
+        threading.Thread(target=_bg_import, daemon=True, name="MediaImport").start()
 
     @Slot(str)
     def _on_import_completed(self, sid: str):
         self.history_items = load_history()
         self._load_list(focus_session_id=sid)
-        self._show_toast("✓ 会议音视频导入并转写成功！")
+        self._show_toast(
+            "✓ Media imported & transcribed!" if is_english() else "✓ 会议音视频导入并转写成功！"
+        )
 
     def paintEvent(self, e):
         p = QPainter(self)

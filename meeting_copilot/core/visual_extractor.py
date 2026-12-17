@@ -933,6 +933,7 @@ class AsyncVisionAnalyzer:
         self.tracked_faces: List[Dict[str, object]] = []
         # Timestamped face timeline: [{"t": elapsed_sec, "faces": [{"face_id": int, "avatar_path": str, "area": float, "mouth_motion": float}]}]
         self.face_timeline: List[Dict[str, object]] = []
+        self._pending_new_faces: List[Dict[str, object]] = []
 
         self._ocr_engine = None
         self._ocr_lock = threading.Lock()
@@ -1088,6 +1089,7 @@ class AsyncVisionAnalyzer:
         with self._face_lock:
             self.tracked_faces = []
             self.face_timeline = []
+            self._pending_new_faces = []
             self._last_mouth_state = {}
             self.latest_avatar_path = None
         self._last_slide_poll_ts = 0.0
@@ -1585,6 +1587,51 @@ class AsyncVisionAnalyzer:
                     det_score = float(f[14]) if len(f) >= 15 else 0.85
                     if det_score < 0.64:
                         continue
+                    # 2-frame confirmation gate for 2nd+ face tracks: blocks 1-frame video cross-dissolve /
+                    # motion-blur ghosts (including dual-camera same-frame duplicates) from spawning bogus avatars.
+                    confirmed_backfill = None
+                    if len(self.tracked_faces) >= 1:
+                        pending_list = getattr(self, "_pending_new_faces", None)
+                        if pending_list is None:
+                            pending_list = []
+                            self._pending_new_faces = pending_list
+                        # Prune stale pending candidates (> 4.0s old)
+                        pending_list[:] = [p for p in pending_list if (timestamp - float(p["ts"])) <= 4.0]
+                        cand_cx, cand_cy = float(x + w / 2.0), float(y + h / 2.0)
+                        confirmed_idx = -1
+                        for p_idx, p in enumerate(pending_list):
+                            # Require a DISTINCT frame (>= 0.25s later) so dual-camera left+right views
+                            # of a single transition frame cannot self-confirm in 1 frame.
+                            if (timestamp - float(p["ts"])) < 0.25:
+                                continue
+                            p_feat = p.get("feature")
+                            p_box = p["box"]
+                            p_cx, p_cy = p_box[0] + p_box[2] / 2.0, p_box[1] + p_box[3] / 2.0
+                            p_dist = float(np.hypot(cand_cx - p_cx, cand_cy - p_cy))
+                            sim_ok = False
+                            if feature is not None and p_feat is not None and self._face_recognizer is not None:
+                                try:
+                                    sim_p = float(self._face_recognizer.match(feature, p_feat, cv2.FaceRecognizerSF_FR_COSINE))
+                                    if sim_p >= 0.34 or (sim_p >= 0.25 and p_dist < 85.0):
+                                        sim_ok = True
+                                except Exception:
+                                    pass
+                            elif p_dist < 75.0:
+                                sim_ok = True
+                            if sim_ok:
+                                confirmed_idx = p_idx
+                                break
+                        if confirmed_idx < 0:
+                            pending_list.append({
+                                "feature": feature,
+                                "box": (float(x), float(y), float(w), float(h)),
+                                "ts": float(timestamp),
+                                "quality": float(quality),
+                                "tl_idx": len(self.face_timeline),
+                                "area": round(float(w * h), 1),
+                            })
+                            continue
+                        confirmed_backfill = pending_list.pop(confirmed_idx)
                     new_id = max((int(t.get("face_id", 0)) for t in self.tracked_faces), default=0) + 1
                     avatar_path = self.avatars_dir / f"speaker_{new_id}.png"
                     saved_path = crop_round_avatar(rgb_frame, (x, y, w, h), avatar_path)
@@ -1599,6 +1646,18 @@ class AsyncVisionAnalyzer:
                         "last_avatar_ts": timestamp,
                     }
                     self.tracked_faces.append(matched_track)
+                    # Backfill confirmed Frame 1 into face_timeline so short 1.5-2.5s guest turns get full coverage
+                    if confirmed_backfill is not None and saved_path:
+                        bf_idx = int(confirmed_backfill.get("tl_idx", -1))
+                        if 0 <= bf_idx < len(self.face_timeline) and (timestamp - float(confirmed_backfill.get("ts", 0.0))) <= 2.5:
+                            bf_faces = self.face_timeline[bf_idx]["faces"]
+                            if not any(int(item.get("face_id", -1)) == new_id for item in bf_faces):
+                                bf_faces.append({
+                                    "face_id": int(new_id),
+                                    "avatar_path": str(saved_path),
+                                    "area": float(confirmed_backfill.get("area", w * h)),
+                                    "mouth_motion": 0.0,
+                                })
                 else:
                     matched_track["last_seen"] = timestamp
                     matched_track["last_box"] = (x, y, w, h)
@@ -2203,6 +2262,8 @@ def extract_video_face_timeline(
             return out_list
 
         timeline: List[Dict[str, object]] = []
+        pending_offline_faces: List[Dict[str, object]] = []
+        track_seen_counts: Dict[int, int] = {}
         t = 0.5
         while t < dur:
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
@@ -2289,6 +2350,36 @@ def extract_video_face_timeline(
                             prox_tr["last_t"] = t
                             tr_use = prox_tr
                         else:
+                            # 2-frame confirmation for 2nd+ offline face tracks across DISTINCT frames
+                            # to reject 1-frame dissolve ghosts (including dual-camera left+right duplicates).
+                            confirmed_off = None
+                            if len(tracks) >= 1:
+                                pending_offline_faces[:] = [
+                                    p for p in pending_offline_faces
+                                    if (t - float(p["t"])) <= max(3.5, step_sec * 3.5)
+                                ]
+                                cx_c, cy_c = float(sf[0]) + fw * 0.5, float(sf[1]) + fh * 0.5
+                                min_dt = max(0.25, step_sec * 0.5)
+                                matched_p_idx = -1
+                                for p_idx, p in enumerate(pending_offline_faces):
+                                    if (t - float(p["t"])) < min_dt:
+                                        continue
+                                    sim_p = float(np.dot(feat, p["feat"]))
+                                    p_dist = float(np.hypot(cx_c - p["cx"], cy_c - p["cy"]))
+                                    if sim_p >= 0.34 or (sim_p >= 0.25 and p_dist < 85.0):
+                                        matched_p_idx = p_idx
+                                        break
+                                if matched_p_idx < 0:
+                                    pending_offline_faces.append({
+                                        "feat": feat.copy(),
+                                        "cx": cx_c,
+                                        "cy": cy_c,
+                                        "t": t,
+                                        "tl_idx": len(timeline),
+                                        "area": round(fw * fh, 1),
+                                    })
+                                    continue
+                                confirmed_off = pending_offline_faces.pop(matched_p_idx)
                             max_existing_id += 1
                             new_id = max_existing_id
                             saved_av = ""
@@ -2307,8 +2398,20 @@ def extract_video_face_timeline(
                                 "last_t": t,
                             }
                             tracks.append(tr_use)
+                            if confirmed_off is not None and saved_av:
+                                bf_idx = int(confirmed_off.get("tl_idx", -1))
+                                if 0 <= bf_idx < len(timeline):
+                                    bf_faces = timeline[bf_idx]["faces"]
+                                    if not any(int(item.get("face_id", -1)) == new_id for item in bf_faces):
+                                        bf_faces.append({
+                                            "face_id": int(new_id),
+                                            "avatar_path": str(saved_av),
+                                            "area": float(confirmed_off.get("area", round(fw * fh, 1))),
+                                        })
+                                        track_seen_counts[new_id] = track_seen_counts.get(new_id, 0) + 1
 
                     fid = int(tr_use["face_id"])
+                    track_seen_counts[fid] = track_seen_counts.get(fid, 0) + 1
                     if fid not in seen_fids and tr_use.get("avatar_path"):
                         seen_fids.add(fid)
                         frame_faces.append({
@@ -2319,6 +2422,12 @@ def extract_video_face_timeline(
             # Record EVERY sampled frame (including 0-face frames) so window denominators stay accurate
             timeline.append({"t": round(t, 2), "faces": frame_faces})
             t += step_sec
+        # Drop 1-frame ghost tracks (e.g. stale blurry PNGs seeded from disk) whenever a real face has >=3 frames
+        if track_seen_counts and max(track_seen_counts.values()) >= 3:
+            ghost_fids = {fid for fid, cnt in track_seen_counts.items() if cnt <= 1}
+            if ghost_fids:
+                for entry in timeline:
+                    entry["faces"] = [f_item for f_item in entry["faces"] if int(f_item["face_id"]) not in ghost_fids]
         return timeline
     except Exception as e:
         print(f"[Vision] extract_video_face_timeline error: {e}")
@@ -2364,6 +2473,19 @@ def _query_dominant_face_stats(
                 return None, total_obs, multi_obs
             best_av, best_cnt = max(counts.items(), key=lambda x: x[1])
             if best_cnt / float(total_obs) >= 0.60:
+                return best_av, total_obs, multi_obs
+            # Mid-turn camera cut / brief look-down recovery:
+            # When ZERO multi-face ambiguity occurred and virtually all detected faces in the window
+            # belong to a single person (>=85% of face frames, >=2 frames or short window, >=30% of total),
+            # accept that unambiguous single face instead of dropping it to None.
+            face_obs = sum(counts.values()) + multi_obs
+            if (
+                multi_obs == 0
+                and face_obs > 0
+                and (best_cnt / float(face_obs)) >= 0.85
+                and (best_cnt >= 2 or (total_obs <= 2 and best_cnt >= 1))
+                and (best_cnt / float(total_obs)) >= 0.30
+            ):
                 return best_av, total_obs, multi_obs
             return None, total_obs, multi_obs
     return None, 0, 0

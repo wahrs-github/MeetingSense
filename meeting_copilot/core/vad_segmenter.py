@@ -216,10 +216,10 @@ def split_segment_on_speaker_change(
     st: float,
     ed: float,
     speaker_matcher,
-    change_threshold: float = 0.58,
-    win_sec: float = 1.2,
+    change_threshold: float = 0.45,
+    win_sec: float = 1.45,
     step_sec: float = 0.35,
-    min_sub_sec: float = 1.1,
+    min_sub_sec: float = 1.35,
 ) -> List[Tuple[float, float]]:
     """
     Detect rapid mid-segment speaker turns (e.g. <0.25s turn-taking gap) inside a continuous
@@ -227,10 +227,10 @@ def split_segment_on_speaker_change(
     point to the lowest-energy 20ms frame so words are never chopped mid-syllable.
     """
     dur = ed - st
-    if speaker_matcher is None or dur < 2.4:
+    if speaker_matcher is None or dur < 3.0:
         return [(st, ed)]
 
-    eff_win = min(win_sec, max(0.95, (dur - 0.15) / 2.0))
+    eff_win = min(win_sec, max(1.15, (dur - 0.15) / 2.0))
     if dur < (eff_win * 2.0 + 0.05):
         return [(st, ed)]
 
@@ -332,17 +332,17 @@ def merge_speaker_aware_chunks(
     def _sources_conflict(s1: Optional[str], s2: Optional[str]) -> bool:
         return (s1 == "mic" and s2 == "system") or (s1 == "system" and s2 == "mic")
 
-    # Step 1: Split continuous raw VAD segments (>=2.4s) on mid-segment speaker turns
+    # Step 1: Split continuous raw VAD segments (>=3.0s) on genuine mid-segment speaker turns
     fine_segs: List[Tuple[float, float]] = []
     for st, ed in raw_segments:
-        if (ed - st) >= 2.4:
+        if (ed - st) >= 3.0:
             fine_segs.extend(
                 split_segment_on_speaker_change(
                     samples, sr, st, ed, speaker_matcher,
-                    change_threshold=0.58,
-                    win_sec=1.2,
+                    change_threshold=0.45,
+                    win_sec=1.45,
                     step_sec=0.35,
-                    min_sub_sec=1.1,
+                    min_sub_sec=1.35,
                 )
             )
         else:

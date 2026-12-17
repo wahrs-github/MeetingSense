@@ -614,7 +614,7 @@ class StartRecordingDialog(QDialog):
             | Qt.WindowType.Dialog
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(500, 584)
+        self.setFixedSize(500, 612)
 
         self._drag_pos = QPoint()
         self.settings = load_settings()
@@ -797,42 +797,40 @@ class StartRecordingDialog(QDialog):
 
         # Extended source options
         chk_p = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
-        src_row = QHBoxLayout()
-        src_row.setSpacing(12)
-        self.cb_system_audio = QCheckBox(tr("chk_sys_audio"))
-        self.cb_system_audio.setChecked(self.settings.get("enable_system_audio", True))
-        self.cb_system_audio.setStyleSheet(
+        chk_style = (
             f"QCheckBox{{color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px; spacing:7px;}}"
             f"QCheckBox::indicator{{width:15px; height:15px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};}}"
             f"QCheckBox::indicator:checked{{background:{C.accent}; border-color:{C.accent}; image:url('{chk_p}');}}"
         )
+        src_row = QHBoxLayout()
+        src_row.setSpacing(20)
+        self.cb_system_audio = QCheckBox(tr("chk_sys_audio"))
+        self.cb_system_audio.setChecked(self.settings.get("enable_system_audio", True))
+        self.cb_system_audio.setStyleSheet(chk_style)
         src_row.addWidget(self.cb_system_audio)
 
+        screen_init = bool(
+            self.settings.get(
+                "enable_screen_capture",
+                str(self.settings.get("slide_source") or "camera") == "screen",
+            )
+        )
+        self.cb_screen_capture = QCheckBox(tr("chk_screen_capture"))
+        self.cb_screen_capture.setChecked(screen_init)
+        self.cb_screen_capture.setStyleSheet(chk_style)
+        src_row.addWidget(self.cb_screen_capture)
+        src_row.addStretch()
+        main_layout.addLayout(src_row)
+
+        ocr_row = QHBoxLayout()
+        ocr_row.setSpacing(20)
         self.cb_ocr_slides = QCheckBox(tr("chk_auto_ocr"))
         ocr_init = bool(self.settings.get("enable_ocr_slides", self.settings.get("auto_ocr_slides", True)))
         self.cb_ocr_slides.setChecked(ocr_init)
-        self.cb_ocr_slides.setStyleSheet(self.cb_system_audio.styleSheet())
-        src_row.addWidget(self.cb_ocr_slides)
-
-        en_init = (get_language() == "en")
-        self.combo_slide_src = QComboBox()
-        self.combo_slide_src.setFixedHeight(26)
-        self.combo_slide_src.setStyleSheet(
-            f"QComboBox{{background:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong};"
-            f" border-radius:6px; padding:2px 8px; font-family:{FONT_UI}; font-size:11.5px;}}"
-            f"QComboBox:disabled{{color:{C.ink_disabled}; background:{C.bg_sunken};}}"
-        )
-        self.combo_slide_src.addItem("Camera Board" if en_init else "摄像头拍白板", "camera")
-        self.combo_slide_src.addItem("Screen Share PPT" if en_init else "电脑屏幕 PPT", "screen")
-        saved_slide_src = str(self.settings.get("slide_source") or "camera")
-        for i in range(self.combo_slide_src.count()):
-            if self.combo_slide_src.itemData(i) == saved_slide_src:
-                self.combo_slide_src.setCurrentIndex(i)
-                break
-        self.combo_slide_src.setEnabled(ocr_init)
-        self.cb_ocr_slides.toggled.connect(self.combo_slide_src.setEnabled)
-        src_row.addWidget(self.combo_slide_src)
-        main_layout.addLayout(src_row)
+        self.cb_ocr_slides.setStyleSheet(chk_style)
+        ocr_row.addWidget(self.cb_ocr_slides)
+        ocr_row.addStretch()
+        main_layout.addLayout(ocr_row)
 
         # Remember choice
         self.cb_remember = QCheckBox(tr("chk_remember"))
@@ -896,17 +894,8 @@ class StartRecordingDialog(QDialog):
             if d in cam_map:
                 self.combo_cam.setItemText(i, cam_map[d])
         self.cb_system_audio.setText(tr("chk_sys_audio"))
+        self.cb_screen_capture.setText(tr("chk_screen_capture"))
         self.cb_ocr_slides.setText(tr("chk_auto_ocr"))
-        if hasattr(self, "combo_slide_src"):
-            en_now = (get_language() == "en")
-            src_map = {
-                "camera": "Camera Board" if en_now else "摄像头拍白板",
-                "screen": "Screen Share PPT" if en_now else "电脑屏幕 PPT",
-            }
-            for i in range(self.combo_slide_src.count()):
-                d = self.combo_slide_src.itemData(i)
-                if d in src_map:
-                    self.combo_slide_src.setItemText(i, src_map[d])
         self.cb_remember.setText(tr("chk_remember"))
         self.btn_cancel.setText(tr("cancel"))
         self.btn_start.setText(tr("btn_save_settings") if self._settings_only else tr("btn_start_rec"))
@@ -994,7 +983,9 @@ class StartRecordingDialog(QDialog):
                     self.combo_mic.setCurrentIndex(i)
                     current_mic = target_dev
                     if hasattr(self, "lbl_mic_status"):
-                        self.lbl_mic_status.setText(f"✓ 已发现新麦克风: {target_dev[:18]}")
+                        self.lbl_mic_status.setText(
+                            f"✓ Found mic: {target_dev[:18]}" if get_language() == "en" else f"✓ 已发现新麦克风: {target_dev[:18]}"
+                        )
                         self.lbl_mic_status.setStyleSheet(f"color:{C.success}; font-family:{FONT_UI}; font-size:11px; font-weight:600;")
                     break
         else:
@@ -1014,13 +1005,16 @@ class StartRecordingDialog(QDialog):
         current_cam = self.combo_cam.currentData() or "both"
         existing_cams = {self.combo_cam.itemData(i): i for i in range(self.combo_cam.count())}
         if len(vid_devs) > 1:
+            en_now = (get_language() == "en")
             for idx, vd in enumerate(vid_devs[1:], start=1):
-                vname = str(vd.get("name", f"外接摄像头 {idx + 1}")) if isinstance(vd, dict) else str(vd)
+                fallback_cam = f"External Camera {idx + 1}" if en_now else f"外接摄像头 {idx + 1}"
+                vname = str(vd.get("name", fallback_cam)) if isinstance(vd, dict) else str(vd)
                 key = f"dev_{idx}"
+                lbl_cam = f"Device #{idx + 1}: {vname}" if en_now else f"独立设备 #{idx + 1}: {vname}"
                 if key in existing_cams:
-                    self.combo_cam.setItemText(existing_cams[key], f"独立设备 #{idx + 1}: {vname}")
+                    self.combo_cam.setItemText(existing_cams[key], lbl_cam)
                 else:
-                    self.combo_cam.addItem(f"独立设备 #{idx + 1}: {vname}", key)
+                    self.combo_cam.addItem(lbl_cam, key)
         for i in range(self.combo_cam.count()):
             if self.combo_cam.itemData(i) == current_cam:
                 self.combo_cam.setCurrentIndex(i)
@@ -1060,19 +1054,20 @@ class StartRecordingDialog(QDialog):
         mic_on = self.card_mic.isChecked()
         cam_on = self.card_cam.isChecked()
         sys_on = self.cb_system_audio.isChecked()
+        screen_on = self.cb_screen_capture.isChecked()
         ocr_on = self.cb_ocr_slides.isChecked()
-        slide_src = str(self.combo_slide_src.currentData() or "camera") if hasattr(self, "combo_slide_src") else "camera"
+        slide_src = "screen" if screen_on else "camera"
 
-        if not self._settings_only and not mic_on and not sys_on and not cam_on and not (ocr_on and slide_src == "screen"):
+        if not self._settings_only and not mic_on and not sys_on and not cam_on and not screen_on:
             from PySide6.QtWidgets import QMessageBox
             en = (get_language() == "en")
             QMessageBox.warning(
                 self,
                 "No Capture Source Selected" if en else "未选择任何采集源",
                 (
-                    "Please enable at least one capture source (Microphone, System Audio, Camera, or Screen PPT) before starting."
+                    "Please enable at least one capture source (Microphone, System Audio, Camera, or Screen Capture) before starting."
                     if en else
-                    "请至少开启麦克风、系统音频、摄像头或电脑屏幕 PPT 中的一项后再开始录制。"
+                    "请至少开启麦克风、系统声音、摄像头或捕捉电脑屏幕中的一项后再开始录制。"
                 ),
             )
             return
@@ -1082,6 +1077,7 @@ class StartRecordingDialog(QDialog):
         self.settings["enable_camera"] = cam_on
         self.settings["audio_device"] = self.combo_mic.currentData() or ""
         self.settings["camera_view"] = self.combo_cam.currentData() or "both"
+        self.settings["enable_screen_capture"] = screen_on
         self.settings["slide_source"] = slide_src
         self.settings["remember_choice"] = self.cb_remember.isChecked()
         self.settings["enable_system_audio"] = sys_on
@@ -1094,13 +1090,14 @@ class StartRecordingDialog(QDialog):
         self.accept()
 
     def get_selected_options(self):
-        slide_src = str(self.combo_slide_src.currentData() or "camera") if hasattr(self, "combo_slide_src") else "camera"
+        screen_on = self.cb_screen_capture.isChecked()
         return {
             "mic": self.card_mic.isChecked(),
             "cam": self.card_cam.isChecked(),
             "audio_device": self.combo_mic.currentData() or None,
             "camera_view": self.combo_cam.currentData() or "both",
-            "slide_source": slide_src,
+            "screen_capture": screen_on,
+            "slide_source": "screen" if screen_on else "camera",
             "system_audio": self.cb_system_audio.isChecked(),
             "auto_ocr_slides": self.cb_ocr_slides.isChecked(),
         }

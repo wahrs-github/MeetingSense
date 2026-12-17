@@ -9,6 +9,7 @@ Apple Dynamic Island Style Desktop Floating Capsule (灵动岛桌面悬浮胶囊
 
 import math
 import time
+from typing import Optional
 from PySide6.QtCore import Qt, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
@@ -132,6 +133,7 @@ class DesktopFloatingBall(QWidget):
     camera_toggled = Signal()
     history_requested = Signal()
     settings_requested = Signal()
+    about_tools_requested = Signal()
     bookmark_requested = Signal()
     quit_requested = Signal()
 
@@ -170,6 +172,7 @@ class DesktopFloatingBall(QWidget):
         self._target_volume = 0.0
 
         self._drag_pos = QPoint()
+        self._idle_pos: Optional[QPoint] = None
         self.is_dragging = False
         self._hover_zone = None  # "sub", "pause", "stop", or None
         self._is_hovered = False
@@ -263,16 +266,18 @@ class DesktopFloatingBall(QWidget):
         self.relocate_to_default_position()
 
     def relocate_to_default_position(self):
-        """Emergency recovery: brings floating ball back to primary screen visible right margin."""
+        """Emergency recovery: brings floating ball back to its default visible anchor."""
+        if getattr(self, "_snap_anim", None) is not None:
+            self._snap_anim.stop()
         screen = QApplication.primaryScreen()
         w = 56 if self.state == "idle" else (178 if self.state == "finalizing" else 262)
         h = 56 if self.state == "idle" else 46
-        self.resize(w, h)
         if screen:
             geom = screen.availableGeometry()
-            self.move(geom.x() + geom.width() - w - 18, geom.y() + (geom.height() // 2) - 80)
+            tx, ty = geom.x() + geom.width() - w - 18, geom.y() + (geom.height() // 2) - 80
         else:
-            self.move(1200, 400)
+            tx, ty = 1200, 400
+        self.setGeometry(int(tx), int(ty), int(w), int(h))
         self.show()
         self.raise_()
         self.pulse(3000)
@@ -304,8 +309,17 @@ class DesktopFloatingBall(QWidget):
     def _position_silence_pill(self):
         if not hasattr(self, "_silence_pill"):
             return
-        px = self.x() + (self.width() - self._silence_pill.width()) // 2
-        py = max(8, self.y() - self._silence_pill.height() - 6)
+        screen = self._current_screen()
+        geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        pw = self._silence_pill.width()
+        ph = self._silence_pill.height()
+        px = self.x() + (self.width() - pw) // 2
+        px = max(geom.x() + 8, min(px, geom.x() + geom.width() - pw - 8))
+        above_y = self.y() - ph - 6
+        if above_y >= geom.y() + 6:
+            py = above_y
+        else:
+            py = min(geom.y() + geom.height() - ph - 8, self.y() + self.height() + 6)
         self._silence_pill.move(px, py)
 
     def flash_bookmark_saved(self):
@@ -319,14 +333,32 @@ class DesktopFloatingBall(QWidget):
             if self._silence_warning:
                 self.set_silence_warning(False)
 
+    def _ensure_within_screen_bounds(self):
+        """Clamps widget strictly inside current screen's availableGeometry."""
+        screen = self._current_screen()
+        if not screen:
+            return
+        geom = screen.availableGeometry()
+        margin = 12
+        max_x = max(geom.x() + margin, geom.x() + geom.width() - self.width() - margin)
+        max_y = max(geom.y() + margin, geom.y() + geom.height() - self.height() - margin)
+        cx = max(geom.x() + margin, min(self.x(), max_x))
+        cy = max(geom.y() + margin, min(self.y(), max_y))
+        if cx != self.x() or cy != self.y():
+            self.move(int(cx), int(cy))
+
     def set_state(self, new_state: str):
-        old_right = self.x() + self.width()
-        old_center_x = self.x() + self.width() // 2
-        y = self.y()
+        if getattr(self, "_snap_anim", None) is not None:
+            self._snap_anim.stop()
+        old_x = self.x()
+        old_right = old_x + self.width()
+        old_center_x = old_x + self.width() // 2
+        old_center_y = self.y() + self.height() // 2
 
         screen = self._current_screen()
         geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-        on_right_half = old_center_x > (geom.x() + geom.width() // 2)
+        margin = 14
+        on_right_half = old_center_x >= (geom.x() + geom.width() // 2)
 
         prev_state = self.state
         self.state = new_state
@@ -351,12 +383,14 @@ class DesktopFloatingBall(QWidget):
                 self.sec_timer.stop()
                 self.set_silence_warning(False)
 
-            self.resize(new_w, new_h)
-            if on_right_half:
-                new_x = min(old_right - new_w, geom.x() + geom.width() - new_w - 14)
-            else:
-                new_x = max(geom.x() + 14, self.x())
-            self.move(new_x, y)
+            # Expand in-place right at the floating orb's anchored edge (never jumping away or clipping off-screen)
+            new_x = (old_right - new_w) if on_right_half else old_x
+            new_y = old_center_y - new_h // 2
+            new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
+            new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
+            self.setGeometry(int(new_x), int(new_y), int(new_w), int(new_h))
+            self.raise_()
+            QTimer.singleShot(0, self._ensure_within_screen_bounds)
         else:
             self.sec_timer.stop()
             self.anim_timer.stop()
@@ -365,12 +399,12 @@ class DesktopFloatingBall(QWidget):
             self._silent_sec = 0
             self.set_silence_warning(False)
             new_w, new_h = 56, 56
-            self.resize(new_w, new_h)
-            if on_right_half:
-                new_x = min(old_right - new_w, geom.x() + geom.width() - new_w - 14)
-            else:
-                new_x = max(geom.x() + 14, self.x())
-            self.move(new_x, y)
+            new_x = (old_right - new_w) if on_right_half else old_x
+            new_y = old_center_y - new_h // 2
+            new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
+            new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
+            self.setGeometry(int(new_x), int(new_y), int(new_w), int(new_h))
+            QTimer.singleShot(0, self._ensure_within_screen_bounds)
 
         remove_win11_border(self)
         self.update()
@@ -398,6 +432,8 @@ class DesktopFloatingBall(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if getattr(self, "_snap_anim", None) is not None:
+                self._snap_anim.stop()
             self._press_state = self.state
             self._press_consumed = False
             if self.state in ["recording", "paused"]:
@@ -522,17 +558,33 @@ class DesktopFloatingBall(QWidget):
             return
         geom = screen.availableGeometry()
         cur_pos = self.pos()
-        center_x = cur_pos.x() + self.width() / 2.0
-        screen_center_x = geom.x() + geom.width() / 2.0
-
-        # Magnetic snap to closest horizontal edge (left or right)
         margin = 12
-        if center_x < screen_center_x:
-            target_x = geom.x() + margin
-        else:
-            target_x = geom.x() + geom.width() - self.width() - margin
+        min_x = geom.x() + margin
+        max_x = geom.x() + geom.width() - self.width() - margin
+        min_y = geom.y() + margin
+        max_y = geom.y() + geom.height() - self.height() - margin
 
-        target_y = max(geom.y() + margin, min(cur_pos.y(), geom.y() + geom.height() - self.height() - margin))
+        if self.state == "idle":
+            # Idle orb: magnetic snap to closest horizontal edge (left or right)
+            center_x = cur_pos.x() + self.width() / 2.0
+            screen_center_x = geom.x() + geom.width() / 2.0
+            target_x = min_x if center_x < screen_center_x else max_x
+            target_y = max(min_y, min(cur_pos.y(), max_y))
+            self._idle_pos = QPoint(int(target_x), int(target_y))
+        else:
+            # Recording capsule: free placement within bounds with gentle snap near top / center / side edges
+            target_x = max(min_x, min(cur_pos.x(), max_x))
+            target_y = max(min_y, min(cur_pos.y(), max_y))
+            if target_y - min_y <= 44:
+                target_y = min_y
+                center_target_x = geom.x() + (geom.width() - self.width()) // 2
+                if abs(target_x - center_target_x) <= 64:
+                    target_x = center_target_x
+            elif target_x - min_x <= 36:
+                target_x = min_x
+            elif max_x - target_x <= 36:
+                target_x = max_x
+
         target_pos = QPoint(int(target_x), int(target_y))
 
         # Check if offscreen platform (test mode)
@@ -598,6 +650,9 @@ class DesktopFloatingBall(QWidget):
 
         act_settings = menu.addAction(tr("ball_menu_settings"))
         act_settings.triggered.connect(self.settings_requested.emit)
+
+        act_about = menu.addAction("About & Tools" if is_english() else "关于与系统工具")
+        act_about.triggered.connect(self.about_tools_requested.emit)
 
         act_lang = menu.addAction(tr("menu_switch_lang"))
         act_lang.triggered.connect(lambda: set_language("en" if get_language() == "zh" else "zh"))

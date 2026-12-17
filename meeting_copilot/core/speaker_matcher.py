@@ -49,7 +49,7 @@ class SpeakerMatcher:
     def __init__(
         self,
         speakers_db_path: Path,
-        cluster_threshold: float = 0.68,
+        cluster_threshold: float = 0.62,
         enrolled_threshold: float = 0.72,
         lazy_model: bool = False,
     ):
@@ -443,9 +443,29 @@ class SpeakerMatcher:
 
             best_lbl = fallback
             best_sim = -1.0
+            best_raw_sim = -1.0
             second_sim = -1.0
             has_hint = bool(hint_avatar and Path(str(hint_avatar)).exists())
-            allow_face_bias = has_hint and (len(self._seen_canon_faces) >= 2)
+            # Also detect brand-new face on live camera even before cluster 2 has been committed
+            hint_differs_existing = False
+            if has_hint:
+                compared_existing = 0
+                diff_existing = 0
+                for c in self.clusters:
+                    c_av = c.get("avatar_path") or self._speaker_avatars.get(str(c["label"]))
+                    if not c_av or not Path(str(c_av)).exists():
+                        continue
+                    compared_existing += 1
+                    if str(c_av) == str(hint_avatar):
+                        continue
+                    try:
+                        from meeting_copilot.core.visual_extractor import compare_avatar_faces
+                        if compare_avatar_faces(str(hint_avatar), str(c_av)) < 0.25:
+                            diff_existing += 1
+                    except Exception:
+                        pass
+                hint_differs_existing = (compared_existing > 0 and diff_existing == compared_existing)
+            allow_face_bias = has_hint and (len(self._seen_canon_faces) >= 2 or hint_differs_existing)
             hint_compared_any = False
             hint_disagrees_all = True
             compat_count = 0
@@ -482,6 +502,7 @@ class SpeakerMatcher:
                 if sim > best_sim:
                     second_sim = best_sim
                     best_sim = sim
+                    best_raw_sim = raw_s
                     best_lbl = str(c["label"])
                 elif sim > second_sim:
                     second_sim = sim
@@ -498,11 +519,17 @@ class SpeakerMatcher:
             if compat_count >= 2 and best_lbl != fallback and best_sim >= 0.56 and (best_sim - second_sim) >= 0.08:
                 return best_lbl, round(best_sim, 2)
 
-            # Camera confirms a brand-new face distinct from all existing clusters (>=2 faces in session) -> preview faster
-            if allow_face_bias and hint_compared_any and hint_disagrees_all and speech_dur >= 1.0 and best_sim < self.cluster_threshold - 0.04:
-                return self._next_anonymous_label(), round(max(0.35, best_sim), 2)
+            # Camera confirms a brand-new face distinct from all existing clusters -> preview new speaker fast
+            # Guard with raw acoustic similarity < 0.56 so B-roll portraits during same-speaker talk never flash a false switch.
+            if allow_face_bias and hint_compared_any and hint_disagrees_all and speech_dur >= 0.90 and best_raw_sim < 0.56:
+                return self._next_anonymous_label(), round(max(0.35, best_raw_sim), 2)
 
-            if speech_dur >= 1.6 and best_sim < self.cluster_threshold - 0.10:
+            # Strong unmistakable acoustic divergence -> preview next speaker promptly (~1.35s voiced)
+            if speech_dur >= 1.35 and best_raw_sim < 0.46:
+                return self._next_anonymous_label(), round(max(0.35, best_raw_sim), 2)
+
+            # Moderate divergence -> require >= 1.85s voiced speech so single-speaker inflection never flashes phantom IDs
+            if speech_dur >= 1.85 and best_sim < self.cluster_threshold - 0.10:
                 return self._next_anonymous_label(), round(max(0.35, best_sim), 2)
 
             return fallback, round(max(0.45, best_sim), 2)
@@ -589,7 +616,7 @@ class SpeakerMatcher:
                     "total_dur": speech_dur,
                     "avatar_path": valid_hint,
                     "max_dur": speech_dur,
-                    "provisional": (speech_dur < 1.2),
+                    "provisional": (speech_dur < 1.8),
                     "face_durs": ({valid_hint: speech_dur} if valid_hint else {}),
                     "source_durs": ({src_norm: speech_dur} if src_norm else {}),
                 }
@@ -599,23 +626,46 @@ class SpeakerMatcher:
                 self._last_speaker_label = lbl
                 return lbl, 1.0
 
-            # Replace provisional (<1.2s voiced) Cluster 1 seed once a clean >=1.2s same-speaker turn arrives
+            # Stabilize provisional (<1.8s voiced) Cluster 1 seed once a clean >=1.4s same-speaker turn arrives
             if (
                 len(self.clusters) == 1
                 and bool(self.clusters[0].get("provisional"))
                 and str(self.clusters[0].get("label")) not in db
-                and speech_dur >= 1.2
+                and speech_dur >= 1.4
             ):
                 c0 = self.clusters[0]
                 c0_src = self._dominant_source_from_durs(c0.get("source_durs"))
                 if not (src_norm in ("mic", "system") and self._sources_conflict(src_norm, c0_src)):
                     sim0 = self._score_against_cluster(emb, c0)
-                    if sim0 >= 0.52:
-                        c0["centroid"] = emb
-                        c0["exemplars"] = [emb]
-                        c0["provisional"] = False
+                    c0_av = c0.get("avatar_path") or self._speaker_avatars.get(str(c0["label"]))
+                    face_conflict_c0 = False
+                    same_face_c0 = False
+                    if hint_avatar and c0_av and Path(str(hint_avatar)).exists() and Path(str(c0_av)).exists():
+                        if str(hint_avatar) == str(c0_av):
+                            same_face_c0 = True
+                        else:
+                            try:
+                                from meeting_copilot.core.visual_extractor import compare_avatar_faces
+                                f_c0 = compare_avatar_faces(str(hint_avatar), str(c0_av))
+                                if f_c0 < 0.25:
+                                    face_conflict_c0 = True
+                                elif f_c0 >= 0.40:
+                                    same_face_c0 = True
+                            except Exception:
+                                pass
+                    # Guard against hijacking Cluster 1 when a different same-gender speaker speaks 2nd
+                    # (typical cross-speaker CAM++ cosine is 0.45..0.56). Require >= 0.58 without face match,
+                    # >= 0.54 with same-face confirmation, and ALWAYS duration-blend instead of overwriting.
+                    min_prov_sim = 0.54 if same_face_c0 else 0.58
+                    if not face_conflict_c0 and sim0 >= min_prov_sim:
+                        prev_d0 = float(c0.get("total_dur", 1.0))
+                        blended0 = (c0["centroid"] * prev_d0 + emb * speech_dur) / (prev_d0 + speech_dur)
+                        n0 = float(np.linalg.norm(blended0))
+                        c0["centroid"] = (blended0 / n0).astype(np.float32) if n0 > 1e-6 else emb
+                        c0["exemplars"] = [c0["centroid"], emb] if sim0 < 0.92 else [c0["centroid"]]
+                        c0["provisional"] = (prev_d0 + speech_dur) < 2.4
                         c0["count"] = int(c0.get("count", 1)) + 1
-                        c0["total_dur"] = float(c0.get("total_dur", 0.0)) + speech_dur
+                        c0["total_dur"] = prev_d0 + speech_dur
                         c0["max_dur"] = max(float(c0.get("max_dur", 0.0)), speech_dur)
                         if src_norm:
                             sd = c0.setdefault("source_durs", {})
@@ -671,10 +721,10 @@ class SpeakerMatcher:
                 else:
                     continuity_bonus = 0.0
                     if face_adj >= 0.0 and lbl_c == self._last_speaker_label:
-                        if speech_dur < 3.0 and raw_sim >= 0.65:
+                        if speech_dur < 3.0 and raw_sim >= 0.60:
                             continuity_bonus = 0.02
-                        elif len(self.clusters) == 1 and int(c.get("count", 1)) == 1 and float(c.get("total_dur", 0.0)) < 6.0 and raw_sim >= 0.63:
-                            continuity_bonus = 0.04
+                        elif len(self.clusters) == 1 and int(c.get("count", 1)) <= 2 and float(c.get("total_dur", 0.0)) < 6.0 and raw_sim >= 0.56:
+                            continuity_bonus = 0.05
                     eff_sim = raw_sim + continuity_bonus + face_adj
                 scored_clusters.append((c, eff_sim, raw_sim, face_adj))
 
@@ -703,10 +753,10 @@ class SpeakerMatcher:
                 and speech_dur >= 1.8
             ):
                 ema_sim = float(best_c.get("intra_sim_ema", 0.0) or 0.0)
-                if ema_sim >= 0.87:
+                if ema_sim >= 0.84:
                     if best_face_adj < 0.0:
                         req_thresh = max(req_thresh, min(0.81, ema_sim - 0.10))
-                    elif best_raw_sim < (ema_sim - 0.13):
+                    elif best_raw_sim < (ema_sim - 0.12):
                         req_thresh = max(req_thresh, min(0.80, ema_sim - 0.12))
 
             if best_c is not None and best_c_sim >= req_thresh:
@@ -718,15 +768,15 @@ class SpeakerMatcher:
                     or (best_raw_sim - second_raw_sim) >= 0.04
                 )
                 can_update_centroid = (
-                    speech_dur >= 1.5
+                    speech_dur >= 1.35
                     and not is_enrolled_cluster
                     and clear_margin
-                    and best_raw_sim >= 0.68
+                    and best_raw_sim >= 0.62
                 )
                 if can_update_centroid:
                     prev_dur = float(best_c.get("total_dur", float(best_c.get("count", 1)) * 2.5))
                     w_old = min(prev_dur, 45.0)
-                    w_new = min(speech_dur, 12.0 if best_raw_sim >= 0.74 else 5.0)
+                    w_new = min(speech_dur, 12.0 if best_raw_sim >= 0.74 else (5.0 if best_raw_sim >= 0.68 else 3.5))
                     new_c = (best_c["centroid"] * w_old + emb * w_new) / (w_old + w_new)
                     norm = float(np.linalg.norm(new_c))
                     if norm > 1e-6:
@@ -761,35 +811,46 @@ class SpeakerMatcher:
                 self._last_speaker_label = lbl
                 return lbl, round(max(0.50, best_raw_sim), 2)
 
-            # Prevent short/low-voiced fragments from spawning phantom speakers, while letting
-            # genuine >=1.5s distinct speakers spawn cleanly even in 3-5 speaker meetings.
-            is_confirmed_new_face = bool(allow_face_bias and hint_compared_any and hint_disagrees_all and best_raw_sim < 0.68)
+            # Prevent short/noisy fragments from spawning phantom speakers, while letting
+            # genuine distinct speakers (clearly divergent voice or confirmed new face) spawn cleanly.
+            is_confirmed_new_face = bool(allow_face_bias and hint_compared_any and hint_disagrees_all and best_raw_sim < 0.64)
+            best_ema = float(best_c.get("intra_sim_ema", 0.0) or 0.0) if best_c is not None else 0.0
             if best_c is None:
                 # First segment from a distinct isolated audio_source (e.g., first remote 'system' speaker)
                 min_dur_for_new = 1.0
             elif is_confirmed_new_face:
-                min_dur_for_new = 1.2
-            elif best_raw_sim < 0.56:
+                min_dur_for_new = 1.15
+            elif best_raw_sim < 0.48:
                 min_dur_for_new = 1.45
+            elif best_raw_sim < 0.56:
+                min_dur_for_new = 1.85 if best_ema >= 0.85 else 2.25
             else:
-                min_dur_for_new = 1.85
+                min_dur_for_new = 2.00 if best_ema >= 0.85 else 2.80
 
             same_face_guard = bool(
                 allow_face_bias
                 and best_c is not None
                 and best_face_adj >= 0.06
-                and speech_dur < 2.0
-                and best_raw_sim >= 0.58
+                and speech_dur < 2.2
+                and best_raw_sim >= 0.55
             )
             short_borderline_guard = bool(
                 not is_confirmed_new_face
                 and best_c is not None
                 and best_face_adj >= 0.0
-                and speech_dur < 1.8
-                and best_raw_sim >= 0.60
+                and speech_dur < 2.2
+                and best_raw_sim >= 0.54
                 and (len(scored_clusters) == 1 or str(best_c["label"]) == self._last_speaker_label)
             )
-            if speech_dur < min_dur_for_new or same_face_guard or short_borderline_guard:
+            weak_seed_guard = bool(
+                not is_confirmed_new_face
+                and best_c is not None
+                and len(self.clusters) == 1
+                and float(best_c.get("total_dur", 0.0)) < 3.0
+                and best_raw_sim >= (0.50 if best_face_adj >= 0.06 else 0.54)
+                and speech_dur < 2.5
+            )
+            if speech_dur < min_dur_for_new or same_face_guard or short_borderline_guard or weak_seed_guard:
                 lbl = str(best_c["label"]) if best_c is not None else self._last_speaker_label
                 if best_raw_sim >= 0.50 or best_c is None:
                     self._last_speaker_label = lbl
@@ -1361,8 +1422,17 @@ class SpeakerMatcher:
                 matched_cf = str(fp)
             seg_canon_face[i] = matched_cf
 
-        # CRITICAL: Only treat camera faces as discriminative when >= 2 distinct faces exist in the session!
-        has_multi_faces = (len(canon_faces) >= 2)
+        # CRITICAL: Only treat camera faces as discriminative when >= 2 distinct SUBSTANTIAL faces exist
+        # (a 1-segment / <1.5s glitch face must never activate multi-face penalties, unless it's backed by a real turn >=1.2s).
+        face_seg_stats: Dict[str, Tuple[int, float]] = {}
+        for i in anon_idx:
+            cf = seg_canon_face.get(i)
+            if cf:
+                d_i = max(0.2, float(transcripts[i].get("end", 0.0) or 0.0) - float(transcripts[i].get("start", 0.0) or 0.0))
+                cnt_f, dur_f = face_seg_stats.get(cf, (0, 0.0))
+                face_seg_stats[cf] = (cnt_f + 1, dur_f + d_i)
+        substantial_faces = [cf for cf, (cnt_f, dur_f) in face_seg_stats.items() if cnt_f >= 2 or dur_f >= 1.4]
+        has_multi_faces = (len(substantial_faces) >= 2)
 
         def _wall_dur(i: int) -> float:
             return max(0.2, float(transcripts[i].get("end", 0.0) or 0.0) - float(transcripts[i].get("start", 0.0) or 0.0))
@@ -1404,9 +1474,9 @@ class SpeakerMatcher:
         p85 = float(np.percentile(compat_upper, 85)) if compat_upper else 0.75
         p35 = float(np.percentile(compat_upper, 35)) if compat_upper else 0.75
         p20 = float(np.percentile(compat_upper, 20)) if compat_upper else 0.75
-        base_th = 0.68
+        base_th = 0.62
         if p85 >= 0.88 and (p85 - p20) >= 0.10:
-            base_th = min(0.83, max(0.68, 0.55 * p85 + 0.45 * p20))
+            base_th = min(0.83, max(0.66, 0.55 * p85 + 0.45 * p20))
 
         # Nearest-neighbor intra-speaker cohesion estimator: works even when K=3..6 speakers
         # push within-speaker pair fraction below 15% (where global p85 falls into cross-speaker pairs).
@@ -1425,7 +1495,7 @@ class SpeakerMatcher:
                 # Use p35 so a single opposite-gender speaker in a multi-person room doesn't drag the floor down,
                 # while still requiring clear bimodal spread (med_nn - p35 >= 0.10) so 1-speaker rooms never split.
                 if med_nn >= 0.84 and (med_nn - p35) >= 0.10:
-                    nn_th = min(0.83, max(0.68, 0.55 * med_nn + 0.45 * p35))
+                    nn_th = min(0.83, max(0.66, 0.55 * med_nn + 0.45 * p35))
                     base_th = max(base_th, nn_th)
 
         if has_multi_faces:
@@ -1587,9 +1657,12 @@ class SpeakerMatcher:
                                 if k not in (i, j) and not self._sources_conflict(dom_srcs[single_idx], dom_srcs[k])
                             ]
                             second_s = max(other_sims) if other_sims else -1.0
-                            if csim >= max(0.62, base_th - 0.10) and (not other_sims or (csim - second_s) >= 0.06):
+                            # Short 1-segment noisy singletons (<=3.0s voiced, no distinct face) absorb smoothly down to 0.50
+                            req_single = max(0.50, base_th - 0.18) if min_d <= 3.0 else max(0.58, base_th - 0.10)
+                            req_margin = 0.04 if min_d <= 3.0 else 0.06
+                            if csim >= req_single and (not other_sims or (csim - second_s) >= req_margin):
                                 should_merge = True
-                        elif csim >= max(0.72, base_th + 0.02) and not cohesion_veto:
+                        elif csim >= max(0.68, base_th + 0.02) and not cohesion_veto:
                             should_merge = True
                     cand_priority = csim + (0.15 if same_face else 0.0)
                     if should_merge and cand_priority > best_priority:
@@ -1687,10 +1760,11 @@ class SpeakerMatcher:
                         best_v_cent = v_cent
                 if best_c < 0:
                     continue
-                # Orphan singleton cluster: absorb into another compatible cluster if strongly matching
+                # Orphan singleton cluster: absorb into another compatible cluster if matching
                 if is_singleton_orphan:
                     tgt_diff_face = bool(has_multi_faces and cf and f_bind.get(str(best_c)) and f_bind.get(str(best_c)) != cf)
-                    if not tgt_diff_face and best_sc >= max(0.64, base_th - 0.06):
+                    orphan_th = max(0.50, base_th - 0.18) if _dur(i) <= 3.0 else max(0.60, base_th - 0.08)
+                    if not tgt_diff_face and best_sc >= orphan_th:
                         labels[i] = best_c
                         changed = True
                     continue
@@ -1699,7 +1773,18 @@ class SpeakerMatcher:
                     tgt_diff_face = bool(cf and best_c >= 0 and f_bind.get(str(best_c)) and f_bind.get(str(best_c)) != cf)
                     if cur_matches_face and tgt_diff_face and best_v_cent < 0.82:
                         continue
-                if cur_c < 0 or (best_c != cur_c and (best_sc - cur_sc) >= 0.03):
+                if cur_c < 0:
+                    # Non-core segment (<1.2s voiced): if it has >=0.85s voiced speech and unmistakably
+                    # diverges from every existing cluster (cos < 0.36), keep it as its own cluster
+                    # rather than forcing an opposite-voice turn into an unrelated speaker.
+                    if _dur(i) >= 0.85 and best_v_cent < 0.36:
+                        new_cid = max((c_val for c_val in labels.values() if c_val >= 0), default=-1) + 1
+                        labels[i] = new_cid
+                        changed = True
+                    else:
+                        labels[i] = best_c
+                        changed = True
+                elif best_c != cur_c and (best_sc - cur_sc) >= 0.03:
                     labels[i] = best_c
                     changed = True
             if not changed:
@@ -2282,19 +2367,21 @@ class SpeakerMatcher:
                     post_seg_counts[prev_s] = post_seg_counts.get(prev_s, 0) + 1
                     transcripts[idx]["speaker"] = prev_s
 
-        # Transient cluster absorption: absorb tiny phantom fragments (<= 1.2s total, or <= 2.2s if voice >= 0.66)
-        # while strictly respecting mic<->system isolation and preferring acoustically closest compatible dominant speaker.
+        # Transient cluster absorption: absorb tiny phantom fragments (<= 1.2s total, <= 2.6s with sim >= 0.50,
+        # or tiny <= 1.6s backchannel fillers <= 4 chars) while strictly respecting mic<->system isolation & distinct faces.
         spk_total_durs: Dict[str, float] = {}
+        spk_seg_counts: Dict[str, int] = {}
         for seg in transcripts:
             sp = str(seg.get("speaker") or "")
             d = max(0.1, float(seg.get("end", 0.0) or 0.0) - float(seg.get("start", 0.0) or 0.0))
             spk_total_durs[sp] = spk_total_durs.get(sp, 0.0) + d
+            spk_seg_counts[sp] = spk_seg_counts.get(sp, 0) + 1
 
         dominant_spks = {sp for sp, td in spk_total_durs.items() if td >= 8.0}
         if dominant_spks:
             transient_spks = {
                 sp for sp, td in spk_total_durs.items()
-                if self._is_anonymous_label(sp) and td <= 2.2
+                if self._is_anonymous_label(sp) and td <= 2.6 and spk_seg_counts.get(sp, 0) <= 2
             }
             for idx, seg in enumerate(transcripts):
                 curr_s = str(seg.get("speaker") or "")
@@ -2303,6 +2390,7 @@ class SpeakerMatcher:
                 curr_td = spk_total_durs.get(curr_s, 0.0)
                 seg_src_i = self._normalize_source(seg.get("audio_source"))
                 cur_dom_s = merged_dom_src.get(curr_s, "")
+                av_cur_tr = seg_faces[idx] or spk_avatars.get(curr_s)
 
                 def _dom_compat(cand_sp: str) -> bool:
                     c_src = merged_dom_src.get(cand_sp, "")
@@ -2310,6 +2398,13 @@ class SpeakerMatcher:
                         return False
                     if self._sources_conflict(cur_dom_s, c_src):
                         return False
+                    av_cand = spk_avatars.get(cand_sp)
+                    if av_cur_tr and av_cand and av_cur_tr != av_cand and Path(av_cur_tr).exists() and Path(av_cand).exists():
+                        try:
+                            if compare_avatar_faces(av_cur_tr, av_cand) < 0.25:
+                                return False
+                        except Exception:
+                            pass
                     return True
 
                 compat_doms = [d_sp for d_sp in dominant_spks if _dom_compat(d_sp)]
@@ -2348,7 +2443,18 @@ class SpeakerMatcher:
                             break
 
                 if target_s is not None:
-                    allow_absorb = (curr_td <= 1.2) or (best_sim_dom >= 0.66)
+                    import re as _re
+                    clean_txt_tr = _re.sub(r"[\s，。！？,.!?；;：:、\"'“”‘’]", "", str(seg.get("text") or ""))
+                    is_tiny_filler = (curr_td <= 1.65 and len(clean_txt_tr) <= 4 and spk_seg_counts.get(curr_s, 0) == 1)
+                    has_acoustic = (probe_vec is not None and best_sim_dom > -0.5)
+                    if has_acoustic:
+                        # Respect acoustic evidence: never absorb a genuinely distinct voice (e.g. cos < 0.44)
+                        allow_absorb = (
+                            (best_sim_dom >= 0.50)
+                            or ((curr_td <= 1.2 or is_tiny_filler) and best_sim_dom >= 0.44)
+                        )
+                    else:
+                        allow_absorb = (curr_td <= 1.2) or is_tiny_filler
                     if allow_absorb:
                         d = max(0.1, float(seg.get("end", 0.0) or 0.0) - float(seg.get("start", 0.0) or 0.0))
                         seg["speaker"] = target_s

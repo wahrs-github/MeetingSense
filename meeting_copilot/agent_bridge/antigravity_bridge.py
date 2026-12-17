@@ -13,7 +13,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -21,6 +21,31 @@ from typing import Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 AI_MINUTES_FILENAME = "ai_minutes.md"
+AI_MINUTES_FAST_FILENAME = "ai_minutes_fast.md"
+
+_SESSION_GEN_LOCK = threading.Lock()
+_SESSION_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+
+
+def begin_session_minutes_job(session_id: str) -> threading.Event:
+    """Cancels any prior in-flight minutes generation for session_id and returns a fresh cancel event."""
+    key = str(session_id or "__default__")
+    ev = threading.Event()
+    with _SESSION_GEN_LOCK:
+        prev = _SESSION_CANCEL_EVENTS.get(key)
+        if prev is not None:
+            prev.set()
+        _SESSION_CANCEL_EVENTS[key] = ev
+    return ev
+
+
+def cancel_session_minutes_job(session_id: str) -> None:
+    """Cancels any in-flight minutes generation for session_id."""
+    key = str(session_id or "__default__")
+    with _SESSION_GEN_LOCK:
+        prev = _SESSION_CANCEL_EVENTS.get(key)
+        if prev is not None:
+            prev.set()
 
 
 def _norm(text: str) -> str:
@@ -35,7 +60,7 @@ def clean_transcripts(transcripts: List[Dict[str, object]], merge_gap: float = 4
     """
     groups: List[Dict[str, object]] = []
     last_norm = ""
-    for seg in transcripts or []:
+    for raw_idx, seg in enumerate(transcripts or []):
         text = str(seg.get("text", "")).strip()
         n = _norm(text)
         if not n:
@@ -62,6 +87,7 @@ def clean_transcripts(transcripts: List[Dict[str, object]], merge_gap: float = 4
                 sep = "，"
             prev["text"] = f"{prev_t}{sep}{text}"
             prev["end"] = end
+            prev["raw_indices"].append(raw_idx)
             if trans:
                 prev_tr = str(prev.get("translation", "") or "").strip()
                 prev["translation"] = f"{prev_tr} {trans}".strip() if prev_tr else trans
@@ -75,6 +101,7 @@ def clean_transcripts(transcripts: List[Dict[str, object]], merge_gap: float = 4
                 "end": end,
                 "text": text,
                 "translation": trans,
+                "raw_indices": [raw_idx],
             })
     return groups
 
@@ -99,6 +126,30 @@ def ai_minutes_path(item_data: Dict[str, object]) -> Optional[Path]:
 
 def load_ai_minutes(item_data: Dict[str, object]) -> Optional[str]:
     p = ai_minutes_path(item_data)
+    if p and p.exists():
+        try:
+            txt = p.read_text(encoding="utf-8").strip()
+            return txt or None
+        except Exception:
+            return None
+    return None
+
+
+def ai_minutes_fast_path(item_data: Dict[str, object]) -> Optional[Path]:
+    d = item_data.get("session_dir")
+    if d and Path(str(d)).exists():
+        return Path(str(d)) / AI_MINUTES_FAST_FILENAME
+    sid = item_data.get("session_id")
+    if sid:
+        from meeting_copilot.config import RECORDINGS_DIR
+        cand = RECORDINGS_DIR / str(sid) / AI_MINUTES_FAST_FILENAME
+        if cand.exists():
+            return cand
+    return Path(str(d)) / AI_MINUTES_FAST_FILENAME if d else None
+
+
+def load_fast_minutes(item_data: Dict[str, object]) -> Optional[str]:
+    p = ai_minutes_fast_path(item_data)
     if p and p.exists():
         try:
             txt = p.read_text(encoding="utf-8").strip()
@@ -186,7 +237,10 @@ def _slide_headline(ocr_text: str) -> str:
 
 
 def derive_meeting_title(item_data: Dict[str, object]) -> str:
-    """Best-effort human title: item title > AI minutes H1 > first Chinese slide headline > '会议 HH:MM'."""
+    """Best-effort human title: custom_title > item title > AI minutes H1 > first Chinese slide headline > '会议 HH:MM'."""
+    ct = str(item_data.get("custom_title", "") or "").strip()
+    if ct:
+        return ct[:50]
     t = str(item_data.get("title", "")).strip()
     if t and not t.startswith("会议纪要 ") and "智能纪要" not in t:
         return t[:40]
@@ -588,12 +642,19 @@ def _ensure_idle_watchdog_locked() -> None:
     th.start()
 
 
+def _urlopen_local(req, timeout: float):
+    """Direct loopback HTTP opener bypassing Windows system proxies (e.g. 127.0.0.1:10808)."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def _is_llama_server_healthy(timeout: float = 0.5) -> bool:
     import urllib.request
     import json
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/health", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_local(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data.get("status") == "ok"
     except Exception:
@@ -606,7 +667,7 @@ def _get_running_llama_n_ctx(timeout: float = 0.8) -> int:
     import json
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/slots", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_local(req, timeout=timeout) as resp:
             slots = json.loads(resp.read().decode("utf-8"))
             if isinstance(slots, list) and slots:
                 vals = [int(s.get("n_ctx", 0) or 0) for s in slots if isinstance(s, dict)]
@@ -616,7 +677,7 @@ def _get_running_llama_n_ctx(timeout: float = 0.8) -> int:
         pass
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/props", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_local(req, timeout=timeout) as resp:
             props = json.loads(resp.read().decode("utf-8"))
             if isinstance(props, dict):
                 dgs = props.get("default_generation_settings") or {}
@@ -794,6 +855,40 @@ def stop_local_llama_server() -> None:
 atexit.register(stop_local_llama_server)
 
 
+def sync_speaker_rename_in_ai_minutes(item_data: Dict[str, object], old_name: str, new_name: str) -> bool:
+    """
+    Replaces occurrences of `old_name` (and English 'Speaker N' alias for '发言人 N') with `new_name`
+    inside ai_minutes.md atomically, avoiding partial numeric prefix corruption (e.g. '发言人 1' vs '发言人 10').
+    """
+    old_n = (old_name or "").strip()
+    new_n = (new_name or "").strip()
+    if not old_n or not new_n or old_n == new_n:
+        return False
+    p = ai_minutes_path(item_data)
+    if not p or not p.exists():
+        return False
+    try:
+        from meeting_copilot.config import _atomic_write_text
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+        updated = raw
+        aliases = [old_n]
+        m = re.match(r"^发言人\s*(\d+)$", old_n)
+        if m:
+            aliases.extend([f"发言人{m.group(1)}", f"Speaker {m.group(1)}", f"Speaker{m.group(1)}"])
+        for alias in aliases:
+            if alias and alias[-1].isdigit():
+                pat = re.compile(re.escape(alias) + r"(?!\d)")
+            else:
+                pat = re.compile(re.escape(alias))
+            updated = pat.sub(lambda _m, rep=new_n: rep, updated)
+        if updated != raw:
+            _atomic_write_text(p, updated)
+            return True
+    except Exception as e:
+        print(f"[Bridge] sync_speaker_rename_in_ai_minutes error: {e}")
+    return False
+
+
 def has_meaningful_meeting_content(
     clean_segs: List[Dict[str, object]],
     slides: List[Dict[str, object]],
@@ -904,6 +999,48 @@ MINUTES_TEMPLATES: Dict[str, Dict[str, str]] = {
             "5. **## Engineering Action Items**: Markdown table `| Task | Owner | Priority | Status |`.{speaker_sec}"
         ),
     },
+    "interview": {
+        "id": "interview",
+        "label_zh": "面试评估",
+        "label_en": "Interview Evaluation",
+        "prompt_zh": (
+            "请按「面试评估」标准提炼下方对话内容（客观还原候选人表现，保留关键问答细节与时间锚点如 `[01:23]`）：\n"
+            "1. 第一行：`# 面试评估：候选人/岗位主题`（≤18字）\n"
+            "2. **## 候选人概况与岗位匹配度**：2~3 句话概括候选人核心经历、强项与目标岗位契合度。\n"
+            "3. **## 专业能力与项目深挖**：按考察维度归纳（如架构/业务/编码/沟通），列举具体案例表现、**【亮点】**与**【待考察/短板】**（附 `[MM:SS]`）。\n"
+            "4. **## 潜在风险与待核实项**：列出回答模糊、深度不足、薪资/到岗时间或需背调/下轮重点追问的问题。\n"
+            "5. **## 综合建议与后续流程**：Markdown 表格 `| 评估项 / 跟进事项 | 结论 / 建议 | 责任人 | 状态 |`（明确给出建议进入下轮 / 待定 / 不建议推进的客观依据）。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the interview below into an objective **Interview Evaluation** report (preserve `[MM:SS]` anchors):\n"
+            "1. First line: `# Interview Evaluation: Role / Candidate` (<= 10 words)\n"
+            "2. **## Candidate Overview & Role Fit**: 2-3 sentences summarizing background and fit.\n"
+            "3. **## Competency & Project Deep-Dive**: Group by competency areas with concrete evidence, **[Strengths]**, and **[Gaps]** (`[MM:SS]`).\n"
+            "4. **## Risks & Follow-Up Questions**: Ambiguous points, concerns, or topics for the next round.\n"
+            "5. **## Hiring Recommendation & Next Steps**: Markdown table `| Area / Follow-up | Assessment / Action | Owner | Status |`.{speaker_sec}"
+        ),
+    },
+    "lecture": {
+        "id": "lecture",
+        "label_zh": "讲座学习",
+        "label_en": "Lecture & Study Notes",
+        "prompt_zh": (
+            "请按「讲座学习笔记」标准提炼下方语音与板书内容（结构清晰、便于复盘吸收，保留术语、案例与时间锚点如 `[01:23]`）：\n"
+            "1. 第一行：`# 学习笔记：核心主题`（≤18字）\n"
+            "2. **## 主题脉络与核心收获**：2~3 句话概括本次分享/课程的核心论点与整体框架。\n"
+            "3. **## 核心知识点与方法论**：按 2~5 个模块展开（`### 模块一：...`），提炼关键概念、步骤/公式/对比结论与板书要点（附 `[MM:SS]`）。\n"
+            "4. **## 精彩案例与金句摘录**：摘录最具启发性的真实案例、数据或核心观点。\n"
+            "5. **## 课后延伸与实践清单**：Markdown 表格 `| 复盘 / 实践项 | 关联知识点 | 优先级 | 状态 |`。{speaker_sec}"
+        ),
+        "prompt_en": (
+            "Synthesize the lecture/talk and slides below into structured **Lecture & Study Notes** (preserve terms, examples, and `[MM:SS]` anchors):\n"
+            "1. First line: `# Study Notes: Topic` (<= 10 words)\n"
+            "2. **## Overview & Main Takeaways**: 2-3 sentences capturing the core thesis and framework.\n"
+            "3. **## Key Concepts & Methodologies**: 2-5 structured modules (`### Module 1: ...`) covering definitions, steps, and slide highlights.\n"
+            "4. **## Notable Examples & Quotes**: Memorable case studies, data points, or key insights.\n"
+            "5. **## Review & Practice Checklist**: Markdown table `| Practice / Review Item | Related Concept | Priority | Status |`.{speaker_sec}"
+        ),
+    },
     "executive": {
         "id": "executive",
         "label_zh": "高层极简决策",
@@ -958,6 +1095,35 @@ def _split_transcript_chunks(raw_transcript: str, chunk_chars: int = 6000, overl
     return chunks
 
 
+def _strip_streaming_think(raw: str) -> str:
+    """Strips completed <think>...</think> blocks and hides an in-progress unclosed <think> block."""
+    if not raw:
+        return ""
+    s = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
+    open_idx = s.lower().find("<think>")
+    if open_idx >= 0:
+        s = s[:open_idx]
+    return s.lstrip()
+
+
+def _sample_transcript_for_fast(raw_transcript: str, budget_chars: int = 6000) -> str:
+    """Fast-brief transcript sampler: keeps full text when <= budget, else head + evenly sampled middle + tail."""
+    if len(raw_transcript) <= budget_chars:
+        return raw_transcript
+    lines = raw_transcript.splitlines()
+    if len(lines) <= 20:
+        return _truncate_budget(raw_transcript, budget_chars)
+    head_n = max(6, len(lines) // 6)
+    tail_n = max(6, len(lines) // 6)
+    head_lines = lines[:head_n]
+    tail_lines = lines[-tail_n:]
+    mid_lines = lines[head_n:-tail_n]
+    step = max(1, len(mid_lines) // 24)
+    sampled_mid = mid_lines[::step]
+    combined = "\n".join(head_lines + ["..."] + sampled_mid + ["..."] + tail_lines)
+    return _truncate_budget(combined, budget_chars)
+
+
 def _call_local_llama_chat(
     system_content: str,
     user_content: str,
@@ -965,7 +1131,6 @@ def _call_local_llama_chat(
     temperature: float = 0.2,
     timeout: float = 180.0,
 ) -> Optional[str]:
-    global _LLAMA_ACTIVE_REQUESTS
     import urllib.request
     import json
     payload = json.dumps({
@@ -975,6 +1140,7 @@ def _call_local_llama_chat(
         ],
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "cache_prompt": True,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
@@ -983,35 +1149,116 @@ def _call_local_llama_chat(
         method="POST",
     )
     with llama_request_guard():
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen_local(req, timeout=timeout) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             md = str(res["choices"][0]["message"]["content"]).strip()
             return re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
 
 
-def _try_local_llm_minutes(
+def _stream_local_llama_chat(
+    system_content: str,
+    user_content: str,
+    max_tokens: int = 1200,
+    temperature: float = 0.2,
+    timeout: float = 180.0,
+    on_delta: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    throttle_sec: float = 0.07,
+) -> Optional[str]:
+    """
+    Streams chat completions via SSE (`stream: true`, `cache_prompt: true`) from local llama-server.
+    Throttles UI delta callbacks cleanly, hides <think> blocks, and supports instant cancellation.
+    """
+    import urllib.request
+    import json
+    import time
+
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
+    payload = json.dumps({
+        "messages": [
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+        "cache_prompt": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    raw_chunks: List[str] = []
+    last_emit = 0.0
+    last_emitted_len = 0
+
+    with llama_request_guard():
+        with _urlopen_local(req, timeout=timeout) as resp:
+            for raw_line in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    evt = json.loads(data_str)
+                except Exception:
+                    continue
+                choices = evt.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content")
+                if not piece:
+                    continue
+                raw_chunks.append(str(piece))
+                if on_delta is not None:
+                    now_m = time.monotonic()
+                    if (now_m - last_emit) >= throttle_sec:
+                        clean_now = _strip_streaming_think("".join(raw_chunks))
+                        if len(clean_now) > last_emitted_len:
+                            last_emit = now_m
+                            last_emitted_len = len(clean_now)
+                            try:
+                                on_delta(clean_now)
+                            except Exception:
+                                pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    final_clean = _strip_streaming_think("".join(raw_chunks)).strip()
+    if final_clean and on_delta is not None and len(final_clean) != last_emitted_len:
+        try:
+            on_delta(final_clean)
+        except Exception:
+            pass
+    return final_clean or None
+
+
+def _build_minutes_context_prefix(
     clean_segs: List[Dict[str, object]],
     slides: List[Dict[str, object]],
     started_at: str,
     duration_str: str,
-    language: Optional[str] = None,
-    template_id: str = "general",
-) -> Optional[str]:
+    is_en_mode: bool,
+    transcript_budget: int = 14000,
+    use_fast_sampler: bool = False,
+) -> Tuple[str, str, str, str]:
     """
-    Queries the built-in llama.cpp Vulkan server (16K unified ctx, with Map-Reduce for >14K-char meetings)
-    or local Ollama to synthesize executive-ready Markdown meeting minutes.
+    Builds a KV-cache-friendly shared context prefix (`Time/Duration + <TRANSCRIPT> + <SLIDES>`)
+    so Stage 2 full minutes reuses Stage 1 fast brief's prompt prefill cache in llama-server.
+    Returns (system_content, raw_transcript, slides_txt, context_prefix).
     """
-    if not has_meaningful_meeting_content(clean_segs, slides):
-        return None
-    import urllib.request
-    import json
-    from meeting_copilot.i18n import get_language
-
-    lang_code = str(language or get_language() or "zh").strip().lower()
-    is_en_mode = lang_code.startswith("en")
-    tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
-    tpl = MINUTES_TEMPLATES[tpl_id]
-
     raw_transcript = "\n".join(
         f"[{fmt_ts(g['start'])}] {g['speaker']}：{g['text']}"
         + (f" ({'English translation: ' if is_en_mode else '中文翻译：'}{g['translation']})" if g.get("translation") else "")
@@ -1025,6 +1272,136 @@ def _try_local_llm_minutes(
     ) or ("(No slides/whiteboard)" if is_en_mode else "（无板书/PPT）")
 
     slides_txt = _truncate_budget(raw_slides, 4000)
+    if use_fast_sampler and len(raw_transcript) > transcript_budget:
+        body_text = _sample_transcript_for_fast(raw_transcript, min(transcript_budget, 6000))
+    else:
+        body_text = _truncate_budget(raw_transcript, transcript_budget)
+
+    if is_en_mode:
+        system_content = (
+            "You are a senior executive meeting secretary. Output concise, high-density structured English meeting minutes. "
+            "Be direct, avoid filler or verbatim repetition, and never fabricate facts."
+        )
+        context_prefix = (
+            f"Time: {started_at}  Duration: {duration_str}\n"
+            f"<TRANSCRIPT>\n{body_text}\n</TRANSCRIPT>\n"
+            f"<SLIDES>\n{slides_txt}\n</SLIDES>"
+        )
+    else:
+        system_content = "你是资深会议纪要专家，擅长输出精炼、高密度的结构化中文纪要。言简意赅，禁止废话、禁止流水账、绝不编造事实。"
+        context_prefix = (
+            f"时间：{started_at}　时长：{duration_str}\n"
+            f"<TRANSCRIPT>\n{body_text}\n</TRANSCRIPT>\n"
+            f"<SLIDES>\n{slides_txt}\n</SLIDES>"
+        )
+    return system_content, raw_transcript, slides_txt, context_prefix
+
+
+def _try_local_llm_fast_minutes(
+    clean_segs: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    started_at: str,
+    duration_str: str,
+    language: Optional[str] = None,
+    on_delta: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[str]:
+    """
+    Stage 1 ultra-fast 200-300 char streaming executive preview via local llama-server SSE.
+    Shares the exact system prompt & <TRANSCRIPT>/<SLIDES> prefix with Stage 2 for KV-cache reuse.
+    """
+    if not has_meaningful_meeting_content(clean_segs, slides):
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    from meeting_copilot.i18n import get_language
+
+    lang_code = str(language or get_language() or "zh").strip().lower()
+    is_en_mode = lang_code.startswith("en")
+    system_content, raw_transcript, _, context_prefix = _build_minutes_context_prefix(
+        clean_segs,
+        slides,
+        started_at,
+        duration_str,
+        is_en_mode=is_en_mode,
+        transcript_budget=14000,
+        use_fast_sampler=True,
+    )
+    if is_en_mode:
+        fast_instruction = (
+            "Output a **200-word Ultra-Fast Brief** based on the transcript and slides above (direct, zero fluff):\n"
+            "1. First line: `# Meeting Title` (<= 8 words)\n"
+            "2. **## Bottom Line**: 1-2 crisp sentences capturing the core conclusion.\n"
+            "3. **## Key Highlights**: 3-5 short bullet points with `[MM:SS]` anchors.\n"
+            "4. **## Immediate Actions**: 1-3 short bullets (or one line if none)."
+        )
+    else:
+        fast_instruction = (
+            "请基于上方会议转写与板书，输出一份 **200~300 字极速速览版纪要**（结论先行，极度精炼，严禁流水账）：\n"
+            "1. 第一行：`# 会议主旨标题`（≤16字）\n"
+            "2. **## 一句话结论**：1~2 句话直击本次会议核心主题与定论。\n"
+            "3. **## 核心要点**：3~5 条极简要点（每条 ≤30 字，附时间锚点如 `[01:23]`）。\n"
+            "4. **## 关键待办**：仅列出明确待办（1~3 条短句；若无明确待办则用一句话说明“暂无明确待办”）。"
+        )
+    user_prompt = f"{context_prefix}\n\n{fast_instruction}"
+
+    if ensure_local_llama_server(wait=True, max_wait_sec=90.0):
+        try:
+            md = _stream_local_llama_chat(
+                system_content,
+                user_prompt,
+                max_tokens=420,
+                temperature=0.15,
+                timeout=90.0,
+                on_delta=on_delta,
+                cancel_event=cancel_event,
+            )
+            if md and _is_refusal_no_valid_content(md):
+                return None
+            if md and len(md) >= 20:
+                return md
+        except Exception as e:
+            print(f"[LLM] Fast brief stream error: {e}")
+    return None
+
+
+def _try_local_llm_minutes(
+    clean_segs: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    started_at: str,
+    duration_str: str,
+    language: Optional[str] = None,
+    template_id: str = "general",
+    on_delta: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[str]:
+    """
+    Queries the built-in llama.cpp Vulkan server (16K unified ctx, with Map-Reduce for >14K-char meetings)
+    or local Ollama to synthesize executive-ready Markdown meeting minutes.
+    Supports optional SSE streaming (`on_delta`) and instant cancellation (`cancel_event`).
+    """
+    if not has_meaningful_meeting_content(clean_segs, slides):
+        return None
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    import urllib.request
+    import json
+    from meeting_copilot.i18n import get_language
+
+    lang_code = str(language or get_language() or "zh").strip().lower()
+    is_en_mode = lang_code.startswith("en")
+    tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
+    tpl = MINUTES_TEMPLATES[tpl_id]
+
+    system_content, raw_transcript, slides_txt, direct_context_prefix = _build_minutes_context_prefix(
+        clean_segs,
+        slides,
+        started_at,
+        duration_str,
+        is_en_mode=is_en_mode,
+        transcript_budget=14000,
+        use_fast_sampler=False,
+    )
     unique_speakers = {str(g.get("speaker") or "发言人 1") for g in clean_segs}
     multi_speaker = len(unique_speakers) >= 2
 
@@ -1034,10 +1411,6 @@ def _try_local_llm_minutes(
             if (multi_speaker and tpl_id != "executive")
             else ""
         )
-        system_content = (
-            "You are a senior executive meeting secretary. Output concise, high-density structured English meeting minutes. "
-            "Be direct, avoid filler or verbatim repetition, and never fabricate facts."
-        )
         tpl_body = tpl["prompt_en"].format(speaker_sec=speaker_sec)
     else:
         speaker_sec = (
@@ -1045,22 +1418,21 @@ def _try_local_llm_minutes(
             if (multi_speaker and tpl_id != "executive")
             else ""
         )
-        system_content = "你是资深会议纪要专家，擅长输出精炼、高密度的结构化中文纪要。言简意赅，禁止废话、禁止流水账、绝不编造事实。"
         tpl_body = tpl["prompt_zh"].format(speaker_sec=speaker_sec)
 
     def _build_final_prompt(body_text: str, tag_name: str = "TRANSCRIPT") -> str:
         if is_en_mode:
             return (
-                f"{tpl_body}\n\n"
                 f"Time: {started_at}  Duration: {duration_str}\n"
                 f"<{tag_name}>\n{body_text}\n</{tag_name}>\n"
-                f"<SLIDES>\n{slides_txt}\n</SLIDES>\n"
+                f"<SLIDES>\n{slides_txt}\n</SLIDES>\n\n"
+                f"{tpl_body}"
             )
         return (
-            f"{tpl_body}\n\n"
             f"时间：{started_at}　时长：{duration_str}\n"
             f"<{tag_name}>\n{body_text}\n</{tag_name}>\n"
-            f"<SLIDES>\n{slides_txt}\n</SLIDES>\n"
+            f"<SLIDES>\n{slides_txt}\n</SLIDES>\n\n"
+            f"{tpl_body}"
         )
 
     # Adaptive output token budget (600..1800; tighter for executive brief)
@@ -1073,21 +1445,33 @@ def _try_local_llm_minutes(
     else:
         target_max_tokens = 1800
 
-    # Always prepare a fallback prompt so Ollama fallback never hits UnboundLocalError
-    direct_transcript_txt = _truncate_budget(raw_transcript, 14000)
-    user_prompt = _build_final_prompt(direct_transcript_txt, "TRANSCRIPT")
+    # KV-cache-friendly direct prompt shares the exact prefix with Stage 1 fast brief
+    user_prompt = f"{direct_context_prefix}\n\n{tpl_body}"
 
     # 1. Preferred: Built-in llama.cpp Vulkan server (16K unified ctx)
     if ensure_local_llama_server(wait=True, max_wait_sec=90.0):
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             if len(raw_transcript) <= 14000:
-                md = _call_local_llama_chat(
-                    system_content,
-                    user_prompt,
-                    max_tokens=target_max_tokens,
-                    temperature=0.2,
-                    timeout=180.0,
-                )
+                if on_delta is not None or cancel_event is not None:
+                    md = _stream_local_llama_chat(
+                        system_content,
+                        user_prompt,
+                        max_tokens=target_max_tokens,
+                        temperature=0.2,
+                        timeout=180.0,
+                        on_delta=on_delta,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    md = _call_local_llama_chat(
+                        system_content,
+                        user_prompt,
+                        max_tokens=target_max_tokens,
+                        temperature=0.2,
+                        timeout=180.0,
+                    )
                 if md and _is_refusal_no_valid_content(md):
                     return None
                 if md and len(md) >= 20:
@@ -1097,6 +1481,8 @@ def _try_local_llm_minutes(
                 chunks = _split_transcript_chunks(raw_transcript, chunk_chars=6000, overlap_lines=2)
                 map_notes: List[str] = []
                 for ci, ch in enumerate(chunks, 1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
                     if is_en_mode:
                         map_prompt = (
                             f"Extract ALL substantive topics, decisions, exact metrics/numbers, `[MM:SS]` time anchors, "
@@ -1121,19 +1507,30 @@ def _try_local_llm_minutes(
                         continue
                     map_notes.append(f"### Part {ci}\n{note}")
 
-                if not map_notes:
+                if not map_notes or (cancel_event is not None and cancel_event.is_set()):
                     return None
 
                 merged_notes = _truncate_budget("\n\n".join(map_notes), 14000)
                 reduce_prompt = _build_final_prompt(merged_notes, "SEGMENT_SUMMARIES")
                 user_prompt = reduce_prompt
-                md = _call_local_llama_chat(
-                    system_content,
-                    reduce_prompt,
-                    max_tokens=target_max_tokens,
-                    temperature=0.2,
-                    timeout=180.0,
-                )
+                if on_delta is not None or cancel_event is not None:
+                    md = _stream_local_llama_chat(
+                        system_content,
+                        reduce_prompt,
+                        max_tokens=target_max_tokens,
+                        temperature=0.2,
+                        timeout=180.0,
+                        on_delta=on_delta,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    md = _call_local_llama_chat(
+                        system_content,
+                        reduce_prompt,
+                        max_tokens=target_max_tokens,
+                        temperature=0.2,
+                        timeout=180.0,
+                    )
                 if md and _is_refusal_no_valid_content(md):
                     return None
                 if md and len(md) >= 20:
@@ -1141,10 +1538,13 @@ def _try_local_llm_minutes(
         except Exception as e:
             print(f"[LLM] llama-server inference error: {e}")
 
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+
     # 2. Fallback: Local Ollama server (http://127.0.0.1:11434) if installed
     try:
         req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=0.35) as resp:
+        with _urlopen_local(req, timeout=0.35) as resp:
             tags_data = json.loads(resp.read().decode("utf-8"))
             models = [m.get("name") for m in tags_data.get("models", []) if m.get("name")]
         if models:
@@ -1165,7 +1565,7 @@ def _try_local_llm_minutes(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(gen_req, timeout=90.0) as gen_resp:
+            with _urlopen_local(gen_req, timeout=90.0) as gen_resp:
                 result = json.loads(gen_resp.read().decode("utf-8"))
                 md = str(result.get("response", "")).strip()
                 md = re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
@@ -1188,6 +1588,8 @@ def auto_generate_and_save_minutes(
     slides_pdf_path: Optional[str] = None,
     language: Optional[str] = None,
     template_id: str = "general",
+    on_delta: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Optional[Path]:
     """
     Automatically generates and saves ai_minutes.md right when recording ends,
@@ -1213,7 +1615,18 @@ def auto_generate_and_save_minutes(
 
     tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
     # Try local LLM first
-    llm_md = _try_local_llm_minutes(clean_segs, slides, started_at, duration_str, language=language, template_id=tpl_id)
+    llm_md = _try_local_llm_minutes(
+        clean_segs,
+        slides,
+        started_at,
+        duration_str,
+        language=language,
+        template_id=tpl_id,
+        on_delta=on_delta,
+        cancel_event=cancel_event,
+    )
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     if llm_md:
         for line in llm_md.splitlines():
             if line.startswith("# "):
@@ -1305,7 +1718,12 @@ def auto_generate_and_save_minutes(
     _atomic_write_text(out_file, md_content)
     try:
         if session_id:
-            update_history_item(session_id, lambda old: {**old, "template_id": tpl_id})
+            def _upd_full_meta(old: Dict[str, object]) -> Dict[str, object]:
+                merged = {**old, "template_id": tpl_id, "minutes_stage": "full_ready"}
+                if not str(old.get("custom_title") or "").strip() and title:
+                    merged["title"] = title
+                return merged
+            update_history_item(session_id, _upd_full_meta)
     except Exception:
         pass
 
@@ -1330,6 +1748,119 @@ def auto_generate_and_save_minutes(
         pass
 
     return out_file
+
+
+def generate_two_stage_minutes(
+    session_dir: Path,
+    session_id: str,
+    started_at: str,
+    duration_str: str,
+    transcripts: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    slides_pdf_path: Optional[str] = None,
+    language: Optional[str] = None,
+    template_id: str = "general",
+    on_stream_chunk: Optional[Callable[[str, str], None]] = None,
+    on_stage_changed: Optional[Callable[[str, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> Optional[Path]:
+    """
+    Two-stage post-meeting summary pipeline for instant UX:
+      Stage 1: Stream 200-300 char ultra-fast brief -> save ai_minutes_fast.md (+ initial ai_minutes.md).
+      Stage 2: Generate full template minutes in background (reusing KV prefix cache) -> upgrade ai_minutes.md.
+    """
+    from meeting_copilot.config import _atomic_write_text, update_history_item
+
+    clean_segs = clean_transcripts(transcripts)
+    if not has_meaningful_meeting_content(clean_segs, slides):
+        if on_stage_changed:
+            try:
+                on_stage_changed("empty", template_id)
+            except Exception:
+                pass
+        return None
+
+    tpl_id = template_id if template_id in MINUTES_TEMPLATES else "general"
+    ev = cancel_event if cancel_event is not None else begin_session_minutes_job(session_id)
+
+    def _emit_stage(st: str) -> None:
+        if on_stage_changed:
+            try:
+                on_stage_changed(st, tpl_id)
+            except Exception:
+                pass
+
+    # --- Stage 1: Streaming 200-300 char Fast Brief ---
+    _emit_stage("streaming_fast")
+    if session_id:
+        try:
+            update_history_item(session_id, lambda old: {**old, "minutes_stage": "streaming_fast", "template_id": tpl_id})
+        except Exception:
+            pass
+
+    fast_md = _try_local_llm_fast_minutes(
+        clean_segs=clean_segs,
+        slides=slides,
+        started_at=started_at,
+        duration_str=duration_str,
+        language=language,
+        on_delta=(lambda acc: on_stream_chunk("fast", acc)) if on_stream_chunk else None,
+        cancel_event=ev,
+    )
+    if ev.is_set():
+        return None
+
+    if fast_md:
+        fast_file = session_dir / AI_MINUTES_FAST_FILENAME
+        _atomic_write_text(fast_file, fast_md)
+        out_file = session_dir / AI_MINUTES_FILENAME
+        if not out_file.exists():
+            _atomic_write_text(out_file, fast_md)
+        fast_title = ""
+        for ln in fast_md.splitlines():
+            if ln.startswith("# "):
+                fast_title = ln[2:].strip()[:36]
+                break
+        if session_id:
+            try:
+                def _upd_fast_meta(old: Dict[str, object]) -> Dict[str, object]:
+                    merged = {**old, "minutes_stage": "fast_ready", "template_id": tpl_id}
+                    if fast_title and not str(old.get("custom_title") or "").strip():
+                        merged["title"] = fast_title
+                    return merged
+                update_history_item(session_id, _upd_fast_meta)
+            except Exception:
+                pass
+        _emit_stage("fast_ready")
+
+    if ev.is_set():
+        return None
+
+    # --- Stage 2: Full Template Minutes in Background ---
+    _emit_stage("streaming_full")
+    if session_id:
+        try:
+            update_history_item(session_id, lambda old: {**old, "minutes_stage": "streaming_full", "template_id": tpl_id})
+        except Exception:
+            pass
+
+    res_path = auto_generate_and_save_minutes(
+        session_dir=session_dir,
+        session_id=session_id,
+        started_at=started_at,
+        duration_str=duration_str,
+        transcripts=transcripts,
+        slides=slides,
+        slides_pdf_path=slides_pdf_path,
+        language=language,
+        template_id=tpl_id,
+        on_delta=None,  # Full stage runs quietly in background so user can read fast brief without jumpiness
+        cancel_event=ev,
+    )
+    if ev.is_set():
+        return None
+    _emit_stage("full_ready" if res_path else "error")
+    return res_path
 
 
 def _extract_smart_summary(

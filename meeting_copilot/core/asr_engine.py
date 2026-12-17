@@ -104,6 +104,14 @@ def _get_public_tr_executor():
         return _PUBLIC_TR_EXECUTOR
 
 
+_LOCAL_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen_local(req, timeout: float):
+    """Direct loopback HTTP opener bypassing Windows system proxies (e.g. 127.0.0.1:10808)."""
+    return _LOCAL_HTTP_OPENER.open(req, timeout=timeout)
+
+
 def _urlopen_safe(req, timeout: float):
     """Executes an HTTPS request with standard verified system SSL certificates."""
     return urllib.request.urlopen(req, timeout=timeout, context=_DEFAULT_SSL_CTX)
@@ -403,7 +411,7 @@ def translate_en_to_zh_hq(
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
-                with urllib.request.urlopen(req_chk, timeout=0.6) as resp_chk:
+                with _urlopen_local(req_chk, timeout=0.6) as resp_chk:
                     if resp_chk.status in (200, 204):
                         _LLAMA_STATUS["is_alive"] = 1.0
                         should_try_llama = True
@@ -441,7 +449,7 @@ def translate_en_to_zh_hq(
                 )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
                 with llama_request_guard():
-                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    with _urlopen_local(req, timeout=8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         choices = data.get("choices") or []
                         msg = (choices[0].get("message") or {}) if choices else {}
@@ -464,7 +472,7 @@ def translate_en_to_zh_hq(
                                 method="POST",
                             )
                             try:
-                                with urllib.request.urlopen(retry_req, timeout=6.0) as r_resp:
+                                with _urlopen_local(retry_req, timeout=6.0) as r_resp:
                                     r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
                                     r_choices = r_data.get("choices") or []
                                     r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
@@ -689,7 +697,7 @@ def translate_zh_to_en_hq(
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
-                with urllib.request.urlopen(req_chk, timeout=0.6) as resp_chk:
+                with _urlopen_local(req_chk, timeout=0.6) as resp_chk:
                     if resp_chk.status in (200, 204):
                         _LLAMA_STATUS["is_alive"] = 1.0
                         should_try_llama = True
@@ -726,7 +734,7 @@ def translate_zh_to_en_hq(
                 )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
                 with llama_request_guard():
-                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    with _urlopen_local(req, timeout=8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         choices = data.get("choices") or []
                         msg = (choices[0].get("message") or {}) if choices else {}
@@ -749,7 +757,7 @@ def translate_zh_to_en_hq(
                                 method="POST",
                             )
                             try:
-                                with urllib.request.urlopen(retry_req, timeout=6.0) as r_resp:
+                                with _urlopen_local(retry_req, timeout=6.0) as r_resp:
                                     r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
                                     r_choices = r_data.get("choices") or []
                                     r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
@@ -995,6 +1003,7 @@ def get_or_create_fast_whisper_model():
                     compute_type="int8",
                     cpu_threads=2,
                     num_workers=1,
+                    local_files_only=True,
                 )
                 print("[ASR Engine] Fast Real-time Whisper Small loaded successfully.")
                 return _CACHED_FAST_WHISPER_MODEL
@@ -1028,6 +1037,7 @@ def get_or_create_whisper_model():
                     compute_type="int8",
                     cpu_threads=cpu_threads,
                     num_workers=2,
+                    local_files_only=True,
                 )
                 print("[ASR Engine] Faster-Whisper Medium loaded successfully.")
                 return _CACHED_WHISPER_MODEL
@@ -1046,6 +1056,7 @@ def get_or_create_whisper_model():
                     compute_type="int8",
                     cpu_threads=cpu_threads,
                     num_workers=2,
+                    local_files_only=True,
                 )
                 print("[ASR Engine] Faster-Whisper Small loaded successfully.")
                 return _CACHED_WHISPER_MODEL
@@ -1320,16 +1331,63 @@ def classify_dual_track_source(
     m_floor = max(0.0015, min(0.015, float(mic_noise_floor)))
     m_excess = max(0.0, float(m_rms) - m_floor * 1.25)
 
+    # Frame-level active coverage check: prevents brief Windows notification chimes / UI dings
+    # on raw_audio_sys.wav (e.g. 0.5-1.0s loud ping inside 3s of continuous mic speech) from
+    # hijacking the whole segment as "system" and forcing a phantom remote speaker!
+    if (
+        mic_seg is not None
+        and sys_seg is not None
+        and len(mic_seg) >= int(sr * 0.25)
+        and len(sys_seg) >= int(sr * 0.25)
+    ):
+        win_f = max(160, int(sr * 0.02))  # 20ms frame
+        n_f = min(len(mic_seg), len(sys_seg)) // win_f
+        if n_f >= 10:
+            m_env = np.sqrt(np.mean(mic_seg[: n_f * win_f].reshape(n_f, win_f) ** 2, axis=1))
+            s_env = np.sqrt(np.mean(sys_seg[: n_f * win_f].reshape(n_f, win_f) ** 2, axis=1))
+            m_act = m_env >= max(0.0040, m_floor * 1.50)
+            s_act = s_env >= 0.0030
+            m_act_dur = float(np.sum(m_act)) * (win_f / float(sr))
+            s_act_dur = float(np.sum(s_act)) * (win_f / float(sr))
+            m_only_dur = float(np.sum(m_act & (~s_act))) * (win_f / float(sr))
+            m_act_ratio = float(np.mean(m_act))
+            s_act_ratio = float(np.mean(s_act))
+            # Sustained mic speech + brief transient system notification/chime -> keep as "mic"
+            if (
+                m_act_dur >= 0.80
+                and s_act_dur <= 1.25
+                and m_act_ratio >= max(0.35, s_act_ratio * 1.75)
+            ):
+                return "mic"
+            # Shorter mic utterance (e.g. 0.9-1.5s) overlapped by a brief Windows chime:
+            # acoustic bleed from sys cannot sustain >=0.25s of mic speech while sys is digital-zero.
+            if (
+                m_act_dur >= 0.60
+                and s_act_dur <= 1.25
+                and m_act_dur >= s_act_dur * 1.20
+                and m_only_dur >= 0.20
+            ):
+                return "mic"
+            # Sustained remote system speech + virtually silent mic -> keep as "system"
+            if s_act_dur >= 0.60 and m_act_dur < 0.25 and s_act_ratio >= 0.30:
+                return "system"
+
     if s_rms >= 0.0030:
-        if m_excess < 0.0020 or s_rms >= m_rms * 1.35:
+        if m_excess < 0.0020:
             return "system"
-        # Check acoustic bleed correlation when waveforms are available
+        # Check acoustic bleed correlation BEFORE ratio shortcut when waveforms are available
         if mic_seg is not None and sys_seg is not None and len(mic_seg) >= int(sr * 0.25) and len(sys_seg) >= int(sr * 0.25):
             corr = _envelope_max_xcorr(mic_seg, sys_seg, sr=sr)
             if corr >= 0.65 and m_rms <= s_rms * 1.85:
                 return "system"
+            if s_rms >= m_rms * 2.50:
+                return "system"
             if m_rms >= s_rms * 1.80 and corr < 0.50:
                 return "mic"
+            if s_rms >= m_rms * 1.35 and (corr >= 0.45 or m_excess < 0.0060):
+                return "system"
+        elif s_rms >= m_rms * 1.35:
+            return "system"
         if m_rms >= s_rms * 1.85 and m_excess >= 0.0040:
             return "mic"
         if m_excess >= 0.0040:
@@ -1655,10 +1713,12 @@ class StreamingASREngine:
         peeked_spk = "发言人 1"
         peeked_av: Optional[str] = None
         head_spk = "发言人 1"
+        head_emb: Optional[np.ndarray] = None
         pending_spk = ""
         pending_spk_votes = 0
         last_partial_text = ""
         last_partial_spk = ""
+        last_partial_av: Optional[str] = None
         last_partial_time = 0.0
 
         while not self._stop_event.is_set():
@@ -1678,6 +1738,7 @@ class StreamingASREngine:
                 silence_samples = 0
                 last_partial_samples = 0
                 last_peek_samples = 0
+                head_emb = None
                 pending_spk = ""
                 pending_spk_votes = 0
                 last_partial_text = ""
@@ -1777,6 +1838,7 @@ class StreamingASREngine:
                     if not speech_active:
                         speech_active = True
                         last_peek_samples = 0
+                        head_emb = None
                         pending_spk = ""
                         pending_spk_votes = 0
                         peeked_spk = (
@@ -1854,6 +1916,7 @@ class StreamingASREngine:
                         self._transcribe_speech_buffer()
                         # Advance utterance_id for continuing tail so GUI never drops subsequent partials!
                         self._reset_partial_tr_state()
+                        head_emb = None
                         pending_spk = ""
                         pending_spk_votes = 0
                         if len(tail) > 0:
@@ -1914,6 +1977,7 @@ class StreamingASREngine:
                             silence_samples = 0
                             last_partial_samples = 0
                             last_peek_samples = 0
+                            head_emb = None
                             pending_spk = ""
                             pending_spk_votes = 0
                             last_partial_text = ""
@@ -1935,8 +1999,8 @@ class StreamingASREngine:
             # Read-only early voiceprint peek on ACTUAL voiced speech (>=0.65s, excluding preroll silence)
             did_speaker_turn_split = False
             if (
-                voiced_len >= int(16000 * 0.65)
-                and (last_peek_samples == 0 or (voiced_len - last_peek_samples) >= int(16000 * 0.80))
+                voiced_len >= int(16000 * 0.60)
+                and (last_peek_samples == 0 or (voiced_len - last_peek_samples) >= int(16000 * 0.55))
                 and self.speaker_matcher is not None
             ):
                 try:
@@ -1974,21 +2038,57 @@ class StreamingASREngine:
                     is_first_peek = (last_peek_samples == 0)
                     last_peek_samples = voiced_len
                     prev_peeked = peeked_spk
+                    prev_peeked_av = peeked_av
 
-                    # Hysteresis: accept enrolled speakers & strong existing-cluster matches immediately,
-                    # otherwise require 2 consecutive agreeing peeks before flipping anonymous speaker badge
+                    def _resolve_live_peek_avatar(spk_lbl: str, hint_p: Optional[str], src_lbl: Optional[str]) -> Optional[str]:
+                        is_enr = not str(spk_lbl).startswith("发言人")
+                        if src_lbl == "system" and not is_enr:
+                            return None
+                        bound_av = self.speaker_matcher.get_avatar(spk_lbl)
+                        if bound_av and Path(str(bound_av)).exists():
+                            return str(bound_av)
+                        if (
+                            src_lbl not in ("system", "mixed")
+                            and hint_p
+                            and Path(str(hint_p)).exists()
+                            and not self.speaker_matcher._is_avatar_claimed_by_other(spk_lbl, hint_p)
+                        ):
+                            return str(hint_p)
+                        return None
+
+                    # Hysteresis: accept enrolled speakers, strong existing-cluster matches, OR
+                    # unmistakable brand-new speaker previews (low similarity to existing clusters / new face) immediately!
                     is_enrolled_sp = not str(sp).startswith("发言人")
+                    existing_labels = {str(c.get("label")) for c in getattr(self.speaker_matcher, "clusters", [])}
+                    is_brand_new_preview = (
+                        bool(existing_labels)
+                        and sp not in existing_labels
+                        and str(sp).startswith("发言人")
+                    )
+                    new_face_unclaimed = bool(
+                        cur_hint_av
+                        and Path(str(cur_hint_av)).exists()
+                        and not self.speaker_matcher._is_avatar_claimed_by_other(sp, cur_hint_av)
+                    )
+                    strong_new_speaker = is_brand_new_preview and (
+                        sc <= 0.42 or (new_face_unclaimed and sc <= 0.52)
+                    )
+
                     if sp == peeked_spk:
                         pending_spk = ""
                         pending_spk_votes = 0
+                        if not peeked_av:
+                            cand_av = _resolve_live_peek_avatar(sp, cur_hint_av, peek_src)
+                            if cand_av:
+                                peeked_av = cand_av
                         if is_first_peek:
                             head_spk = sp
-                    elif is_enrolled_sp or (is_first_peek and sc >= 0.64) or sc >= 0.72:
+                    elif is_enrolled_sp or strong_new_speaker or (is_first_peek and sc >= 0.62) or sc >= 0.66:
                         peeked_spk = sp
-                        peeked_av = None if (peek_src == "system" and not is_enrolled_sp) else self.speaker_matcher.get_avatar(sp)
+                        peeked_av = _resolve_live_peek_avatar(sp, cur_hint_av, peek_src)
                         pending_spk = ""
                         pending_spk_votes = 0
-                        if is_first_peek:
+                        if is_first_peek or voiced_len <= int(16000 * 2.3):
                             head_spk = sp
                     else:
                         if sp == pending_spk:
@@ -1998,20 +2098,34 @@ class StreamingASREngine:
                             pending_spk_votes = 1
                         if pending_spk_votes >= 2:
                             peeked_spk = sp
-                            peeked_av = None if (peek_src == "system" and not is_enrolled_sp) else self.speaker_matcher.get_avatar(sp)
+                            peeked_av = _resolve_live_peek_avatar(sp, cur_hint_av, peek_src)
                             pending_spk = ""
                             pending_spk_votes = 0
+                            if voiced_len <= int(16000 * 2.3):
+                                head_spk = sp
 
-                    # Detect rapid mid-buffer speaker turn (>=2.8s actual voiced speech, aligned to preroll offset)
+                    # Cache sentence-head embedding once voiced_len >= 1.45s so mid-buffer speaker turns are
+                    # detected directly by head-vs-tail acoustic divergence (never missed by stale head_spk!).
+                    if head_emb is None and voiced_len >= int(16000 * 1.45):
+                        head_slice_c = agc_normalize(self._speech_buffer[p_off : p_off + int(16000 * 1.45)])
+                        head_emb = self.speaker_matcher.extract_embedding(head_slice_c, sr=16000)
+
+                    # Detect genuine rapid mid-buffer speaker turn (>=3.0s actual voiced speech, aligned to preroll offset)
+                    # Uses 1.45s head/tail slices and strict cosine floor (0.46/0.40) so single-speaker inflection
+                    # never chops continuous sentences into noisy 1.2s shards.
                     if (
-                        voiced_len >= int(16000 * 2.8)
-                        and sp != head_spk
+                        voiced_len >= int(16000 * 3.0)
+                        and (sp != head_spk or voiced_len >= int(16000 * 3.6))
                     ):
-                        head_slice = agc_normalize(self._speech_buffer[p_off : p_off + int(16000 * 1.4)])
-                        tail_slice = agc_normalize(self._speech_buffer[-int(16000 * 1.4):])
-                        e_head = self.speaker_matcher.extract_embedding(head_slice, sr=16000)
+                        e_head = head_emb
+                        if e_head is None:
+                            head_slice = agc_normalize(self._speech_buffer[p_off : p_off + int(16000 * 1.45)])
+                            e_head = self.speaker_matcher.extract_embedding(head_slice, sr=16000)
+                            head_emb = e_head
+                        tail_slice = agc_normalize(self._speech_buffer[-int(16000 * 1.45):])
                         e_tail = self.speaker_matcher.extract_embedding(tail_slice, sr=16000)
-                        if e_head is not None and e_tail is not None and float(np.dot(e_head, e_tail)) < 0.58:
+                        split_cos_th = 0.46 if (sp != head_spk) else 0.40
+                        if e_head is not None and e_tail is not None and float(np.dot(e_head, e_tail)) < split_cos_th:
                             buf = self._speech_buffer
                             mic_b = self._speech_mic_buffer
                             sys_b = self._speech_sys_buffer
@@ -2044,6 +2158,7 @@ class StreamingASREngine:
                             silence_samples = 0
                             last_partial_samples = 0
                             last_peek_samples = len(tail)
+                            head_emb = e_tail
                             pending_spk = ""
                             pending_spk_votes = 0
                             last_partial_text = ""
@@ -2075,15 +2190,15 @@ class StreamingASREngine:
                             )
                             peeked_spk = new_sp
                             head_spk = new_sp
-                            peeked_av = None if (t_src == "system" and str(new_sp).startswith("发言人")) else self.speaker_matcher.get_avatar(new_sp)
+                            peeked_av = _resolve_live_peek_avatar(new_sp, t_hint_av, t_src)
                             self._clear_preroll()
                             buf_len = len(self._speech_buffer)
                             did_speaker_turn_split = True
 
-                    # If speaker badge changed while text is already on screen, update UI immediately
+                    # If speaker badge or resolved avatar changed while text is already on screen, update UI immediately
                     if (
                         not did_speaker_turn_split
-                        and peeked_spk != prev_peeked
+                        and (peeked_spk != prev_peeked or (peeked_av and peeked_av != prev_peeked_av))
                         and last_partial_text
                         and self.on_partial_subtitle
                     ):
@@ -2093,6 +2208,7 @@ class StreamingASREngine:
                             cur_utt_id = self._utterance_id
                             cur_tr = self._latest_partial_tr or None
                         last_partial_spk = peeked_spk
+                        last_partial_av = peeked_av
                         self.on_partial_subtitle({
                             "_utt_id": cur_utt_id,
                             "text": last_partial_text,
@@ -2177,16 +2293,17 @@ class StreamingASREngine:
                             clean_p = re.sub(r"([\u4e00-\u9fa5])([A-Za-z0-9])", r"\1 \2", clean_p)
                             clean_p = re.sub(r"([A-Za-z0-9])([\u4e00-\u9fa5])", r"\1 \2", clean_p)
                             clean_p = re.sub(r"\s{2,}", " ", clean_p).strip()
-                            if clean_p != last_partial_text or peeked_spk != last_partial_spk:
+                            cur_av_preview = (
+                                (self.speaker_matcher.get_avatar(peeked_spk) if self.speaker_matcher else None)
+                                or peeked_av
+                            )
+                            if clean_p != last_partial_text or peeked_spk != last_partial_spk or cur_av_preview != last_partial_av:
                                 last_partial_text = clean_p
                                 last_partial_spk = peeked_spk
+                                last_partial_av = cur_av_preview
                                 if self.on_partial_subtitle:
                                     cur_spk = peeked_spk
-                                    cur_av = (
-                                        self.speaker_matcher.get_avatar(cur_spk)
-                                        if self.speaker_matcher
-                                        else peeked_av
-                                    )
+                                    cur_av = cur_av_preview
                                     is_en = is_english_segment(clean_p)
                                     needs_p_tr = needs_auto_translation(clean_p, target_lang)
                                     p_trans = None
@@ -2788,7 +2905,7 @@ def polish_transcripts_with_ocr_and_llm(
             try:
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
                 with llama_request_guard():
-                    with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    with _urlopen_local(req, timeout=25.0) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                         content = str(data["choices"][0]["message"]["content"]).strip()
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
@@ -2926,7 +3043,7 @@ def batch_translate_segments(
             try:
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
                 with llama_request_guard():
-                    with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    with _urlopen_local(req, timeout=25.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         content = str(data["choices"][0]["message"]["content"]).strip()
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
@@ -3117,7 +3234,7 @@ def refine_full_session_transcripts(
         speaker_matcher=speaker_matcher,
         max_chunk_sec=12.0,
         max_pause_sec=0.75,
-        same_speaker_threshold=0.72,
+        same_speaker_threshold=0.66,
         speech_pad_sec=0.18,
         source_classifier=_classify_audio_source if (mic_track is not None or sys_track is not None) else None,
         clean_chunk_provider=_get_clean_chunk if (mic_track is not None or sys_track is not None) else None,
@@ -3230,7 +3347,16 @@ def refine_full_session_transcripts(
                 print(f"[ASR] Video face timeline extraction fallback: {e}")
 
     from meeting_copilot.core.visual_extractor import dominant_face_from_timeline
-    sess_avs = [str(p) for p in sorted(av_dir.glob("*.png"))] if av_dir.exists() else None
+    if effective_face_timeline:
+        tl_avs = sorted({
+            str(f.get("avatar_path"))
+            for entry in effective_face_timeline
+            for f in (entry.get("faces") or [])
+            if f.get("avatar_path") and Path(str(f.get("avatar_path"))).exists()
+        })
+        sess_avs = tl_avs or None
+    else:
+        sess_avs = [str(p) for p in sorted(av_dir.glob("*.png"))] if av_dir.exists() else None
 
     for item in prepared:
         idx = int(item["idx"])
