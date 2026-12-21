@@ -501,12 +501,14 @@ class CameraPiPWindow(QWidget):
                 start_angle = int((t * 180.0) % 360) * 16
                 painter.drawArc(QRectF(cx - 13.0, cy - 13.0, 26.0, 26.0), start_angle, 140 * 16)
 
-                # Crisp typography
-                painter.setPen(QColor(245, 245, 247))
-                font = QFont("Microsoft YaHei UI", 11, QFont.Weight.DemiBold)
+                # Subtle, refined connecting typography (clean slate-200, readable on dark glass)
+                painter.setPen(QColor(226, 232, 240, 240))
+                font = QFont("Microsoft YaHei UI")
+                font.setPixelSize(13)
+                font.setWeight(QFont.Weight.Normal)
                 painter.setFont(font)
                 painter.drawText(
-                    QRectF(0, cy + 24.0, w, 22.0),
+                    QRectF(0, cy + 22.0, w, 20.0),
                     Qt.AlignmentFlag.AlignCenter,
                     tr("pip_connecting"),
                 )
@@ -527,60 +529,67 @@ class CameraPiPWindow(QWidget):
                 status_parts.append("OCR" if is_english() else "文本已捕获")
         status_str = " · ".join(status_parts)
 
-        pill_font = QFont("Microsoft YaHei UI", 9, QFont.Weight.DemiBold)
+        pill_font = QFont("Microsoft YaHei UI")
+        pill_font.setPixelSize(12)
+        pill_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(pill_font)
         fm = painter.fontMetrics()
-        max_pill_w = max(84.0, float(w - 224))
-        desired_w = float(30 + fm.horizontalAdvance(status_str) + 10)
+        max_pill_w = max(72.0, float(w - 230))
+        text_w = fm.horizontalAdvance(status_str)
+        # Symmetrical hug-contents pill: 10px left pad + 6.5px dot + 6px gap + text_w + 11px right pad
+        desired_w = float(23 + text_w + 11)
         pill_w = min(desired_w, max_pill_w)
-        elided_status = fm.elidedText(status_str, Qt.TextElideMode.ElideRight, max(24, int(pill_w - 30)))
+        elided_status = fm.elidedText(status_str, Qt.TextElideMode.ElideRight, max(20, int(pill_w - 32)))
 
-        pill_rect = QRectF(10.0, 12.0, pill_w, 24.0)
+        pill_rect = QRectF(14.0, 12.0, pill_w, 24.0)
         painter.setBrush(QColor(24, 23, 21, 224))
-        painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
         painter.drawRoundedRect(pill_rect, 12.0, 12.0)
 
         dot_color = QColor(G.success) if self.has_face else QColor(G.rec)
         painter.setBrush(dot_color)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(18.0, 20.5, 7.0, 7.0))
+        painter.drawEllipse(QRectF(24.0, 20.75, 6.5, 6.5))
 
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(
-            QRect(30, 12, max(16, int(pill_w - 34)), 24),
+            QRect(36, 12, max(16, int(pill_w - 30)), 24),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             elided_status,
         )
 
-        # Top-Right Control Buttons (Quiet Glass, sleek compact proportions)
+        # Top-Right Control Buttons (Quiet Glass, sleek compact proportions, 14px symmetrical right inset)
         snap_bg = QColor(G.success) if self._hover_btn == "snap" else QColor(24, 23, 21, 224)
         painter.setBrush(snap_bg)
         painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-        painter.drawRoundedRect(QRectF(w - 208.0, 12.0, 52.0, 24.0), 12.0, 12.0)
+        painter.drawRoundedRect(QRectF(w - 214.0, 12.0, 52.0, 24.0), 12.0, 12.0)
         painter.setPen(QColor("#FFFFFF"))
         painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
-        painter.drawText(QRect(w - 208, 12, 52, 24), Qt.AlignmentFlag.AlignCenter, tr("pip_snap"))
+        painter.drawText(QRect(w - 214, 12, 52, 24), Qt.AlignmentFlag.AlignCenter, tr("pip_snap"))
 
         cam_bg = QColor(_LC.accent) if self._hover_btn == "cam" else QColor(24, 23, 21, 224)
         painter.setBrush(cam_bg)
         painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-        painter.drawRoundedRect(QRectF(w - 151.0, 12.0, 56.0, 24.0), 12.0, 12.0)
+        painter.drawRoundedRect(QRectF(w - 157.0, 12.0, 56.0, 24.0), 12.0, 12.0)
         painter.setPen(QColor("#FFFFFF"))
         painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
-        painter.drawText(QRect(w - 151, 12, 56, 24), Qt.AlignmentFlag.AlignCenter, tr("pip_switch"))
+        painter.drawText(QRect(w - 157, 12, 56, 24), Qt.AlignmentFlag.AlignCenter, tr("pip_switch"))
 
-        # 1. Mirror Flip Button: Unmistakable horizontal mirror axis + opposing triangles (always visible)
+        # 1. Mirror Flip Button: Restrained dark glass active blue tint (harmonizes with dark PiP chrome)
         if self._hover_btn == "mirror":
-            mir_bg = QColor(_LC.accent)
+            mir_bg = QColor(59, 130, 246, 130)
+            mir_border = QColor(147, 197, 253, 200)
         elif self.is_mirrored:
-            mir_bg = QColor(37, 99, 235, 224)
+            mir_bg = QColor(59, 130, 246, 82)
+            mir_border = QColor(96, 165, 250, 165)
         else:
             mir_bg = QColor(24, 23, 21, 224)
+            mir_border = QColor(255, 255, 255, 36)
         painter.setBrush(mir_bg)
-        painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-        painter.drawEllipse(QRectF(w - 90.0, 12.0, 24.0, 24.0))
+        painter.setPen(QPen(mir_border, 1.0))
+        painter.drawEllipse(QRectF(w - 96.0, 12.0, 24.0, 24.0))
 
-        mcx, mcy = w - 78.0, 24.0
+        mcx, mcy = w - 84.0, 24.0
         # Center vertical mirror axis
         painter.setPen(QPen(QColor(255, 255, 255, 210), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawLine(QPointF(mcx, mcy - 5.2), QPointF(mcx, mcy + 5.2))
@@ -607,9 +616,9 @@ class CameraPiPWindow(QWidget):
         fs_bg = QColor(_LC.accent) if (self._hover_btn == "fullscreen" or self.is_fullscreen) else QColor(24, 23, 21, 224)
         painter.setBrush(fs_bg)
         painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-        painter.drawEllipse(QRectF(w - 61.0, 12.0, 24.0, 24.0))
+        painter.drawEllipse(QRectF(w - 67.0, 12.0, 24.0, 24.0))
 
-        fcx, fcy = w - 49.0, 24.0
+        fcx, fcy = w - 55.0, 24.0
         painter.setPen(QPen(QColor("#FFFFFF"), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if self.is_fullscreen:
@@ -629,12 +638,12 @@ class CameraPiPWindow(QWidget):
             painter.drawLine(QPointF(fcx + 4.5, fcy + 2.0), QPointF(fcx + 4.5, fcy + 4.5))
             painter.drawLine(QPointF(fcx + 4.5, fcy + 4.5), QPointF(fcx + 2.0, fcy + 4.5))
 
-        # 3. Close Button ('✕', crisp vector cross, always visible)
+        # 3. Close Button ('✕', symmetrical 14px right margin matching left pill 14px)
         cls_bg = QColor(G.rec) if self._hover_btn == "close" else QColor(24, 23, 21, 224)
         painter.setBrush(cls_bg)
         painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-        painter.drawEllipse(QRectF(w - 32.0, 12.0, 24.0, 24.0))
-        ccx, ccy = w - 20.0, 24.0
+        painter.drawEllipse(QRectF(w - 38.0, 12.0, 24.0, 24.0))
+        ccx, ccy = w - 26.0, 24.0
         painter.setPen(QPen(QColor("#FFFFFF"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawLine(QPointF(ccx - 3.8, ccy - 3.8), QPointF(ccx + 3.8, ccy + 3.8))
         painter.drawLine(QPointF(ccx + 3.8, ccy - 3.8), QPointF(ccx - 3.8, ccy + 3.8))
@@ -644,9 +653,9 @@ class CameraPiPWindow(QWidget):
             flash_rect = self.rect() if self.is_fullscreen else card_rect
             painter.fillRect(flash_rect, QColor(255, 255, 255, self._flash_alpha))
 
-        # Subtle Inner Hairline Border (PiP mode only)
+        # Subtle Inner Specular Hairline Border (PiP mode only)
         if not self.is_fullscreen:
             painter.setClipping(False)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, 48), 1.2))
-            painter.drawRoundedRect(card_rect, 16.0, 16.0)
+            painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+            painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 16.0, 16.0)

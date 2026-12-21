@@ -271,27 +271,21 @@ def render_master_orb_icon(size: int = 224, hover: bool = False) -> QPixmap:
     center = S / 2.0
     r_outer = S * 0.43
 
-    # 1. Soft multi-layered ambient drop shadow
-    shadow_layers = [(5.0, 10), (3.5, 18), (2.0, 28), (1.0, 38)] if not hover else [(6.0, 22), (4.0, 35), (2.5, 50)]
+    # 1. Soft multi-layered cool ambient drop shadow
+    shadow_layers = [(5.0, 8), (3.5, 14), (2.0, 22), (1.0, 30)] if not hover else [(6.0, 18), (4.0, 28), (2.5, 40)]
     for offset_y, alpha in shadow_layers:
         p.setPen(Qt.PenStyle.NoPen)
-        sh_col = QColor(37, 99, 235, alpha) if hover else QColor(24, 24, 27, alpha)
+        sh_col = QColor(37, 99, 235, alpha) if hover else QColor(15, 23, 42, alpha)
         p.setBrush(sh_col)
         p.drawEllipse(QPointF(center, center + offset_y * (S / 100.0)), r_outer + 1.0, r_outer + 1.0)
 
-    # 2. Main Disc Base (Warm White / Pure Glass)
+    # 2. Main Disc Base (Pure White halo, borderless so zero jagged outer stroke)
     base_grad = QLinearGradient(0, center - r_outer, 0, center + r_outer)
-    if hover:
-        base_grad.setColorAt(0.0, QColor("#FFFFFF"))
-        base_grad.setColorAt(1.0, QColor("#EFF4FF"))
-        border_col = QColor(37, 99, 235, 120)
-    else:
-        base_grad.setColorAt(0.0, QColor("#FFFFFF"))
-        base_grad.setColorAt(1.0, QColor("#F8F6F1"))
-        border_col = QColor(0, 0, 0, 22)
+    base_grad.setColorAt(0.0, QColor("#FFFFFF"))
+    base_grad.setColorAt(1.0, QColor("#F1F5F9"))
 
     p.setBrush(base_grad)
-    p.setPen(QPen(border_col, max(1.2, S / 100.0)))
+    p.setPen(Qt.PenStyle.NoPen)
     p.drawEllipse(QPointF(center, center), r_outer, r_outer)
 
     # 3. Center Studio Indigo Circular Accent Core (Slim modern 2px white halo instead of bloated lifebuoy ring)

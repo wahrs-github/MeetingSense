@@ -18,24 +18,24 @@ from typing import Tuple
 # ------------------------------------------------------------------ colors
 @dataclass(frozen=True)
 class _Light:
-    """浅色主题：纪要窗口、对话框（Quiet Studio 暖白/工作室靛蓝）。"""
-    bg_canvas: str = "#FBF9F5"
+    """浅色主题：纪要窗口、对话框（Architectural Gallery Light 高精度冷灰浅色）。"""
+    bg_canvas: str = "#FFFFFF"
     bg_surface: str = "#FFFFFF"
-    bg_sunken: str = "#F4F1EA"
-    bg_hover: str = "#ECE7DE"
+    bg_sunken: str = "#F4F5F7"
+    bg_hover: str = "#ECEEF2"
 
-    line_subtle: str = "#EFEBE3"
-    line_strong: str = "#E2DDD3"
+    line_subtle: str = "#E6E8EC"
+    line_strong: str = "#D5D9E0"
 
-    ink_primary: str = "#18181B"
-    ink_secondary: str = "#52525B"
-    ink_tertiary: str = "#71717A"
-    ink_disabled: str = "#A1A1AA"
+    ink_primary: str = "#0F172A"
+    ink_secondary: str = "#475569"
+    ink_tertiary: str = "#64748B"
+    ink_disabled: str = "#94A3B8"
 
     accent: str = "#2563EB"
     accent_hover: str = "#1D4ED8"
     accent_pressed: str = "#1E40AF"
-    accent_tint: str = "#EFF4FF"
+    accent_tint: str = "#EFF6FF"
     accent_on: str = "#FFFFFF"
 
     rec: str = "#E11D48"
@@ -48,14 +48,14 @@ class _Light:
 
 @dataclass(frozen=True)
 class _Glass:
-    """Quiet Studio 纯净浅色悬浮玻璃浮层：会中字幕条、悬浮球、画中画（与会议纪要全域统一）。"""
-    bg: str = "rgba(255, 255, 255, 0.94)"
-    bg_opaque: str = "rgba(253, 251, 247, 0.98)"   # 高对比模式
-    border: str = "rgba(0, 0, 0, 0.08)"
-    text: str = "#18181B"
-    text_dim: str = "#71717A"
-    chip: str = "#F4F1EA"
-    chip_hover: str = "#EAE5DC"
+    """纯净冷白悬浮玻璃浮层：会中字幕条、悬浮球、画中画（与主窗口全域统一）。"""
+    bg: str = "rgba(255, 255, 255, 0.96)"
+    bg_opaque: str = "rgba(255, 255, 255, 0.99)"   # 高对比模式
+    border: str = "rgba(15, 23, 42, 0.10)"
+    text: str = "#0F172A"
+    text_dim: str = "#64748B"
+    chip: str = "#F1F5F9"
+    chip_hover: str = "#E2E8F0"
     accent: str = "#2563EB"
     rec: str = "#E11D48"
     success: str = "#16A34A"

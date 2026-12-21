@@ -120,7 +120,7 @@ C_SUB = C.ink_secondary
 C_TER = C.ink_tertiary
 C_SEP = C.line_subtle
 C_BLUE = C.accent
-C_SIDEBAR = QColor("#EFECE5")
+C_SIDEBAR = QColor("#F7F8FA")
 C_CANVAS = QColor(C.bg_canvas)
 C_CARD = C.bg_sunken
 SIDEBAR_W = 278
@@ -205,15 +205,16 @@ def _inline_md(s: str) -> str:
     import re as _re
     s = _h.escape(s)
     s = _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    # Inline code: neutral cool slate pill (distinct from clickable blue timestamps)
     s = _re.sub(
         r"`(.+?)`",
-        f"<span style='background:{C.bg_sunken}; color:{C.accent}; border-radius:4px; font-weight:600;'>&nbsp;\\1&nbsp;</span>",
+        f"<span style='background:#F1F5F9; color:#334155; font-family:Consolas,monospace; font-size:12px; font-weight:500;'>&nbsp;\\1&nbsp;</span>",
         s,
     )
-    # Highlight time anchors like [01:23] as subtle monospace badges
+    # Clickable time anchors like [01:23]: blue pill with leading play triangle
     s = _re.sub(
         r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]",
-        f"<span style='background:{C.accent_tint}; color:{C.accent}; font-family:Consolas,monospace; font-size:11.5px; font-weight:600;'>&nbsp;\\1&nbsp;</span>",
+        f"<span style='background:{C.accent_tint}; color:{C.accent}; font-family:Segoe UI,Consolas,monospace; font-size:11.5px; font-weight:600;'>&nbsp;▶ \\1&nbsp;</span>",
         s,
     )
     # Highlight structured semantic tags like 【焦点与背景】【议题结论】
@@ -275,14 +276,12 @@ def _md_to_html(md: str) -> str:
                     f"</td></tr></table>"
                 )
             else:
-                # Topic / sub-section card header (table cell guarantees crisp padding in QTextBrowser)
+                # Editorial topic subheading (clean typography + subtle hairline, zero clunky gray bar)
                 out.append(
-                    f"<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:14px; margin-bottom:8px;'>"
-                    f"<tr>"
-                    f"<td width='3' style='background:{C.line_strong};'></td>"
-                    f"<td style='background:{C.bg_sunken}; padding:7px 14px;'>"
-                    f"<span style='font-size:13.5px; font-weight:700; color:{C.ink_primary};'>{_inline_md(clean_header)}</span>"
-                    f"</td></tr></table>"
+                    f"<div style='margin-top:16px; margin-bottom:6px; padding-bottom:4px; border-bottom:1px solid {C.line_subtle};'>"
+                    f"<span style='color:{C.accent}; font-size:10px;'>●</span>&nbsp;&nbsp;"
+                    f"<span style='font-size:14px; font-weight:700; color:{C.ink_primary};'>{_inline_md(clean_header)}</span>"
+                    f"</div>"
                 )
             i += 1
             continue
@@ -299,7 +298,7 @@ def _md_to_html(md: str) -> str:
                     f"style='margin-top:6px; margin-bottom:14px; border-collapse:collapse; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;'>"
                 )
                 for r_i, cells in enumerate(rows):
-                    bg = C.bg_sunken if r_i == 0 else ("#FAF8F4" if r_i % 2 == 1 else C.bg_surface)
+                    bg = C.bg_sunken if r_i == 0 else ("#F8FAFC" if r_i % 2 == 1 else C.bg_surface)
                     html_tbl += f"<tr style='background:{bg};'>"
                     for c in cells:
                         w = "700" if r_i == 0 else "400"
@@ -424,9 +423,9 @@ def _scroll(inner: QWidget) -> QScrollArea:
     sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     sa.setStyleSheet(
         "QScrollArea{background:transparent;} QScrollArea > QWidget > QWidget{background:transparent;}"
-        "QScrollBar:vertical{background:transparent; width:8px; margin:4px 0;}"
-        f"QScrollBar::handle:vertical{{background:{C.line_strong}; border-radius:4px; min-height:30px;}}"
-        f"QScrollBar::handle:vertical:hover{{background:{C.ink_tertiary};}}"
+        "QScrollBar:vertical{background:transparent; width:5px; margin:2px 0;}"
+        "QScrollBar::handle:vertical{background:rgba(148,163,184,0.45); border-radius:2.5px; min-height:32px;}"
+        "QScrollBar::handle:vertical:hover{background:rgba(100,116,139,0.75);}"
         "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
         "QScrollBar::add-page, QScrollBar::sub-page{background:transparent;}"
     )
@@ -1548,6 +1547,16 @@ class _AppleTimelineScrubber(QWidget):
             self.scrub_preview.emit(target)
             e.accept()
 
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.show()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.hide()
+
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
@@ -1562,41 +1571,30 @@ class _AppleTimelineScrubber(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         w, h = self.width(), self.height()
-        pad = 10.0
+        pad = 8.0
         usable_w = max(1.0, w - 2 * pad)
         cy = h / 2.0
-        track_h = 6.0 if not self._hovered else 7.5
+        track_h = 4.0 if not self._hovered else 5.5
 
-        # 1. Background Track
+        # 1. Clean Continuous Background Track
         track_rect = QRectF(pad, cy - track_h / 2.0, usable_w, track_h)
         p.setBrush(QColor(C.line_subtle))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
 
-        # 2. Colored Speaker Segment Markers along the track
-        for s_start, s_end, col_hex in self.segments:
-            r1 = max(0.0, min(1.0, s_start / self.duration_sec))
-            r2 = max(r1, min(1.0, s_end / self.duration_sec))
-            sx = pad + r1 * usable_w
-            sw = max(3.0, (r2 - r1) * usable_w)
-            seg_col = QColor(col_hex)
-            seg_col.setAlpha(95)
-            p.setBrush(seg_col)
-            p.drawRoundedRect(QRectF(sx, cy - track_h / 2.0, sw, track_h), 2.0, 2.0)
-
-        # 3. Played Progress Fill (Apple Blue gradient)
+        # 2. Played Progress Fill (Smooth continuous cobalt bar)
         progress_ratio = max(0.0, min(1.0, self.current_sec / self.duration_sec))
         fill_w = progress_ratio * usable_w
         if fill_w > 0.5:
             p.setBrush(QColor(C.accent))
             p.drawRoundedRect(QRectF(pad, cy - track_h / 2.0, fill_w, track_h), track_h / 2.0, track_h / 2.0)
 
-        # 4. Playhead Knob
+        # 3. Refined Playhead Knob (restrained at rest, slightly larger on hover/drag)
         knob_x = pad + fill_w
-        knob_r = 7.5 if (self._hovered or self._dragging) else 6.5
+        knob_r = 6.0 if (self._hovered or self._dragging) else 5.0
         p.setBrush(QColor("#FFFFFF"))
-        p.setPen(QPen(QColor(C.accent), 2.2))
-        p.drawEllipse(QPoint(int(knob_x), int(cy)), int(knob_r), int(knob_r))
+        p.setPen(QPen(QColor(C.accent), 1.8))
+        p.drawEllipse(QRectF(knob_x - knob_r, cy - knob_r, knob_r * 2.0, knob_r * 2.0))
 
 
 class _VideoPlaybackDialog(QDialog):
@@ -1800,6 +1798,36 @@ class _AudioPlayerBar(QFrame):
         pm.setDevicePixelRatio(2.0)
         return QIcon(pm)
 
+    def _make_vol_icon(self, muted: bool = False):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QIcon
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = QColor(C_TER if muted else C_SUB)
+        p.setPen(QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Speaker cone
+        cone = QPainterPath()
+        cone.moveTo(6.0, 12.5)
+        cone.lineTo(10.5, 12.5)
+        cone.lineTo(16.0, 8.0)
+        cone.lineTo(16.0, 24.0)
+        cone.lineTo(10.5, 19.5)
+        cone.lineTo(6.0, 19.5)
+        cone.closeSubpath()
+        p.drawPath(cone)
+        if muted:
+            p.drawLine(QPointF(20.0, 12.5), QPointF(26.0, 19.5))
+            p.drawLine(QPointF(26.0, 12.5), QPointF(20.0, 19.5))
+        else:
+            p.drawArc(QRectF(15.5, 11.5, 7.0, 9.0), -50 * 16, 100 * 16)
+            p.drawArc(QRectF(17.5, 8.0, 9.5, 16.0), -52 * 16, 104 * 16)
+        p.end()
+        pm.setDevicePixelRatio(2.0)
+        return QIcon(pm)
+
     def _build_ui(self):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 8, 16, 8)
@@ -1851,8 +1879,9 @@ class _AudioPlayerBar(QFrame):
         self.lbl_cur.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.lbl_cur)
 
-        # 5. Interactive Scrubber with Speaker Color Markers
+        # 5. Interactive Scrubber (clean continuous track, hint moved to tooltip)
         self.scrubber = _AppleTimelineScrubber(self)
+        self.scrubber.setToolTip(tr("hist_player_hint"))
         self.scrubber.scrub_preview.connect(lambda s: self.lbl_cur.setText(fmt_ts(s)))
         self.scrubber.seek_requested.connect(self.seek_to)
         lay.addWidget(self.scrubber, 1)
@@ -1863,14 +1892,9 @@ class _AudioPlayerBar(QFrame):
         self.lbl_total.setFixedWidth(46)
         lay.addWidget(self.lbl_total)
 
-        # 7. Active Speaker / Status Badge (clean, borderless typography indicator)
-        self.lbl_speaker_now = _label(tr("hist_player_hint"), 11.5, C.ink_tertiary, 500)
-        self.lbl_speaker_now.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_speaker_now.setStyleSheet(
-            f"background:transparent; color:{C.ink_tertiary}; padding:2px 6px;"
-            f" font-family:{FONT}; font-size:11.5px; font-weight:500;"
-        )
-        lay.addWidget(self.lbl_speaker_now)
+        # 7. Hidden status holder (keeps backward-compatible attribute without cluttering player bar)
+        self.lbl_speaker_now = _label("", 11.5, C.ink_tertiary, 500)
+        self.lbl_speaker_now.hide()
 
         # 8. Playback Speed Pill Button
         self.btn_speed = QPushButton("1.0x")
@@ -1885,13 +1909,15 @@ class _AudioPlayerBar(QFrame):
         self.btn_speed.clicked.connect(self._cycle_speed)
         lay.addWidget(self.btn_speed)
 
-        # 9. Mute toggle + Volume slider
-        self.btn_mute = QPushButton("🔊")
+        # 9. Mute toggle (crisp monochrome vector speaker icon, zero OS emoji) + Volume slider
+        self.btn_mute = QPushButton("")
         self.btn_mute.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_mute.setFixedSize(28, 26)
+        self.btn_mute.setIcon(self._make_vol_icon(False))
+        self.btn_mute.setIconSize(QSize(16, 16))
         self.btn_mute.setToolTip("Mute / Unmute" if is_english() else "静音 / 取消静音")
         self.btn_mute.setStyleSheet(
-            f"QPushButton{{background:transparent; color:{C_TEXT}; border:none; border-radius:6px; font-size:13px;}}"
+            f"QPushButton{{background:transparent; color:{C_TEXT}; border:none; border-radius:6px;}}"
             f"QPushButton:hover{{background:{C.bg_hover};}}"
         )
         self.btn_mute.clicked.connect(self._toggle_mute)
@@ -1902,6 +1928,13 @@ class _AudioPlayerBar(QFrame):
         self.vol_slider.setValue(100)
         self.vol_slider.setFixedWidth(64)
         self.vol_slider.setToolTip("Volume" if is_english() else "调节音量")
+        self.vol_slider.setStyleSheet(
+            f"QSlider::groove:horizontal{{height:4px; background:{C.line_subtle}; border-radius:2px;}}"
+            f"QSlider::sub-page:horizontal{{background:{C.accent}; border-radius:2px;}}"
+            f"QSlider::handle:horizontal{{background:{C.bg_surface}; border:1.8px solid {C.accent};"
+            f" width:10px; height:10px; margin:-4px 0; border-radius:5px;}}"
+            f"QSlider::handle:horizontal:hover{{background:{C.accent_tint};}}"
+        )
         self.vol_slider.valueChanged.connect(self._on_volume_slider_changed)
         lay.addWidget(self.vol_slider)
 
@@ -1927,7 +1960,7 @@ class _AudioPlayerBar(QFrame):
 
     def _toggle_mute(self):
         self.is_muted = not self.is_muted
-        self.btn_mute.setText("🔇" if (self.is_muted or self.volume <= 0.001) else "🔊")
+        self.btn_mute.setIcon(self._make_vol_icon(self.is_muted or self.volume <= 0.001))
         if self.is_playing:
             self._start_sd_from(self.current_sec, self._segment_end_sec)
 
@@ -1935,7 +1968,7 @@ class _AudioPlayerBar(QFrame):
         self.volume = max(0.0, min(1.0, float(val) / 100.0))
         if self.volume > 0.0 and self.is_muted:
             self.is_muted = False
-        self.btn_mute.setText("🔇" if (self.is_muted or self.volume <= 0.001) else "🔊")
+        self.btn_mute.setIcon(self._make_vol_icon(self.is_muted or self.volume <= 0.001))
         if self.is_playing:
             self._start_sd_from(self.current_sec, self._segment_end_sec)
 
@@ -2296,35 +2329,43 @@ class _TranscriptSegmentCard(QFrame):
         self.eq = _MiniPlayingEqualizer(color_hex=C_BLUE, parent=self)
         h_row.addWidget(self.eq)
 
+        self._hover_btns: List[QPushButton] = []
+
         btn_ren = QPushButton("Rename" if en else "重命名")
         btn_ren.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_ren.setStyleSheet(
-            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:11px; padding:0 4px;}}"
-            f"QPushButton:hover{{color:{C_BLUE}; text-decoration:underline;}}"
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:11.5px; padding:1px 6px; border-radius:4px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; color:{C_BLUE};}}"
         )
         btn_ren.setToolTip(f"Edit '{disp_spk}' name & photo" if en else f"编辑「{self.speaker}」姓名与相片")
         btn_ren.clicked.connect(lambda: on_rename_click(self.speaker, self.avatar_pm, self.avatar_path))
+        btn_ren.hide()
+        self._hover_btns.append(btn_ren)
         h_row.addWidget(btn_ren)
         h_row.addStretch()
 
         _act_css = (
-            f"QPushButton{{background:transparent; color:{C_TER}; border:none; border-radius:4px;"
-            f" font-family:{FONT}; font-size:11px; padding:1px 5px;}}"
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; border-radius:4px;"
+            f" font-family:{FONT}; font-size:11.5px; padding:1px 6px;}}"
             f"QPushButton:hover{{background:{C.bg_hover}; color:{C_BLUE};}}"
         )
         if on_reassign_click is not None:
-            btn_re = QPushButton("⇄" if en else "改人")
+            btn_re = QPushButton("Reassign" if en else "改人")
             btn_re.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_re.setToolTip("Reassign speaker for this line only" if en else "仅修改本句的发言人")
             btn_re.setStyleSheet(_act_css)
             btn_re.clicked.connect(lambda _=False, g=group: on_reassign_click(g))
+            btn_re.hide()
+            self._hover_btns.append(btn_re)
             h_row.addWidget(btn_re)
         if on_edit_click is not None:
-            btn_ed = QPushButton("✎")
+            btn_ed = QPushButton("Edit" if en else "编辑")
             btn_ed.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_ed.setToolTip("Edit transcript text" if en else "编辑本句文字")
             btn_ed.setStyleSheet(_act_css)
             btn_ed.clicked.connect(lambda _=False, g=group: on_edit_click(g))
+            btn_ed.hide()
+            self._hover_btns.append(btn_ed)
             h_row.addWidget(btn_ed)
         if on_delete_click is not None:
             btn_del = QPushButton("✕")
@@ -2332,10 +2373,12 @@ class _TranscriptSegmentCard(QFrame):
             btn_del.setToolTip("Delete this line" if en else "删除本句")
             btn_del.setStyleSheet(
                 f"QPushButton{{background:transparent; color:{C_TER}; border:none; border-radius:4px;"
-                f" font-family:{FONT}; font-size:11px; padding:1px 5px;}}"
-                f"QPushButton:hover{{background:#FDECEC; color:{C.rec};}}"
+                f" font-family:{FONT}; font-size:11.5px; padding:1px 6px;}}"
+                f"QPushButton:hover{{background:#FFE4E6; color:{C.rec};}}"
             )
             btn_del.clicked.connect(lambda _=False, g=group: on_delete_click(g))
+            btn_del.hide()
+            self._hover_btns.append(btn_del)
             h_row.addWidget(btn_del)
         col.addLayout(h_row)
 
@@ -2386,6 +2429,16 @@ class _TranscriptSegmentCard(QFrame):
                 + f"background:{C.bg_sunken}; border-left:2px solid {C.line_strong}; border-radius:{R.xs}px; padding:5px 10px; margin-top:2px;"
             )
             self._col.addWidget(self.trans_lbl)
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.show()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.hide()
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
@@ -2476,6 +2529,16 @@ class _ClickableLabel(QLabel):
         self._on_click = on_click
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.show()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.hide()
+
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
             self._on_click()
@@ -2549,6 +2612,32 @@ class _MeetingListItemWidget(QWidget):
 
 
 # ---------------------------------------------------------------- dialog
+class _BottomFadeOverlay(QWidget):
+    """Mouse-transparent bottom gradient fade mask so scrolled lists never hard-slice text."""
+
+    def __init__(self, target_color: QColor, height: int = 28, parent=None):
+        super().__init__(parent)
+        self._col = QColor(target_color)
+        self._fade_h = height
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedHeight(height)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        grad = QLinearGradient(0, 0, 0, self.height())
+        c0 = QColor(self._col)
+        c0.setAlpha(0)
+        c1 = QColor(self._col)
+        c1.setAlpha(235)
+        c2 = QColor(self._col)
+        c2.setAlpha(255)
+        grad.setColorAt(0.0, c0)
+        grad.setColorAt(0.68, c1)
+        grad.setColorAt(1.0, c2)
+        p.fillRect(self.rect(), grad)
+
+
 class HistoryDialog(QDialog):
     _backfill_tr_ready = Signal(str, float)
     _bg_toast_requested = Signal(str)
@@ -2596,6 +2685,8 @@ class HistoryDialog(QDialog):
         self._import_progress_dlg: Optional[QProgressDialog] = None
 
         self._build_ui()
+        self._side_fade = _BottomFadeOverlay(C_SIDEBAR, height=32, parent=self.list_widget)
+        self._stack_fade = _BottomFadeOverlay(C_CANVAS, height=34, parent=self.stack)
         self._floating_toast = _FloatingToast(self)
         self._load_list(focus_session_id)
         register_language_listener(self._on_external_lang_changed)
@@ -2624,8 +2715,54 @@ class HistoryDialog(QDialog):
             self.search_input.clearFocus()
         if hasattr(self, "list_widget"):
             self.list_widget.setFocus()
+        self._sync_fade_overlays()
+
+    def _sync_fade_overlays(self):
+        if hasattr(self, "_side_fade") and hasattr(self, "list_widget"):
+            lw = self.list_widget
+            self._side_fade.setGeometry(0, max(0, lw.height() - self._side_fade.height()), lw.width(), self._side_fade.height())
+            self._side_fade.raise_()
+        if hasattr(self, "_stack_fade") and hasattr(self, "stack"):
+            st = self.stack
+            # Minutes tab (index 0) uses a closed-border doc_card with internal scrolling -> hide outer fade mask
+            if st.currentIndex() == 0:
+                self._stack_fade.hide()
+            else:
+                self._stack_fade.setGeometry(0, max(0, st.height() - self._stack_fade.height()), st.width(), self._stack_fade.height())
+                self._stack_fade.show()
+                self._stack_fade.raise_()
 
     # ---------------------------------------------------------- UI build
+    def _make_vol_icon(self, muted: bool = False):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QIcon
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = QColor(C_TER if muted else C_SUB)
+        p.setPen(QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Speaker cone
+        cone = QPainterPath()
+        cone.moveTo(6.0, 12.5)
+        cone.lineTo(10.5, 12.5)
+        cone.lineTo(16.0, 8.0)
+        cone.lineTo(16.0, 24.0)
+        cone.lineTo(10.5, 19.5)
+        cone.lineTo(6.0, 19.5)
+        cone.closeSubpath()
+        p.drawPath(cone)
+        if muted:
+            p.drawLine(QPointF(20.0, 12.5), QPointF(26.0, 19.5))
+            p.drawLine(QPointF(26.0, 12.5), QPointF(20.0, 19.5))
+        else:
+            p.drawArc(QRectF(15.5, 11.5, 7.0, 9.0), -50 * 16, 100 * 16)
+            p.drawArc(QRectF(17.5, 8.0, 9.5, 16.0), -52 * 16, 104 * 16)
+        p.end()
+        pm.setDevicePixelRatio(2.0)
+        return QIcon(pm)
+
     def _build_ui(self):
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -2636,8 +2773,25 @@ class HistoryDialog(QDialog):
         side.setFixedWidth(SIDEBAR_W)
         side.setAutoFillBackground(False)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(14, 20, 12, 12)
+        sl.setContentsMargins(14, 12, 12, 12)
         sl.setSpacing(10)
+
+        # Brand masthead row (aligns left sidebar top horizon with right window caption strip)
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(2, 0, 2, 2)
+        brand_row.setSpacing(7)
+        brand_dot = QLabel()
+        brand_dot.setFixedSize(18, 18)
+        try:
+            from meeting_copilot.ui.brand_icon import make_app_icon
+            brand_dot.setPixmap(make_app_icon(36).scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        except Exception:
+            brand_dot.setStyleSheet(f"background:{C.accent}; border-radius:5px;")
+        brand_row.addWidget(brand_dot)
+        brand_lbl = _label("MeetingSense", 13.5, C_TEXT, 700)
+        brand_row.addWidget(brand_lbl)
+        brand_row.addStretch()
+        sl.addLayout(brand_row)
 
         # Primary Action Bar: + 开始录制 and 📁 导入音视频
         action_row = QHBoxLayout()
@@ -2668,9 +2822,9 @@ class HistoryDialog(QDialog):
         action_row.addWidget(self.btn_import_media, 1)
         sl.addLayout(action_row)
 
-        # Segmented Nav Switcher: 会议记录 vs 团队声纹库
+        # Segmented Nav Switcher: 会议记录 vs 团队声纹库 (subtle contrast trough)
         nav_wrap = QFrame()
-        nav_wrap.setStyleSheet(f"QFrame{{background:{C.bg_sunken}; border-radius:{R.sm}px;}}")
+        nav_wrap.setStyleSheet(f"QFrame{{background:#EAECEF; border:1px solid #E2E6EC; border-radius:{R.sm}px;}}")
         nav_l = QHBoxLayout(nav_wrap)
         nav_l.setContentsMargins(3, 3, 3, 3)
         nav_l.setSpacing(2)
@@ -2696,14 +2850,30 @@ class HistoryDialog(QDialog):
         self.nav_group.idClicked.connect(self._on_nav_switched)
         sl.addWidget(nav_wrap)
 
-        # Apple Notes style search bar (clean, non-aggressive, no automatic focus steal)
+        # Apple Notes / Linear style search bar with crisp leading vector magnifying glass icon
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText(tr("hist_search_ph"))
         self.search_input.setFixedHeight(32)
+        try:
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QIcon
+            _spm = QPixmap(28, 28)
+            _spm.fill(Qt.GlobalColor.transparent)
+            _sp = QPainter(_spm)
+            _sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _sp.setPen(QPen(QColor(C.ink_tertiary), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            _sp.setBrush(Qt.BrushStyle.NoBrush)
+            _sp.drawEllipse(QRectF(5.5, 5.5, 12.0, 12.0))
+            _sp.drawLine(QPointF(16.0, 16.0), QPointF(22.0, 22.0))
+            _sp.end()
+            _spm.setDevicePixelRatio(2.0)
+            self.search_input.addAction(QIcon(_spm), QLineEdit.ActionPosition.LeadingPosition)
+        except Exception:
+            pass
         self.search_input.setStyleSheet(
             f"QLineEdit{{font-family:{FONT_UI}; font-size:{T.ui.size}px; color:{C.ink_primary};"
             f" background:{C.bg_surface}; border:1px solid {C.line_strong};"
-            f" border-radius:{R.sm}px; padding:6px 12px;"
+            f" border-radius:{R.sm}px; padding:5px 10px 5px 4px;"
             f" selection-background-color:{C.accent_tint}; selection-color:{C.ink_primary};}}"
             f"QLineEdit:focus{{border:1.5px solid {C.accent};}}"
             f"QLineEdit:disabled{{color:{C.ink_disabled}; background:{C.bg_canvas};}}"
@@ -2731,7 +2901,7 @@ class HistoryDialog(QDialog):
 
         foot_sep = QFrame()
         foot_sep.setFixedHeight(1)
-        foot_sep.setStyleSheet("background:#DED9D0;")
+        foot_sep.setStyleSheet(f"background:{C.line_subtle};")
         sl.addWidget(foot_sep)
 
         foot = QHBoxLayout()
@@ -2750,6 +2920,12 @@ class HistoryDialog(QDialog):
         sl.addLayout(foot)
         root.addWidget(side)
 
+        # Crisp full-height 1px vertical divider between sidebar and main workspace
+        side_div = QFrame()
+        side_div.setFixedWidth(1)
+        side_div.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        root.addWidget(side_div)
+
         # ---------- Right Content Column (Windows Caption Strip + Content Stack)
         right_shell = QWidget()
         right_shell.setAutoFillBackground(False)
@@ -2758,22 +2934,27 @@ class HistoryDialog(QDialog):
         rsl.setSpacing(0)
 
         caption_bar = QHBoxLayout()
-        caption_bar.setContentsMargins(0, 8, 12, 0)
+        caption_bar.setContentsMargins(0, 6, 12, 0)
         caption_bar.setSpacing(6)
         caption_bar.addStretch()
 
-        # Compact ZH / EN live language toggle button in caption bar
+        # Compact ZH / EN live language toggle pill (unified with StartRecordingDialog) + 1px divider
         self.btn_lang_switch = QPushButton(tr("lang_toggle_btn"))
-        self.btn_lang_switch.setFixedSize(42, 24)
+        self.btn_lang_switch.setFixedSize(40, 24)
         self.btn_lang_switch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_lang_switch.setToolTip(tr("lang_toggle_tip"))
         self.btn_lang_switch.setStyleSheet(
             f"QPushButton{{background:{C.bg_sunken}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
             f" border-radius:6px; font-family:{FONT}; font-size:11px; font-weight:600;}}"
-            f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:{C.accent};}}"
+            f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.35);}}"
         )
         self.btn_lang_switch.clicked.connect(self._toggle_ui_language)
         caption_bar.addWidget(self.btn_lang_switch)
+
+        cap_sep = QFrame()
+        cap_sep.setFixedSize(1, 14)
+        cap_sep.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        caption_bar.addWidget(cap_sep)
 
         for kind, tip, slot in (
             ("min", tr("minimize"), self.showMinimized),
@@ -2790,10 +2971,11 @@ class HistoryDialog(QDialog):
         content = QWidget()
         content.setAutoFillBackground(False)
         cl = QVBoxLayout(content)
-        cl.setContentsMargins(34, 4, 32, 18)
+        cl.setContentsMargins(32, 8, 27, 18)
         cl.setSpacing(0)
 
         head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 5, 0)
         head.setSpacing(8)
         self.lbl_title = _label("", 19, C_TEXT, 700, wrap=True)
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -2828,12 +3010,30 @@ class HistoryDialog(QDialog):
         btn_bar = QHBoxLayout()
         btn_bar.setSpacing(6)
 
-        self.btn_export = _pill_button(tr("hist_export"), primary=True)
+        _exp_label = tr("hist_export").replace("▾", "").replace("⌄", "").replace(" v", "").strip()
+        self.btn_export = _pill_button(_exp_label, primary=False)
         self.btn_export.setFixedHeight(30)
+        self.btn_export.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        try:
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QIcon
+            _cpm = QPixmap(22, 22)
+            _cpm.fill(Qt.GlobalColor.transparent)
+            _cp = QPainter(_cpm)
+            _cp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _cp.setPen(QPen(QColor(C.ink_secondary), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            _cp.drawLine(QPointF(5.5, 8.5), QPointF(11.0, 14.0))
+            _cp.drawLine(QPointF(11.0, 14.0), QPointF(16.5, 8.5))
+            _cp.end()
+            _cpm.setDevicePixelRatio(2.0)
+            self.btn_export.setIcon(QIcon(_cpm))
+            self.btn_export.setIconSize(QSize(11, 11))
+        except Exception:
+            pass
         self.btn_export.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:{R.sm}px;"
-            f" font-family:{FONT}; font-size:12px; font-weight:600; padding:0 12px;}}"
-            f"QPushButton:hover{{background:{C.accent_hover};}}"
+            f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:{R.sm}px;"
+            f" font-family:{FONT}; font-size:12px; font-weight:600; padding:0 11px 0 13px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.ink_tertiary};}}"
         )
         self.btn_export.clicked.connect(self._show_export_menu)
         btn_bar.addWidget(self.btn_export)
@@ -2901,11 +3101,15 @@ class HistoryDialog(QDialog):
 
         cl.addSpacing(14)
 
-        # Bottom Interactive Audio Playback Bar (synchronized with Transcripts!)
+        # Bottom Interactive Audio Playback Bar (right-aligned with scroll content right rail)
         self.audio_player = _AudioPlayerBar(self)
         self.audio_player.position_changed.connect(self._on_audio_position_changed)
         self.audio_player.watch_video_requested.connect(self._open_video_player)
-        cl.addWidget(self.audio_player)
+        player_wrap = QHBoxLayout()
+        player_wrap.setContentsMargins(0, 0, 5, 0)
+        player_wrap.setSpacing(0)
+        player_wrap.addWidget(self.audio_player, 1)
+        cl.addLayout(player_wrap)
 
         # Empty-state overlay page (with custom Apple vector illustration)
         self.empty_page = QWidget()
@@ -3066,7 +3270,7 @@ class HistoryDialog(QDialog):
                     meta_bits.append(f"📁 {fld}")
                 if data.get("slides_count"):
                     sc = data.get("slides_count")
-                    meta_bits.append(f"{sc} slides" if en else f"{sc} 页板书")
+                    meta_bits.append((f"{sc} slide" if sc == 1 else f"{sc} slides") if en else f"{sc} 页板书")
                 has_valid_content = has_meaningful_meeting_content(
                     clean_transcripts(data.get("transcripts") or []),
                     data.get("slides") or [],
@@ -3359,7 +3563,7 @@ class HistoryDialog(QDialog):
 
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 12, 16, 16)
+        lay.setContentsMargins(0, 12, 0, 24)
         lay.setSpacing(12)
 
         # 1. Highlight Bookmarks Strip (only shown when bookmarks exist)
@@ -3440,9 +3644,9 @@ class HistoryDialog(QDialog):
                 f"QFrame#doc_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle};"
                 f" border-radius:{R.md}px;}}"
             )
-            doc_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            doc_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             dcl = QVBoxLayout(doc_card)
-            dcl.setContentsMargins(0, 0, 0, 0)
+            dcl.setContentsMargins(0, 0, 0, 2)
             dcl.setSpacing(0)
 
             # Integrated sleek card header bar (uniform 28px controls, crisp vector icons)
@@ -3617,7 +3821,29 @@ class HistoryDialog(QDialog):
             ed_lay.addLayout(ed_btns)
             ed_wrap.hide()
             body_l.addWidget(ed_wrap)
-            dcl.addWidget(body_wrap)
+            body_scroll = _scroll(body_wrap)
+            # Inset scrollbar 3px from doc_card right border so outer 1px stroke stays crisp and continuous
+            body_scroll.setStyleSheet(
+                "QScrollArea{background:transparent;} QScrollArea > QWidget > QWidget{background:transparent;}"
+                "QScrollBar:vertical{background:transparent; width:8px; margin:4px 3px 4px 0;}"
+                "QScrollBar::handle:vertical{background:rgba(148,163,184,0.45); border-radius:2.5px; min-height:32px;}"
+                "QScrollBar::handle:vertical:hover{background:rgba(100,116,139,0.75);}"
+                "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
+                "QScrollBar::add-page, QScrollBar::sub-page{background:transparent;}"
+            )
+            # Inner bottom fade mask inside doc_card so scrolled text never hard-slices against bottom border
+            doc_fade = _BottomFadeOverlay(QColor(C.bg_surface), height=30, parent=body_scroll.viewport())
+            def _sync_doc_fade(_ev=None, vp=body_scroll.viewport(), fd=doc_fade):
+                fd.setGeometry(0, max(0, vp.height() - fd.height()), vp.width(), fd.height())
+                fd.raise_()
+            orig_vp_resize = body_scroll.viewport().resizeEvent
+            def _vp_resize(ev, orig=orig_vp_resize, sync_fn=_sync_doc_fade):
+                if orig:
+                    orig(ev)
+                sync_fn()
+            body_scroll.viewport().resizeEvent = _vp_resize
+            QTimer.singleShot(0, _sync_doc_fade)
+            dcl.addWidget(body_scroll, 1)
 
             if btn_view_fast is not None and btn_view_full is not None:
                 def _show_fast_v():
@@ -3664,7 +3890,9 @@ class HistoryDialog(QDialog):
             btn_edit_min.clicked.connect(_enter_edit)
             btn_ed_cancel.clicked.connect(_cancel_edit)
             btn_ed_save.clicked.connect(_save_edit)
-            lay.addWidget(doc_card)
+            lay.addWidget(doc_card, 1)
+            lay.setContentsMargins(0, 12, 5, 2)
+            return inner
         else:
             # Short / single-utterance session: Present an elegant "Key Highlights" card instead of desert blankness
             short_card = QFrame()
@@ -3692,6 +3920,8 @@ class HistoryDialog(QDialog):
                 C.accent,
                 600,
             )
+            t_tag.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            t_tag.setFixedHeight(26)
             t_tag.setStyleSheet(
                 t_tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
             )
@@ -3795,7 +4025,7 @@ class HistoryDialog(QDialog):
         self._last_active_card = None
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 10, 16, 16)
+        lay.setContentsMargins(0, 10, 8, 24)
         lay.setSpacing(8)
 
         if not groups:
@@ -4083,7 +4313,7 @@ class HistoryDialog(QDialog):
     def _build_slides_page(self, slides: List[Dict]) -> QWidget:
         inner = QWidget()
         lay = QVBoxLayout(inner)
-        lay.setContentsMargins(0, 14, 16, 20)
+        lay.setContentsMargins(0, 14, 0, 24)
         lay.setSpacing(12)
         if not slides:
             lay.addStretch()
@@ -4117,8 +4347,8 @@ class HistoryDialog(QDialog):
                 f"QFrame#slide:hover{{border:1px solid {C_BLUE};}}"
             )
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(10, 10, 10, 12)
-            cl.setSpacing(8)
+            cl.setContentsMargins(12, 12, 12, 12)
+            cl.setSpacing(9)
             img_p = str(sl.get("image_path", ""))
             ts_val = float(sl.get("timestamp_sec", 0))
             s_idx = sl.get("slide_index", i + 1)
@@ -4129,21 +4359,23 @@ class HistoryDialog(QDialog):
                 lambda p=img_p, t=slide_title, o=ocr_full: self._preview_slide(p, t, o)
             )
             thumb.setToolTip("Click to enlarge slide & OCR text" if en else "点击放大预览板书与识别文字")
-            thumb.setFixedHeight(190)
+            thumb.setFixedHeight(210)
+            thumb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if img_p and Path(img_p).exists():
-                thumb.setPixmap(_rounded_pixmap(QPixmap(img_p), 340, 190, 10, crop=True))
+                # Fill card inner width (~412px at 1240px window) cleanly with rounded corners, zero side whitebars
+                thumb.setPixmap(_rounded_pixmap(QPixmap(img_p), 416, 210, 8, crop=True))
             else:
                 thumb.setText("Image missing" if en else "图片缺失")
             cl.addWidget(thumb)
 
             hdr_r = QHBoxLayout()
-            hdr_r.addWidget(_label(slide_title, 12, C_TEXT, 600))
+            hdr_r.addWidget(_label(slide_title, 12.5, C_TEXT, 600))
             hdr_r.addStretch()
             btn_jump = QPushButton("▶ Play audio" if en else "▶ 听此时录音")
             btn_jump.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_jump.setStyleSheet(
-                f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; font-family:{FONT}; font-size:11px; font-weight:600;}}"
+                f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; font-family:{FONT}; font-size:11.5px; font-weight:600;}}"
                 "QPushButton:hover{text-decoration:underline;}"
             )
             btn_jump.clicked.connect(lambda _, t=ts_val: self.audio_player.play_from(max(0.0, t - 2.0), None))
@@ -4151,10 +4383,11 @@ class HistoryDialog(QDialog):
             cl.addLayout(hdr_r)
 
             ocr = " ".join(ocr_full.split())
-            snippet = _label(ocr[:90] + ("…" if len(ocr) > 90 else ""), 12, C_SUB, wrap=True)
+            snippet = _label(ocr[:68] + ("…" if len(ocr) > 68 else ""), 11.5, C_TER, wrap=True)
+            snippet.setFixedHeight(34)
+            snippet.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
             snippet.setToolTip(ocr_full)
             cl.addWidget(snippet)
-            cl.addStretch()
             grid.addWidget(card, i // cols, i % cols)
         for c in range(cols):
             grid.setColumnStretch(c, 1)
@@ -4174,6 +4407,15 @@ class HistoryDialog(QDialog):
         if 0 <= i < len(self.seg_buttons):
             self.seg_buttons[i].setChecked(True)
             self.stack.setCurrentIndex(i)
+            self._sync_fade_overlays()
+            if hasattr(self, "btn_copy"):
+                en = is_english()
+                if i == 0:
+                    self.btn_copy.setText(tr("hist_copy_min"))
+                elif i == 1:
+                    self.btn_copy.setText("Copy Transcript" if en else "复制逐字稿")
+                elif i == 2:
+                    self.btn_copy.setText("Copy OCR Text" if en else "复制板书文字")
 
     # ----- 发言人与声纹库 (Speakers & Voiceprints)
     def _build_speakers_page(self, data: Optional[Dict]) -> QWidget:
@@ -4210,7 +4452,7 @@ class HistoryDialog(QDialog):
 
         # 2. Enrolled Speakers List
         if hasattr(self, "btn_speakers_mic"):
-            self.btn_speakers_mic.setText("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
+            self.btn_speakers_mic.setText("Record Mic" if is_english() else "麦克风直录")
         from meeting_copilot.core.speaker_matcher import SpeakerMatcher
         from meeting_copilot.config import SPEAKERS_FILE
         sm = SpeakerMatcher(SPEAKERS_FILE, lazy_model=True)
@@ -4808,7 +5050,7 @@ class HistoryDialog(QDialog):
                     meta_bits.append(f"📁 {fld}")
                 if self._current.get("slides_count"):
                     sc = self._current.get("slides_count")
-                    meta_bits.append(f"{sc} slides" if en_now else f"{sc} 页板书")
+                    meta_bits.append((f"{sc} slide" if sc == 1 else f"{sc} slides") if en_now else f"{sc} 页板书")
                 disp_title = f"📌 {title_str}" if self._current.get("pinned") else title_str
                 new_w = _MeetingListItemWidget(
                     disp_title,
@@ -5241,12 +5483,34 @@ class HistoryDialog(QDialog):
     def _copy_minutes(self):
         if not self._current:
             return
-        md, _ = load_meeting_minutes_content(self._current)
-        if not md:
-            p = self._current.get("minutes_md_path")
-            md = Path(p).read_text(encoding="utf-8") if p and Path(p).exists() else ""
-        QApplication.clipboard().setText(md or "")
-        self.btn_copy.setText("已复制 ✓")
+        cur_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
+        text_to_copy = ""
+        if cur_tab == 1:
+            groups = clean_transcripts(self._current.get("transcripts") or [])
+            lines = []
+            for g in groups:
+                spk = display_speaker_name(str(g.get("speaker", "发言人 1")))
+                ts = fmt_ts(float(g.get("start", 0) or 0))
+                txt = str(g.get("text", "") or "").strip()
+                if txt:
+                    lines.append(f"[{ts}] {spk}: {txt}")
+            text_to_copy = "\n".join(lines)
+        elif cur_tab == 2:
+            slides = self._current.get("slides") or []
+            lines = []
+            for idx_s, sl in enumerate(slides, 1):
+                ocr = str(sl.get("ocr_text", "") or "").strip()
+                if ocr:
+                    lines.append(f"--- Slide {sl.get('slide_index', idx_s)} ---\n{ocr}")
+            text_to_copy = "\n\n".join(lines)
+        else:
+            md, _ = load_meeting_minutes_content(self._current)
+            if not md:
+                p = self._current.get("minutes_md_path")
+                md = Path(p).read_text(encoding="utf-8") if p and Path(p).exists() else ""
+            text_to_copy = md or ""
+        QApplication.clipboard().setText(text_to_copy)
+        self.btn_copy.setText("Copied ✓" if is_english() else "已复制 ✓")
         self._copy_min_timer.start(1600)
 
     def _open_pdf(self):
@@ -5355,6 +5619,16 @@ class HistoryDialog(QDialog):
             self.move(e.globalPosition().toPoint() - self._drag_pos)
             e.accept()
 
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.show()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        for b in getattr(self, "_hover_btns", ()):
+            b.hide()
+
     def mouseReleaseEvent(self, e):
         self._drag_pos = QPoint()
 
@@ -5364,6 +5638,7 @@ class HistoryDialog(QDialog):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        self._sync_fade_overlays()
         if hasattr(self, "_floating_toast") and self._floating_toast.isVisible():
             x = SIDEBAR_W + max(20, (self.width() - SIDEBAR_W - self._floating_toast.width()) // 2)
             y = max(40, self.height() - 116)
@@ -5476,7 +5751,7 @@ class HistoryDialog(QDialog):
         self.btn_clear.setText(tr("hist_clear_all"))
         self.btn_lang_switch.setText(tr("lang_toggle_btn"))
         self.btn_lang_switch.setToolTip(tr("lang_toggle_tip"))
-        self.btn_export.setText(tr("hist_export"))
+        self.btn_export.setText(tr("hist_export").replace("▾", "").replace("⌄", "").replace(" v", "").strip())
         self.btn_copy.setText(tr("hist_copy_min"))
         if hasattr(self, "lbl_speakers_title"):
             self.lbl_speakers_title.setText(tr("hist_speakers_title"))
@@ -5511,13 +5786,32 @@ class HistoryDialog(QDialog):
         info_col.addWidget(self.lbl_speakers_sub)
         head.addLayout(info_col, 1)
 
-        self.btn_speakers_mic = QPushButton("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
+        self.btn_speakers_mic = QPushButton("Record Mic" if is_english() else "麦克风直录")
         self.btn_speakers_mic.setFixedHeight(34)
         self.btn_speakers_mic.setCursor(Qt.CursorShape.PointingHandCursor)
+        try:
+            from PySide6.QtCore import QPointF
+            from PySide6.QtGui import QIcon
+            _mpm = QPixmap(28, 28)
+            _mpm.fill(Qt.GlobalColor.transparent)
+            _mp = QPainter(_mpm)
+            _mp.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _mp.setPen(QPen(QColor(C.ink_primary), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            _mp.setBrush(Qt.BrushStyle.NoBrush)
+            _mp.drawRoundedRect(QRectF(10.5, 4.5, 7.0, 11.0), 3.5, 3.5)
+            _mp.drawArc(QRectF(7.5, 7.5, 13.0, 12.0), 180 * 16, 180 * 16)
+            _mp.drawLine(QPointF(14.0, 19.5), QPointF(14.0, 23.5))
+            _mp.drawLine(QPointF(10.5, 23.5), QPointF(17.5, 23.5))
+            _mp.end()
+            _mpm.setDevicePixelRatio(2.0)
+            self.btn_speakers_mic.setIcon(QIcon(_mpm))
+            self.btn_speakers_mic.setIconSize(QSize(14, 14))
+        except Exception:
+            pass
         self.btn_speakers_mic.setStyleSheet(
-            f"QPushButton{{background:{C.bg_surface}; color:{C.accent}; border:1px solid {C.accent}; border-radius:{R.sm}px;"
-            f" font-family:{FONT}; font-size:12.5px; font-weight:600; padding:0 14px;}}"
-            f"QPushButton:hover{{background:{C.accent_tint};}}"
+            f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:8px;"
+            f" font-family:{FONT}; font-size:12.5px; font-weight:500; padding:0 14px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.ink_tertiary};}}"
         )
         self.btn_speakers_mic.clicked.connect(self._prompt_record_speaker_mic)
         head.addWidget(self.btn_speakers_mic)
@@ -5526,7 +5820,7 @@ class HistoryDialog(QDialog):
         self.btn_speakers_add.setFixedHeight(34)
         self.btn_speakers_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_speakers_add.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:{R.sm}px;"
+            f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:8px;"
             f" font-family:{FONT}; font-size:12.5px; font-weight:600; padding:0 14px;}}"
             f"QPushButton:hover{{background:{C.accent_hover};}}"
         )
@@ -5542,7 +5836,7 @@ class HistoryDialog(QDialog):
         self.global_speakers_scroll_host = QWidget()
         self.global_speakers_scroll_host.setAutoFillBackground(False)
         self.global_speakers_layout = QVBoxLayout(self.global_speakers_scroll_host)
-        self.global_speakers_layout.setContentsMargins(0, 8, 16, 16)
+        self.global_speakers_layout.setContentsMargins(0, 8, 0, 16)
         self.global_speakers_layout.setSpacing(12)
 
         scroll = _scroll(self.global_speakers_scroll_host)
@@ -5562,7 +5856,7 @@ class HistoryDialog(QDialog):
                 w.deleteLater()
 
         if hasattr(self, "btn_speakers_mic"):
-            self.btn_speakers_mic.setText("🎙 Record Mic" if is_english() else "🎙 麦克风直录")
+            self.btn_speakers_mic.setText("Record Mic" if is_english() else "麦克风直录")
         from meeting_copilot.core.speaker_matcher import SpeakerMatcher
         from meeting_copilot.config import SPEAKERS_FILE
         sm = SpeakerMatcher(SPEAKERS_FILE, lazy_model=True)
@@ -5571,53 +5865,96 @@ class HistoryDialog(QDialog):
         sec_title = _label(tr("hist_speakers_count", n=len(enrolled_list)), 13.5, C_TEXT, 600)
         self.global_speakers_layout.addWidget(sec_title)
 
+        # Show top action buttons ONLY when speakers exist so empty state has a single clear primary CTA
+        has_enrolled = bool(enrolled_list)
+        if hasattr(self, "btn_speakers_mic"):
+            self.btn_speakers_mic.setVisible(has_enrolled)
+        if hasattr(self, "btn_speakers_add"):
+            self.btn_speakers_add.setVisible(has_enrolled)
+
         if not enrolled_list:
+            en_sp = is_english()
             empty_frame = QFrame()
             empty_frame.setObjectName("speakers_empty_card")
+            empty_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            empty_frame.setMinimumHeight(480)
             empty_frame.setStyleSheet(
-                f"QFrame#speakers_empty_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.lg}px;}}"
+                f"QFrame#speakers_empty_card{{background:#F8FAFC; border:1px solid {C.line_subtle}; border-radius:{R.lg}px;}}"
             )
             el = QVBoxLayout(empty_frame)
-            el.setContentsMargins(40, 56, 40, 56)
+            el.setContentsMargins(40, 48, 40, 56)
             el.setSpacing(12)
             el.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            illus = _AppleIllustration("waveform", size=72)
-            el.addWidget(illus, 0, Qt.AlignmentFlag.AlignHCenter)
+            # Layered soft cobalt halo behind waveform emblem
+            halo = QFrame()
+            halo.setFixedSize(92, 92)
+            halo.setStyleSheet("QFrame{background:#EFF6FF; border:1px solid #DBEAFE; border-radius:46px;}")
+            hl_c = QVBoxLayout(halo)
+            hl_c.setContentsMargins(0, 0, 0, 0)
+            hl_c.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            hl_c.addWidget(_AppleIllustration("waveform", size=60))
+            el.addWidget(halo, 0, Qt.AlignmentFlag.AlignHCenter)
 
             el.addSpacing(4)
-            e_title = _label(tr("hist_speakers_empty_title"), 16, C_TEXT, 700)
+            e_title = _label(tr("hist_speakers_empty_title"), 16.5, C_TEXT, 700)
             e_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             el.addWidget(e_title, 0, Qt.AlignmentFlag.AlignHCenter)
 
-            e_desc = _label(
-                tr("hist_speakers_empty_desc"),
-                13, C_SUB, wrap=True
-            )
+            e_desc = _label(tr("hist_speakers_empty_desc"), 13, C_SUB, wrap=True)
             e_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
             e_desc.setFixedWidth(440)
             e_desc.setStyleSheet(e_desc.styleSheet() + " line-height: 165%;")
             el.addWidget(e_desc, 0, Qt.AlignmentFlag.AlignHCenter)
 
-            el.addSpacing(8)
-            btn_empty_add = QPushButton(tr("hist_speakers_empty_btn"))
+            # Minimal 3-step onboarding hint strip
+            steps_txt = (
+                "1. Record 5s voice  ·  2. Bind face photo  ·  3. Auto-label in every meeting"
+                if en_sp else
+                "1. 录制 5 秒人声  ·  2. 绑定成员头像  ·  3. 后续会议自动精准分人"
+            )
+            steps_lbl = _label(steps_txt, 12, C_TER, 500)
+            steps_lbl.setStyleSheet(
+                f"background:{C.bg_surface}; color:{C_SUB}; border:1px solid {C.line_subtle};"
+                f" border-radius:14px; padding:5px 16px; font-family:{FONT}; font-size:12px;"
+            )
+            el.addSpacing(2)
+            el.addWidget(steps_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+
+            el.addSpacing(10)
+            cta_row = QHBoxLayout()
+            cta_row.setSpacing(10)
+            cta_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            btn_empty_mic = QPushButton("Record via Microphone" if en_sp else "麦克风直录声纹")
+            btn_empty_mic.setFixedHeight(36)
+            btn_empty_mic.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_empty_mic.setStyleSheet(
+                f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:8px;"
+                f" font-family:{FONT}; font-size:13px; font-weight:600; padding:0 18px;}}"
+                f"QPushButton:hover{{background:{C.accent_hover};}}"
+            )
+            btn_empty_mic.clicked.connect(self._prompt_record_speaker_mic)
+            cta_row.addWidget(btn_empty_mic)
+
+            btn_empty_add = QPushButton("Import Audio & Photo" if en_sp else "手动导入音频与照片")
             btn_empty_add.setFixedHeight(36)
             btn_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_empty_add.setStyleSheet(
-                f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:{R.sm}px;"
-                f" font-family:{FONT}; font-size:13px; font-weight:600; padding:0 20px;}}"
-                f"QPushButton:hover{{background:{C.accent_hover};}}"
+                f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:8px;"
+                f" font-family:{FONT}; font-size:13px; font-weight:500; padding:0 16px;}}"
+                f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.ink_tertiary};}}"
             )
             btn_empty_add.clicked.connect(self._prompt_add_speaker_manual)
-            el.addWidget(btn_empty_add, 0, Qt.AlignmentFlag.AlignHCenter)
+            cta_row.addWidget(btn_empty_add)
 
-            self.global_speakers_layout.addWidget(empty_frame)
+            el.addLayout(cta_row)
+            self.global_speakers_layout.addWidget(empty_frame, 1)
         else:
             for spk in enrolled_list:
                 card = self._create_speaker_library_card(spk, sm)
                 self.global_speakers_layout.addWidget(card)
-
-        self.global_speakers_layout.addStretch()
+            self.global_speakers_layout.addStretch()
 
     def _prompt_record_speaker_mic(self):
         from meeting_copilot.ui.oem_dialogs import MicVoiceprintEnrollDialog

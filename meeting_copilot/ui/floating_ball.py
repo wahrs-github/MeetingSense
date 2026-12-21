@@ -31,10 +31,10 @@ from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G, R, T
 
 C_ACCENT = _LC.accent
 
-_GLASS_FILL = QColor(255, 255, 255, 246)
-_GLASS_LINE = QColor(220, 216, 206, 220)
-_CHIP = QColor(239, 236, 229, 240)
-_CHIP_HOVER = QColor(228, 223, 213, 255)
+_GLASS_FILL = QColor(255, 255, 255, 250)
+_GLASS_LINE = QColor(203, 213, 225, 230)
+_CHIP = QColor(241, 245, 249, 255)
+_CHIP_HOVER = QColor(226, 232, 240, 255)
 
 
 class WelcomeTipPopup(QWidget):
@@ -731,26 +731,26 @@ class DesktopFloatingBall(QWidget):
             # Apple Dynamic Island Capsule (226 x 46)
             pill_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
 
-            # Soft ambient drop shadow around pill
-            painter.setPen(QPen(QColor(0, 0, 0, 14), 1.0))
+            # Soft cool ambient drop shadow around pill
+            painter.setPen(QPen(QColor(15, 23, 42, 18), 1.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(pill_rect.adjusted(-1.0, 0.0, 1.0, 1.5), h / 2.0, h / 2.0)
 
-            # Pure warm-white surface + 1px subtle hairline (no dirty gray border)
+            # Crisp cool-white surface + 1px hairline
             painter.setBrush(_GLASS_FILL)
-            painter.setPen(QPen(QColor(0, 0, 0, 22), 1.0))
+            painter.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
             painter.drawRoundedRect(pill_rect, h / 2.0 - 1.0, h / 2.0 - 1.0)
 
-            # 1. Authentic Vertical Dual-Column Drag Handle (⋮⋮, inset safely at x = 17.5..22)
+            # 1. Symmetrical Vertical Dual-Column Drag Handle (x = 14.5..20, crisp slate)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(175, 170, 160))
+            painter.setBrush(QColor(100, 116, 139))
             for col in range(2):
-                hx = 17.5 + col * 4.5
+                hx = 14.5 + col * 4.5
                 for row in range(3):
-                    hy = 17.0 + row * 6.0
-                    painter.drawEllipse(QRectF(hx, hy, 2.0, 2.0))
+                    hy = 16.5 + row * 5.5
+                    painter.drawEllipse(QRectF(hx, hy, 2.2, 2.2))
 
-            # 2. Modern Clean Sans-Serif Timer (x = 30..80, balanced medium-semibold weight)
+            # 2. Modern Clean Sans-Serif Timer (x = 28..78, generous breathing room from handle)
             mins = self.elapsed_sec // 60
             secs = self.elapsed_sec % 60
             time_str = f"{mins:02d}:{secs:02d}"
@@ -760,16 +760,16 @@ class DesktopFloatingBall(QWidget):
             timer_font.setStyleHint(QFont.StyleHint.SansSerif)
             painter.setFont(timer_font)
             painter.drawText(
-                QRectF(30.5, 0.0, 50.0, float(h)),
+                QRectF(28.0, 0.0, 50.0, float(h)),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 time_str,
             )
 
-            # 3. Mini Live Audio Equalizer (x = 80..106, ılıl baseline pattern, never dots)
+            # 3. Mini Live Audio Equalizer (x = 81..103, restrained brand blue / slate)
             n_bars = 4
             bar_w = 2.4
             bar_gap = 2.4
-            base_x = 82.0
+            base_x = 81.0
             t = time.time() * 10.0
             base_h = [4.0, 9.5, 6.5, 4.0]
 
@@ -784,72 +784,82 @@ class DesktopFloatingBall(QWidget):
                 by = (h - bar_h) / 2.0
 
                 col = QColor(G.warning) if (self.state == "paused" or self._silence_warning) else (
-                    QColor(G.success) if self.current_volume > 0.08 else QColor(195, 190, 180)
+                    QColor(G.accent) if self.current_volume > 0.08 else QColor(148, 163, 184)
                 )
                 painter.setBrush(col)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRoundedRect(QRectF(bx, by, bar_w, bar_h), 1.2, 1.2)
 
-            # 4. Subtitle Toggle Button: Minimalist Geometric CC Vector Icon (114..142)
+            # 4. Subtitle Toggle Button: Restrained tinted active state (112..140)
             if self.subtitles_visible:
-                sub_bg = QColor(_LC.accent_hover) if self._hover_zone == "sub" else QColor(_LC.accent)
-                sub_fg = QColor("#FFFFFF")
+                sub_bg = QColor("#DBEAFE") if self._hover_zone == "sub" else QColor("#EFF6FF")
+                sub_fg = QColor(_LC.accent)
             else:
                 sub_bg = _CHIP_HOVER if self._hover_zone == "sub" else _CHIP
                 sub_fg = QColor(G.text_dim)
             painter.setBrush(sub_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(114.0, 9.0, 28.0, 28.0))
+            painter.drawEllipse(QRectF(112.0, 9.0, 28.0, 28.0))
 
-            # Minimalist vector Subtitle badge (harmonizes with Pause/Stop geometry)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(sub_fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawRoundedRect(QRectF(121.0, 17.5, 14.0, 11.0), 2.0, 2.0)
-            painter.drawLine(QPointF(124.0, 21.0), QPointF(132.0, 21.0))
-            painter.drawLine(QPointF(124.0, 24.5), QPointF(129.5, 24.5))
+            painter.setPen(QPen(sub_fg, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawRoundedRect(QRectF(119.0, 17.5, 14.0, 11.0), 2.0, 2.0)
+            painter.drawLine(QPointF(122.0, 21.0), QPointF(130.0, 21.0))
+            painter.drawLine(QPointF(122.0, 24.5), QPointF(127.5, 24.5))
 
-            # 5. Highlight Bookmark Circle (150..178)
+            # 5. Highlight Bookmark Circle (148..176, clean vector star outline matching CC/Pause stroke)
             if self._bookmark_flash_ticks > 0:
-                bm_bg = QColor("#F59E0B")
-                bm_fg = QColor("#FFFFFF")
+                bm_bg = QColor("#FEF3C7")
+                bm_fg = QColor("#D97706")
             else:
                 bm_bg = _CHIP_HOVER if self._hover_zone == "bookmark" else _CHIP
-                bm_fg = QColor("#D97706") if self._hover_zone == "bookmark" else QColor(G.text)
+                bm_fg = QColor("#D97706") if self._hover_zone == "bookmark" else QColor("#334155")
             painter.setBrush(bm_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(150.0, 9.0, 28.0, 28.0))
-            painter.setPen(bm_fg)
-            bm_font = QFont("Segoe UI Symbol", 12, QFont.Weight.Bold)
-            painter.setFont(bm_font)
-            painter.drawText(QRectF(150.0, 9.0, 28.0, 28.0), Qt.AlignmentFlag.AlignCenter, "★")
+            painter.drawEllipse(QRectF(148.0, 9.0, 28.0, 28.0))
+            star = QPainterPath()
+            scx, scy = 162.0, 23.0
+            r_out, r_in = 6.2, 2.7
+            for k in range(10):
+                ang = math.radians(-90 + k * 36)
+                rr = r_out if k % 2 == 0 else r_in
+                pt = QPointF(scx + rr * math.cos(ang), scy + rr * math.sin(ang))
+                if k == 0:
+                    star.moveTo(pt)
+                else:
+                    star.lineTo(pt)
+            star.closeSubpath()
+            painter.setPen(QPen(bm_fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(bm_fg if self._bookmark_flash_ticks > 0 else Qt.BrushStyle.NoBrush)
+            painter.drawPath(star)
 
-            # 6. Pause/Resume Circle (186..214)
+            # 6. Pause/Resume Circle (184..212, neutral slate fill)
             pause_bg = _CHIP_HOVER if self._hover_zone == "pause" else _CHIP
             painter.setBrush(pause_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(186.0, 9.0, 28.0, 28.0))
+            painter.drawEllipse(QRectF(184.0, 9.0, 28.0, 28.0))
 
             if self.state == "paused":
                 tri = QPainterPath()
-                tri.moveTo(197.0, 18.0)
-                tri.lineTo(206.0, 23.0)
-                tri.lineTo(197.0, 28.0)
+                tri.moveTo(195.0, 18.0)
+                tri.lineTo(204.0, 23.0)
+                tri.lineTo(195.0, 28.0)
                 tri.closeSubpath()
-                painter.setBrush(QColor(G.text))
+                painter.setBrush(QColor("#1E293B"))
                 painter.drawPath(tri)
             else:
-                painter.setBrush(QColor(G.text))
+                painter.setBrush(QColor("#1E293B"))
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawRoundedRect(QRectF(195.0, 18.0, 3.0, 10.0), 1.2, 1.2)
-                painter.drawRoundedRect(QRectF(202.0, 18.0, 3.0, 10.0), 1.2, 1.2)
+                painter.drawRoundedRect(QRectF(193.0, 18.0, 3.0, 10.0), 1.2, 1.2)
+                painter.drawRoundedRect(QRectF(200.0, 18.0, 3.0, 10.0), 1.2, 1.2)
 
-            # 7. Stop Circle (222..250, Flat Crimson - ZERO black border)
-            stop_bg = QColor(G.rec).lighter(112) if self._hover_zone == "stop" else QColor(G.rec)
+            # 7. Stop Circle (220..248, visually balanced 26px crimson pill with 9px square)
+            stop_bg = QColor("#DC2626") if self._hover_zone == "stop" else QColor("#EF4444")
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(stop_bg)
-            painter.drawEllipse(QRectF(222.0, 9.0, 28.0, 28.0))
+            painter.drawEllipse(QRectF(221.0, 10.0, 26.0, 26.0))
 
             # Inner white square (strictly borderless)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor("#FFFFFF"))
-            painter.drawRoundedRect(QRectF(231.0, 18.0, 10.0, 10.0), 2.0, 2.0)
+            painter.drawRoundedRect(QRectF(229.5, 18.5, 9.0, 9.0), 2.0, 2.0)

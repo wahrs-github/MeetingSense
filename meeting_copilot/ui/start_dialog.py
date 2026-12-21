@@ -41,7 +41,7 @@ class AppleToggleSwitch(QWidget):
 
     def __init__(self, checked: bool = True, parent=None):
         super().__init__(parent)
-        self.setFixedSize(46, 26)
+        self.setFixedSize(40, 22)
         self._checked = checked
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -65,11 +65,11 @@ class AppleToggleSwitch(QWidget):
         track_color = QColor(C.accent) if self._checked else QColor(C.line_strong)
         painter.setBrush(track_color)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 13.0, 13.0)
+        painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 11.0, 11.0)
 
-        thumb_x = 22.0 if self._checked else 2.0
+        thumb_x = 20.0 if self._checked else 2.0
         painter.setBrush(QColor("#FFFFFF"))
-        painter.drawEllipse(QRectF(thumb_x, 2.0, 22.0, 22.0))
+        painter.drawEllipse(QRectF(thumb_x, 2.0, 18.0, 18.0))
 
 
 class _AppleIconBadge(QWidget):
@@ -147,7 +147,7 @@ class DeviceCard(QFrame):
         text_col.addWidget(self.title_lbl)
 
         self.sub_lbl = QLabel(subtitle)
-        self.sub_lbl.setStyleSheet(f"color:#52525B; font-family:{FONT_UI}; font-size:12px; line-height:135%;")
+        self.sub_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px; line-height:135%;")
         self.sub_lbl.setWordWrap(True)
         text_col.addWidget(self.sub_lbl)
 
@@ -273,19 +273,26 @@ class _LiveVolumeMeter(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        # Track background (clear contrast against warm-white dialog surface)
-        r = QRectF(0, 4, self.width(), 8)
-        p.setBrush(QColor("#E3DED5"))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(r, 4.0, 4.0)
+        # Sleek 20-segment rounded VU meter
+        n_segs = 20
+        gap = 3.0
+        seg_w = max(2.0, (self.width() - gap * (n_segs - 1)) / n_segs)
+        seg_h = 8.0
+        y = (self.height() - seg_h) / 2.0
+        active_segs = int(round(self._level * n_segs)) if self._active else 0
 
-        # Active level fill
-        fill_w = max(0.0, (self.width() - 2) * self._level) if self._active else 0
-        if fill_w > 0:
-            fill_r = QRectF(1, 5, fill_w, 6)
-            color = QColor("#30D158") if self._level < 0.85 else QColor("#FF9F0A")
-            p.setBrush(color)
-            p.drawRoundedRect(fill_r, 3.0, 3.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i in range(n_segs):
+            x = i * (seg_w + gap)
+            if i < active_segs:
+                if i >= int(n_segs * 0.82):
+                    col = QColor(C.warning)
+                else:
+                    col = QColor(C.success)
+            else:
+                col = QColor(C.line_subtle)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x, y, seg_w, seg_h), 2.5, 2.5)
 
 
 class _PreviewCanvas(QWidget):
@@ -345,11 +352,15 @@ class _PreviewCanvas(QWidget):
                     dy = (th - dh) / 2.0
                     p.drawImage(QRectF(dx, dy, dw, dh), self._qimage)
         else:
-            p.fillRect(rect, QColor(C.bg_sunken))
-            # Crisp vector camera glyph above placeholder label (no OS emoji)
+            # Sleek dark slate gradient viewfinder placeholder with high-contrast iconography
+            from PySide6.QtGui import QLinearGradient
+            vf_grad = QLinearGradient(0, 0, self.width(), self.height())
+            vf_grad.setColorAt(0.0, QColor("#1E293B"))
+            vf_grad.setColorAt(1.0, QColor("#0F172A"))
+            p.fillRect(rect, vf_grad)
             cx = self.width() / 2.0
-            cy = self.height() / 2.0 - 9.0
-            p.setPen(QPen(QColor(C.ink_tertiary), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            cy = self.height() / 2.0 - 8.0
+            p.setPen(QPen(QColor("#CBD5E1"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(QRectF(cx - 8.5, cy - 5.5, 13.0, 11.0), 2.5, 2.5)
             lens = QPainterPath()
@@ -359,13 +370,13 @@ class _PreviewCanvas(QWidget):
             lens.lineTo(cx + 5.0, cy + 2.0)
             lens.closeSubpath()
             p.drawPath(lens)
-            p.setPen(QColor(C.ink_secondary))
-            p.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Medium))
-            p.drawText(QRectF(0, cy + 8.0, self.width(), 18.0), Qt.AlignmentFlag.AlignCenter, self._placeholder_text)
+            p.setPen(QColor("#E2E8F0"))
+            p.setFont(QFont("Microsoft YaHei UI", 8.5, QFont.Weight.DemiBold))
+            p.drawText(QRectF(0, cy + 9.0, self.width(), 18.0), Qt.AlignmentFlag.AlignCenter, self._placeholder_text)
 
         p.setClipping(False)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
+        p.setPen(QPen(QColor("#334155") if self._qimage is None else QColor(C.line_strong), 1.0))
         p.drawRoundedRect(rect, float(R.sm), float(R.sm))
 
 
@@ -389,21 +400,23 @@ class _CameraPreviewBox(QFrame):
         self.thumb = _PreviewCanvas(self)
         l.addWidget(self.thumb)
 
-        # Right: Camera inspection status
+        # Right: Camera inspection status (tightly grouped vertically centered)
         r_col = QVBoxLayout()
-        r_col.setSpacing(3)
+        r_col.setSpacing(4)
         r_col.setContentsMargins(0, 0, 0, 0)
+        r_col.addStretch()
         self.lbl_cam_status = QLabel("● 正在连接摄像头...")
         self.lbl_cam_status.setStyleSheet(
-            f"background:transparent; border:none; color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;"
+            f"background:transparent; border:none; color:{C.ink_primary}; font-family:{FONT_UI}; font-size:13px; font-weight:600;"
         )
         r_col.addWidget(self.lbl_cam_status)
 
         self.lbl_cam_detail = QLabel("自动检测分辨率与镜头画面 · 支持双摄切换")
         self.lbl_cam_detail.setStyleSheet(
-            f"background:transparent; border:none; color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:11.5px;"
+            f"background:transparent; border:none; color:{C.ink_tertiary}; font-family:{FONT_UI}; font-size:12px;"
         )
         r_col.addWidget(self.lbl_cam_detail)
+        r_col.addStretch()
         l.addLayout(r_col, 1)
 
         self._state_lock = threading.Lock()
@@ -614,7 +627,7 @@ class StartRecordingDialog(QDialog):
             | Qt.WindowType.Dialog
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(500, 612)
+        self.setFixedSize(504, 628)
 
         self._drag_pos = QPoint()
         self.settings = load_settings()
@@ -717,8 +730,10 @@ class StartRecordingDialog(QDialog):
 
         # 1. Microphone device selector (populated asynchronously so dialog opens instantly)
         mic_row = QHBoxLayout()
-        self.mic_lbl = QLabel(tr("lbl_input_dev"))
-        self.mic_lbl.setStyleSheet(f"color:#52525B; font-family:{FONT_UI}; font-size:13px; font-weight:500;")
+        mic_row.setSpacing(10)
+        self.mic_lbl = QLabel(tr("lbl_input_dev").rstrip(":："))
+        self.mic_lbl.setFixedWidth(72)
+        self.mic_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;")
         mic_row.addWidget(self.mic_lbl)
 
         self.combo_mic = QComboBox()
@@ -749,15 +764,17 @@ class StartRecordingDialog(QDialog):
 
         # Live Volume Meter
         meter_row = QHBoxLayout()
-        meter_row.setContentsMargins(4, 0, 4, 0)
-        self.meter_lbl = QLabel(tr("lbl_mic_level"))
-        self.meter_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:11.5px;")
+        meter_row.setContentsMargins(0, 0, 0, 0)
+        meter_row.setSpacing(10)
+        self.meter_lbl = QLabel(tr("lbl_mic_level").rstrip(":："))
+        self.meter_lbl.setFixedWidth(72)
+        self.meter_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px;")
         meter_row.addWidget(self.meter_lbl)
         self.vu_meter = _LiveVolumeMeter(self)
         meter_row.addWidget(self.vu_meter, 1)
 
         self.lbl_mic_status = QLabel("● " + ("Listening" if get_language() == "en" else "等待声音"))
-        self.lbl_mic_status.setStyleSheet(f"color:{C.ink_tertiary}; font-family:{FONT_UI}; font-size:11px;")
+        self.lbl_mic_status.setStyleSheet(f"color:{C.ink_tertiary}; font-family:{FONT_UI}; font-size:11.5px;")
         meter_row.addWidget(self.lbl_mic_status)
         main_layout.addLayout(meter_row)
 
@@ -766,8 +783,10 @@ class StartRecordingDialog(QDialog):
 
         # 2. Camera view / lens selector
         cam_row = QHBoxLayout()
-        self.cam_lbl = QLabel(tr("lbl_cam_view"))
-        self.cam_lbl.setStyleSheet(f"color:#52525B; font-family:{FONT_UI}; font-size:13px; font-weight:500;")
+        cam_row.setSpacing(10)
+        self.cam_lbl = QLabel(tr("lbl_cam_view").rstrip(":："))
+        self.cam_lbl.setFixedWidth(72)
+        self.cam_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;")
         cam_row.addWidget(self.cam_lbl)
 
         self.combo_cam = QComboBox()
@@ -795,19 +814,31 @@ class StartRecordingDialog(QDialog):
         self.card_cam.toggle.toggled.connect(self._on_cam_toggled)
         main_layout.addWidget(self.cam_preview)
 
-        # Extended source options
+        # Extended source options grouped in a balanced 50/50 2-column grid panel
+        from PySide6.QtWidgets import QGridLayout
         chk_p = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
         chk_style = (
-            f"QCheckBox{{color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px; spacing:7px;}}"
-            f"QCheckBox::indicator{{width:15px; height:15px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};}}"
+            f"QCheckBox{{color:{C.ink_primary}; font-family:{FONT_UI}; font-size:12.5px; spacing:8px; background:transparent;}}"
+            f"QCheckBox::indicator{{width:16px; height:16px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};}}"
+            f"QCheckBox::indicator:hover{{border-color:{C.accent};}}"
             f"QCheckBox::indicator:checked{{background:{C.accent}; border-color:{C.accent}; image:url('{chk_p}');}}"
         )
-        src_row = QHBoxLayout()
-        src_row.setSpacing(20)
+        opts_card = QFrame(self)
+        opts_card.setObjectName("opts_card")
+        opts_card.setStyleSheet(
+            f"QFrame#opts_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;}}"
+        )
+        opts_grid = QGridLayout(opts_card)
+        opts_grid.setContentsMargins(14, 11, 14, 11)
+        opts_grid.setHorizontalSpacing(16)
+        opts_grid.setVerticalSpacing(9)
+        opts_grid.setColumnStretch(0, 1)
+        opts_grid.setColumnStretch(1, 1)
+
         self.cb_system_audio = QCheckBox(tr("chk_sys_audio"))
         self.cb_system_audio.setChecked(self.settings.get("enable_system_audio", True))
         self.cb_system_audio.setStyleSheet(chk_style)
-        src_row.addWidget(self.cb_system_audio)
+        opts_grid.addWidget(self.cb_system_audio, 0, 0)
 
         screen_init = bool(
             self.settings.get(
@@ -818,49 +849,45 @@ class StartRecordingDialog(QDialog):
         self.cb_screen_capture = QCheckBox(tr("chk_screen_capture"))
         self.cb_screen_capture.setChecked(screen_init)
         self.cb_screen_capture.setStyleSheet(chk_style)
-        src_row.addWidget(self.cb_screen_capture)
-        src_row.addStretch()
-        main_layout.addLayout(src_row)
+        opts_grid.addWidget(self.cb_screen_capture, 0, 1)
 
-        ocr_row = QHBoxLayout()
-        ocr_row.setSpacing(20)
         self.cb_ocr_slides = QCheckBox(tr("chk_auto_ocr"))
         ocr_init = bool(self.settings.get("enable_ocr_slides", self.settings.get("auto_ocr_slides", True)))
         self.cb_ocr_slides.setChecked(ocr_init)
         self.cb_ocr_slides.setStyleSheet(chk_style)
-        ocr_row.addWidget(self.cb_ocr_slides)
-        ocr_row.addStretch()
-        main_layout.addLayout(ocr_row)
+        opts_grid.addWidget(self.cb_ocr_slides, 1, 0)
 
-        # Remember choice
-        self.cb_remember = QCheckBox(tr("chk_remember"))
+        # Remember choice (4th item completes the balanced 2x2 grid — zero left-rail misalignment!)
+        rem_short = "Remember & auto-start" if get_language() == "en" else "记住选择，下次直接开始"
+        self.cb_remember = QCheckBox(rem_short)
+        self.cb_remember.setToolTip(tr("chk_remember"))
         self.cb_remember.setChecked(self.settings.get("remember_choice", False))
-        self.cb_remember.setStyleSheet(
-            f"QCheckBox{{color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:{T.caption.size}px; spacing:8px;}}"
-            f"QCheckBox::indicator{{width:16px; height:16px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};"
-            f" subcontrol-origin:padding; subcontrol-position:left center;}}"
-            f"QCheckBox::indicator:checked{{background:{C.accent}; border-color:{C.accent}; image:url('{chk_p}');}}"
-        )
-        main_layout.addWidget(self.cb_remember)
+        self.cb_remember.setStyleSheet(chk_style)
+        opts_grid.addWidget(self.cb_remember, 1, 1)
+        main_layout.addWidget(opts_card)
 
         main_layout.addStretch()
 
-        # Buttons (Harmonious 1 : 2 ratio, balanced visual weight)
+        # Footer divider + compact right-aligned primary/secondary action bar
+        foot_line = QFrame(self)
+        foot_line.setFixedHeight(1)
+        foot_line.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        main_layout.addWidget(foot_line)
+
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(12)
+        btn_row.setSpacing(10)
+        btn_row.addStretch()
 
         self.btn_cancel = QPushButton(tr("cancel"))
-        self.btn_cancel.setFixedSize(110, 38)
+        self.btn_cancel.setFixedSize(104, 36)
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.setStyleSheet(qss.button("secondary", R.sm))
         self.btn_cancel.clicked.connect(self._on_cancel)
         btn_row.addWidget(self.btn_cancel)
 
-        btn_row.addStretch()
-
         primary_text = tr("btn_save_settings") if self._settings_only else tr("btn_start_rec")
         self.btn_start = QPushButton(primary_text)
-        self.btn_start.setFixedSize(190, 38)
+        self.btn_start.setFixedSize(136, 36)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.setStyleSheet(qss.button("primary", R.sm))
         self.btn_start.clicked.connect(self._on_start)
@@ -1141,13 +1168,13 @@ class StartRecordingDialog(QDialog):
         # 12px padding inset creates generous margin for clean soft ambient shadow
         card_rect = QRectF(12.0, 12.0, self.width() - 24.0, self.height() - 24.0)
 
-        # Soft filled ambient drop shadow (zero double-ring stroke artifacts)
+        # Soft cool slate ambient drop shadow
         painter.setPen(Qt.PenStyle.NoPen)
         for inset, dy, alpha in [(9, 3, 4), (6, 2, 7), (3, 1, 10), (1, 1, 12)]:
             sh_r = card_rect.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
-            painter.setBrush(QColor(24, 24, 27, alpha))
+            painter.setBrush(QColor(15, 23, 42, alpha))
             painter.drawRoundedRect(sh_r, float(R.lg) + float(inset) * 0.6, float(R.lg) + float(inset) * 0.6)
 
         painter.setBrush(QColor(C.bg_canvas))
-        painter.setPen(QPen(QColor("#E5E0D8"), 1.0))
+        painter.setPen(QPen(QColor(C.line_strong), 1.0))
         painter.drawRoundedRect(card_rect, float(R.lg), float(R.lg))

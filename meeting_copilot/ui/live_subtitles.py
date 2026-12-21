@@ -41,8 +41,8 @@ _STATUS_COLORS = {"active": G.success, "info": G.accent, "idle": "#5F6672"}
 def _status_css(kind: str) -> str:
     weight = 500 if kind == "idle" else 600
     return (
-        f"color:{_STATUS_COLORS.get(kind, '#5F6672')}; font-family:{FONT_UI};"
-        f" font-size:{T.micro.size}px; font-weight:{weight}; background:transparent;"
+        f"color:{_STATUS_COLORS.get(kind, '#475569')}; font-family:{FONT_UI};"
+        f" font-size:12px; font-weight:{weight}; background:transparent; padding:0px;"
     )
 
 
@@ -202,12 +202,12 @@ class LiveSubtitlesWindow(QWidget):
             self._apply_win32_click_through(self.click_through)
 
     def _tr_css(self, is_pending: bool = False) -> str:
-        tr_px = max(12, self._font_size - 3)
+        tr_px = max(13, self._font_size - 2)
         if is_pending:
-            return f"color:{G.text_dim}; font-family:{FONT_UI}; font-size:{max(12, tr_px - 1)}px; background:transparent;"
+            return f"color:{G.text_dim}; font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:12.5px; line-height:145%; background:transparent;"
         return (
-            f"color:{G.text_dim}; font-family:{FONT_UI}; font-size:{tr_px}px;"
-            f" font-weight:{T.subtitle_trans.weight}; background:transparent;"
+            f"color:#475569; font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:{tr_px}px;"
+            f" font-weight:400; line-height:145%; background:transparent;"
         )
 
     def set_font_size(self, px: int):
@@ -224,7 +224,12 @@ class LiveSubtitlesWindow(QWidget):
         if hasattr(self, "translation_label"):
             self.translation_label.setStyleSheet(self._tr_css(False))
         if hasattr(self, "btn_font"):
-            self.btn_font.setText(f"{self._font_size}")
+            self.btn_font.setText("Aa")
+            self.btn_font.setToolTip(
+                f"Font size: {self._font_size}px (click to cycle)"
+                if is_en_ui()
+                else f"当前字幕字号 {self._font_size}（点击切换小/中/大）"
+            )
         self._adjust_height()
 
     def cycle_font_size(self):
@@ -377,94 +382,132 @@ class LiveSubtitlesWindow(QWidget):
         self.setFixedHeight(88)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(18, 12, 16, 12)
-        layout.setSpacing(14)
+        layout.setContentsMargins(20, 14, 18, 14)
+        layout.setSpacing(12)
 
-        # 1. Circular Speaker Avatar (40x40, vertically centered with content column)
-        self.avatar_label = QLabel()
-        self.avatar_label.setFixedSize(40, 40)
-        self.avatar_label.setStyleSheet("background: transparent;")
-        self.set_default_avatar()
-        layout.addWidget(self.avatar_label, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        # 2. Caption Text & Header Column
+        # 1. Caption Text & Header Column (inline 24px avatar in header -> full-width bilingual text below!)
         content_col = QVBoxLayout()
-        content_col.setSpacing(5)
+        content_col.setSpacing(6)
         content_col.setContentsMargins(0, 0, 0, 0)
 
         header_row = QHBoxLayout()
         header_row.setSpacing(8)
 
-        # Speaker Badge Pill (Clean solid tint, zero fuzzy borders)
+        # Compact inline 24x24 circular speaker avatar
+        self.avatar_label = QLabel()
+        self.avatar_label.setFixedSize(24, 24)
+        self.avatar_label.setStyleSheet("background: transparent;")
+        header_row.addWidget(self.avatar_label, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Speaker Badge Pill (Harmonized dynamically with avatar semantic color)
         self.speaker_label = QLabel(tr("speaker_default"))
         self.speaker_label.setStyleSheet(
-            f"background: #EFF4FF; color: {G.accent}; border: none; border-radius: 9px;"
-            f" padding: 2px 9px; font-family: {FONT_UI}; font-size: {T.micro.size}px; font-weight: 600;"
+            f"background: #EFF6FF; color: {G.accent}; border: none; border-radius: 9px;"
+            f" padding: 2px 9px; font-family: {FONT_UI}; font-size: 11.5px; font-weight: 600;"
         )
         header_row.addWidget(self.speaker_label)
+        self.set_default_avatar()
 
         # Live Animated Audio Equalizer
         self.wave_bars = _LiveAudioWaveBars(self)
         header_row.addWidget(self.wave_bars)
 
-        # Status text (Clean typography without redundant dots or parens)
+        # Status text (Clean typography with fixed height so it never clips or doubles)
         self.status_label = QLabel(tr("sub_ready"))
+        self.status_label.setFixedHeight(22)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         self.status_label.setStyleSheet(
             _status_css("idle")
         )
         header_row.addWidget(self.status_label)
         header_row.addStretch()
 
-        # Inline top-right action controls (cleanly aligned on header baseline)
+        # Inline top-right action controls (harmonized slate-500 weight matching fine-line vector star)
         _mini_btn_css = (
-            f"QPushButton{{background:{G.chip}; color:#525866; border:1px solid rgba(0,0,0,0.08); border-radius:11px;"
-            f" font-family:{FONT_UI}; font-size:10.5px; font-weight:600;}}"
-            f"QPushButton:hover{{background:#EFF4FF; color:{G.accent}; border-color:rgba(37,99,235,0.25);}}"
+            f"QPushButton{{background:transparent; color:#64748B; border:none; border-radius:6px;"
+            f" font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:11.5px; font-weight:500; padding:0 7px;}}"
+            f"QPushButton:hover{{background:#F1F5F9; color:{G.accent};}}"
         )
-        self.btn_hist = QPushButton("↑")
-        self.btn_hist.setFixedSize(24, 22)
+        self.btn_hist = QPushButton("历史" if not is_en_ui() else "Log")
+        self.btn_hist.setFixedHeight(24)
+        self.btn_hist.setMinimumWidth(40)
         self.btn_hist.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_hist.setToolTip("Recent Captions (Scroll Up)" if is_en_ui() else "展开/收起前几句字幕（也可滚轮上滑）")
         self.btn_hist.setStyleSheet(_mini_btn_css)
         self.btn_hist.clicked.connect(self.toggle_history_drawer)
         header_row.addWidget(self.btn_hist)
 
-        self.btn_font = QPushButton(f"{self._font_size}")
-        self.btn_font.setFixedSize(28, 22)
+        self.btn_font = QPushButton("Aa")
+        self.btn_font.setFixedHeight(24)
+        self.btn_font.setMinimumWidth(34)
         self.btn_font.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_font.setToolTip("Cycle Font Size (16 / 20 / 24px)" if is_en_ui() else "切换字幕字号 (16 / 20 / 24px)")
+        self.btn_font.setToolTip(
+            f"Font size: {self._font_size}px (click to cycle)"
+            if is_en_ui()
+            else f"当前字幕字号 {self._font_size}（点击切换小/中/大）"
+        )
         self.btn_font.setStyleSheet(_mini_btn_css)
         self.btn_font.clicked.connect(self.cycle_font_size)
         header_row.addWidget(self.btn_font)
 
-        self.btn_bookmark = QPushButton("★")
-        self.btn_bookmark.setFixedSize(24, 22)
+        self.btn_bookmark = QPushButton("")
+        self.btn_bookmark.setFixedSize(26, 24)
         self.btn_bookmark.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_bookmark.setToolTip("Mark Highlight (Ctrl+Alt+M)" if is_en_ui() else "标记重点 (Ctrl+Alt+M)")
+        from PySide6.QtCore import QPointF, QSize
+        from PySide6.QtGui import QIcon, QPainterPath
+        _spm = QPixmap(28, 28)
+        _spm.fill(Qt.GlobalColor.transparent)
+        _sp = QPainter(_spm)
+        _sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        _star = QPainterPath()
+        for _k in range(10):
+            _ang = math.radians(-90 + _k * 36)
+            _rr = 10.5 if _k % 2 == 0 else 4.6
+            _pt = QPointF(14.0 + _rr * math.cos(_ang), 14.0 + _rr * math.sin(_ang))
+            if _k == 0:
+                _star.moveTo(_pt)
+            else:
+                _star.lineTo(_pt)
+        _star.closeSubpath()
+        _sp.setPen(QPen(QColor("#334155"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        _sp.setBrush(Qt.BrushStyle.NoBrush)
+        _sp.drawPath(_star)
+        _sp.end()
+        _spm.setDevicePixelRatio(2.0)
+        self.btn_bookmark.setIcon(QIcon(_spm))
+        self.btn_bookmark.setIconSize(QSize(14, 14))
         self.btn_bookmark.setStyleSheet(
-            f"QPushButton{{background:{G.chip}; color:#D97706; border:1px solid rgba(0,0,0,0.08); border-radius:11px;"
-            f" font-family:{FONT_UI}; font-size:11px; font-weight:700;}}"
-            f"QPushButton:hover{{background:#FEF3C7; color:#B45309; border-color:rgba(217,119,6,0.35);}}"
+            "QPushButton{background:transparent; border:none; border-radius:6px;}"
+            "QPushButton:hover{background:#FEF3C7;}"
         )
         self.btn_bookmark.clicked.connect(self.bookmark_requested.emit)
         header_row.addWidget(self.btn_bookmark)
 
         self.btn_copy = QPushButton(tr("sub_copy"))
-        self.btn_copy.setFixedSize(48, 22)
+        self.btn_copy.setFixedHeight(24)
+        self.btn_copy.setMinimumWidth(42)
         self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy.setToolTip(tr("sub_copy_tip"))
         self.btn_copy.setStyleSheet(_mini_btn_css)
         self.btn_copy.clicked.connect(self._copy_current_text)
         header_row.addWidget(self.btn_copy)
 
+        # Subtle vertical divider separating tool actions from close button
+        from PySide6.QtWidgets import QFrame
+        close_sep = QFrame(self)
+        close_sep.setFixedSize(1, 13)
+        close_sep.setStyleSheet("background:rgba(15,23,42,0.12); border:none;")
+        header_row.addWidget(close_sep)
+
         self.btn_close = QPushButton("✕")
-        self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setFixedSize(24, 24)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.setToolTip(tr("sub_close_tip"))
         self.btn_close.setStyleSheet(
-            f"QPushButton{{background:{G.chip}; color:#525866; border:1px solid rgba(0,0,0,0.08); border-radius:11px;"
-            f" font-family:{FONT_UI}; font-size:{T.micro.size}px; font-weight:600;}}"
-            f"QPushButton:hover{{background:#FDECEC; color:{G.rec}; border-color:rgba(225,29,72,0.25);}}"
+            f"QPushButton{{background:transparent; color:#64748B; border:none; border-radius:6px;"
+            f" font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:11.5px; font-weight:600;}}"
+            f"QPushButton:hover{{background:#FFE4E6; color:{G.rec};}}"
         )
         self.btn_close.clicked.connect(self.close_by_user)
         header_row.addWidget(self.btn_close)
@@ -518,6 +561,31 @@ class LiveSubtitlesWindow(QWidget):
         content_col.addWidget(self.translation_widget)
 
         layout.addLayout(content_col, 1)
+
+        # Force grayscale antialiasing on layered translucent Win32 window to eliminate ClearType subpixel fringing
+        _clean_font = QFont("Microsoft YaHei UI")
+        _clean_font.setStyleStrategy(
+            QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+        )
+        self.setFont(_clean_font)
+        for _w in (
+            self.speaker_label,
+            self.status_label,
+            self.subtitle_text,
+            self.tr_badge,
+            self.translation_label,
+            self.history_label,
+            self.btn_hist,
+            self.btn_font,
+            self.btn_bookmark,
+            self.btn_copy,
+            self.btn_close,
+        ):
+            _wf = QFont(_w.font())
+            _wf.setStyleStrategy(
+                QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+            )
+            _w.setFont(_wf)
 
         # 3. Slide Thumbnail Slot
         self.slide_thumb = QLabel()
@@ -593,23 +661,37 @@ class LiveSubtitlesWindow(QWidget):
             idx = abs(hash(speaker_name))
 
         c1, c2 = speaker_color(idx)[::-1]
-        size = 40
-        pix = QPixmap(size, size)
+        size = 24
+        dpr = 2.0
+        s = int(size * dpr)
+        pix = QPixmap(s, s)
         pix.fill(Qt.GlobalColor.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        grad = QLinearGradient(0, 0, size, size)
+        grad = QLinearGradient(0, 0, s, s)
         grad.setColorAt(0.0, QColor(c1))
         grad.setColorAt(1.0, QColor(c2))
         p.setBrush(grad)
-        p.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
-        p.drawEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(1.0, 1.0, s - 2.0, s - 2.0))
         p.setPen(QColor("#FFFFFF"))
-        p.setFont(QFont("Microsoft YaHei UI", 12, QFont.Weight.DemiBold))
+        af = QFont("Microsoft YaHei UI")
+        af.setPixelSize(int(s * 0.46))
+        af.setWeight(QFont.Weight.DemiBold)
+        p.setFont(af)
         char = speaker_name.strip()[-1:] if speaker_name.strip() else "发"
-        p.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, char)
+        p.drawText(QRectF(0, 0, s, s), Qt.AlignmentFlag.AlignCenter, char)
         p.end()
+        pix.setDevicePixelRatio(dpr)
         self.avatar_label.setPixmap(pix)
+        # Harmonize speaker name pill with the speaker's semantic avatar color
+        if hasattr(self, "speaker_label"):
+            qc = QColor(c2)
+            bg_rgba = f"rgba({qc.red()}, {qc.green()}, {qc.blue()}, 26)"
+            self.speaker_label.setStyleSheet(
+                f"background: {bg_rgba}; color: {c2}; border: none; border-radius: 10px;"
+                f" padding: 2px 10px; font-family: {FONT_UI}; font-size: 11.5px; font-weight: 600;"
+            )
 
     def set_default_avatar(self):
         self.set_speaker_badge(self.last_speaker or "发言人 1")
@@ -621,27 +703,27 @@ class LiveSubtitlesWindow(QWidget):
             self.last_avatar = avatar_path
             src = QPixmap(avatar_path)
             if not src.isNull():
-                size = 40
+                size = 24
+                dpr = 2.0
+                s = int(size * dpr)
                 scaled_src = src.scaled(
-                    size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
+                    s, s, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
                 )
-                out = QPixmap(size, size)
+                out = QPixmap(s, s)
                 out.fill(Qt.GlobalColor.transparent)
                 p = QPainter(out)
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                 from PySide6.QtGui import QPainterPath
                 path = QPainterPath()
-                path.addEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
+                path.addEllipse(QRectF(1.0, 1.0, s - 2.0, s - 2.0))
                 p.setClipPath(path)
-                sx = max(0, (scaled_src.width() - size) // 2)
-                sy = max(0, (scaled_src.height() - size) // 2)
-                p.drawPixmap(0, 0, scaled_src, sx, sy, size, size)
+                sx = max(0, (scaled_src.width() - s) // 2)
+                sy = max(0, (scaled_src.height() - s) // 2)
+                p.drawPixmap(0, 0, scaled_src, sx, sy, s, s)
                 p.setClipping(False)
-                p.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
                 p.end()
+                out.setDevicePixelRatio(dpr)
                 self.avatar_label.setPixmap(out)
 
     def update_subtitle_text(self, text: str):
@@ -721,16 +803,18 @@ class LiveSubtitlesWindow(QWidget):
 
     def _adjust_height(self):
         """Dynamically sizes the pill vertically so multi-line English + Chinese translations never clip."""
-        avail_w = self.width() - (168 if self.slide_thumb.isVisible() else 92)
+        avail_w = self.width() - (168 if self.slide_thumb.isVisible() else 96)
         h_hist = 0
         if hasattr(self, "history_label") and self.history_label.isVisible():
             h_hist = max(24, self.history_label.heightForWidth(avail_w - 16)) + 12
-        h_sub = max(24, self.subtitle_text.heightForWidth(avail_w))
+        h_sub = max(26, self.subtitle_text.heightForWidth(avail_w))
         h_tr = 0
         if self.translation_widget.isVisible():
-            h_tr_lbl = max(20, self.translation_label.heightForWidth(avail_w - 28))
-            h_tr = h_tr_lbl + 8
-        target_h = max(88, min(320, 48 + h_hist + h_sub + h_tr))
+            h_tr_lbl = max(22, self.translation_label.heightForWidth(avail_w - 32))
+            self.translation_label.setMinimumHeight(h_tr_lbl)
+            h_tr = h_tr_lbl + 12
+        # Generous vertical budget: 28px margins + 24px header + 16px inter-row spacing = 68px+
+        target_h = max(92, min(340, 74 + h_hist + h_sub + h_tr))
         if target_h != self.height():
             old_bottom = self.y() + self.height()
             self.setFixedHeight(target_h)
@@ -1022,12 +1106,14 @@ class LiveSubtitlesWindow(QWidget):
         w, h = self.width(), self.height()
         pill_rect = QRectF(2.0, 2.0, w - 4.0, h - 4.0)
 
-        # Ambient shadow elevation
-        painter.setPen(QPen(QColor(0, 0, 0, 14), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(pill_rect.adjusted(-1.0, 0.0, 1.0, 2.0), float(R.xl), float(R.xl))
+        # Cool ambient drop shadow elevation (zero warm/dirty tint)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for inset, dy, alpha in [(2.5, 2.0, 10), (1.0, 1.0, 16)]:
+            sh = pill_rect.adjusted(-inset, -inset + dy, inset, inset + dy)
+            painter.setBrush(QColor(15, 23, 42, alpha))
+            painter.drawRoundedRect(sh, float(R.xl) + inset * 0.5, float(R.xl) + inset * 0.5)
 
-        # Quiet Studio Pure Light Glass: flat warm-white surface + 1px hairline
-        painter.setBrush(QColor(255, 255, 255, 248))
-        painter.setPen(QPen(QColor(226, 221, 211, 240), 1.0))
+        # Solid crisp white surface (prevents Win32 layered-window ClearType alpha fringing) + cool 1px hairline
+        painter.setBrush(QColor(255, 255, 255, 255))
+        painter.setPen(QPen(QColor(203, 213, 225, 235), 1.0))
         painter.drawRoundedRect(pill_rect, float(R.xl), float(R.xl))
