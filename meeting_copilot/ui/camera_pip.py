@@ -364,15 +364,15 @@ class CameraPiPWindow(QWidget):
     def _hit_test_top_buttons(self, pos) -> str:
         w = self.width()
         if 10 <= pos.y() <= 38:
-            if w - 208 <= pos.x() <= w - 156:
+            if w - 214 <= pos.x() <= w - 162:
                 return "snap"
-            elif w - 151 <= pos.x() <= w - 95:
+            elif w - 157 <= pos.x() <= w - 101:
                 return "cam"
-            elif w - 90 <= pos.x() <= w - 66:
+            elif w - 96 <= pos.x() <= w - 72:
                 return "mirror"
-            elif w - 61 <= pos.x() <= w - 37:
+            elif w - 67 <= pos.x() <= w - 43:
                 return "fullscreen"
-            elif w - 32 <= pos.x() <= w - 8:
+            elif w - 38 <= pos.x() <= w - 14:
                 return "close"
         return None
 

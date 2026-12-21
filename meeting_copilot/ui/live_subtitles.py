@@ -598,6 +598,7 @@ class LiveSubtitlesWindow(QWidget):
         if hasattr(self, "tr_badge"):
             self.tr_badge.setText("EN" if is_en_ui() else "译")
         if hasattr(self, "btn_hist"):
+            self.btn_hist.setText("Log" if is_en_ui() else "历史")
             self.btn_hist.setToolTip("Recent Captions (Scroll Up)" if is_en_ui() else "展开/收起前几句字幕（也可滚轮上滑）")
         if hasattr(self, "btn_font"):
             self.btn_font.setToolTip("Cycle Font Size (16 / 20 / 24px)" if is_en_ui() else "切换字幕字号 (16 / 20 / 24px)")

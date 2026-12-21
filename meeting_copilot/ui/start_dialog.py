@@ -909,9 +909,9 @@ class StartRecordingDialog(QDialog):
         self.card_mic.sub_lbl.setText(tr("card_audio_sub"))
         self.card_cam.title_lbl.setText(tr("card_cam_title"))
         self.card_cam.sub_lbl.setText(tr("card_cam_sub"))
-        self.mic_lbl.setText(tr("lbl_input_dev"))
-        self.meter_lbl.setText(tr("lbl_mic_level"))
-        self.cam_lbl.setText(tr("lbl_cam_view"))
+        self.mic_lbl.setText(tr("lbl_input_dev").rstrip(":："))
+        self.meter_lbl.setText(tr("lbl_mic_level").rstrip(":："))
+        self.cam_lbl.setText(tr("lbl_cam_view").rstrip(":："))
         self.btn_refresh_mic.setToolTip(tr("btn_refresh_tip"))
         if self.combo_mic.count() > 0 and self.combo_mic.itemData(0) == "":
             self.combo_mic.setItemText(0, tr("mic_auto"))
@@ -923,7 +923,8 @@ class StartRecordingDialog(QDialog):
         self.cb_system_audio.setText(tr("chk_sys_audio"))
         self.cb_screen_capture.setText(tr("chk_screen_capture"))
         self.cb_ocr_slides.setText(tr("chk_auto_ocr"))
-        self.cb_remember.setText(tr("chk_remember"))
+        self.cb_remember.setText("Remember & auto-start" if get_language() == "en" else "记住选择，下次直接开始")
+        self.cb_remember.setToolTip(tr("chk_remember"))
         self.btn_cancel.setText(tr("cancel"))
         self.btn_start.setText(tr("btn_save_settings") if self._settings_only else tr("btn_start_rec"))
         if hasattr(self, "lbl_mic_status"):

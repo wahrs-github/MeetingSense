@@ -2675,7 +2675,7 @@ class HistoryDialog(QDialog):
         self._toast_timer.timeout.connect(self._on_toast_timeout)
         self._copy_min_timer = QTimer(self)
         self._copy_min_timer.setSingleShot(True)
-        self._copy_min_timer.timeout.connect(lambda: self._safe_set_btn_text(self.btn_copy, tr("hist_copy_min")))
+        self._copy_min_timer.timeout.connect(self._restore_copy_btn_label)
         self._backfill_tr_ready.connect(self._on_backfill_tr_ready)
         self._bg_toast_requested.connect(self._show_toast)
         self._bg_import_completed.connect(self._on_import_completed)
@@ -4400,6 +4400,19 @@ class HistoryDialog(QDialog):
             dlg = _AppleSlideLightbox(self, img_path, title, ocr_text)
             dlg.exec()
 
+    def _restore_copy_btn_label(self):
+        if not hasattr(self, "btn_copy"):
+            return
+        cur_tab = self.stack.currentIndex() if hasattr(self, "stack") else 0
+        en = is_english()
+        if cur_tab == 1:
+            lbl = "Copy Transcript" if en else "复制逐字稿"
+        elif cur_tab == 2:
+            lbl = "Copy OCR Text" if en else "复制板书文字"
+        else:
+            lbl = tr("hist_copy_min")
+        self._safe_set_btn_text(self.btn_copy, lbl)
+
     def _switch_tab(self, i):
         if isinstance(i, str):
             mapping = {"minutes": 0, "transcripts": 1, "slides": 2, "speakers": 3}
@@ -4408,14 +4421,7 @@ class HistoryDialog(QDialog):
             self.seg_buttons[i].setChecked(True)
             self.stack.setCurrentIndex(i)
             self._sync_fade_overlays()
-            if hasattr(self, "btn_copy"):
-                en = is_english()
-                if i == 0:
-                    self.btn_copy.setText(tr("hist_copy_min"))
-                elif i == 1:
-                    self.btn_copy.setText("Copy Transcript" if en else "复制逐字稿")
-                elif i == 2:
-                    self.btn_copy.setText("Copy OCR Text" if en else "复制板书文字")
+            self._restore_copy_btn_label()
 
     # ----- 发言人与声纹库 (Speakers & Voiceprints)
     def _build_speakers_page(self, data: Optional[Dict]) -> QWidget:
