@@ -60,6 +60,18 @@ def is_hallucination_or_noise(text: str) -> bool:
         return True
     if re.search(r"(?!\d+)([^\d\s]{2,4})\1{3,}", clean):
         return True
+    # Catch SenseVoice BGM/jingle digit-hyphen/comma hallucination loops like:
+    # ".Skill，PPT，.Skill，06-，06." or "Skill，06-，07-，07-，08-，08-"
+    cjk_cnt = len(re.findall(r"[\u4e00-\u9fa5]", clean))
+    if cjk_cnt <= 2:
+        if len(re.findall(r"(?:^|[\s,，.。])\d{1,2}[-–—.,，]", clean)) >= 2:
+            return True
+        toks = [t.strip(".-–— ") for t in re.split(r"[,，.。、\s]+", clean) if t.strip(".-–— ")]
+        if len(toks) >= 4:
+            unique_ratio = len(set(t.lower() for t in toks)) / float(len(toks))
+            avg_tok_len = sum(len(t) for t in toks) / float(len(toks))
+            if unique_ratio <= 0.65 and avg_tok_len <= 5.0:
+                return True
     return False
 
 
@@ -2845,8 +2857,10 @@ def polish_transcripts_with_ocr_and_llm(
             _is_llama_server_healthy,
             ensure_local_llama_server,
         )
-        if ocr_tokens:
-            if not ensure_local_llama_server(wait=True, max_wait_sec=15.0):
+        # Always ensure local llama-server is ready for post-ASR contextual proofreading
+        # (20.6GB model cold-start takes ~35-45s and is immediately reused by minutes generation).
+        if total_chars >= 15 or ocr_tokens:
+            if not ensure_local_llama_server(wait=True, max_wait_sec=75.0):
                 return transcripts
         elif not _is_llama_server_healthy(timeout=0.4):
             return transcripts
@@ -2876,7 +2890,8 @@ def polish_transcripts_with_ocr_and_llm(
    例如：将音近的日常错词纠正为板书出现的准确技术名（如 'n班'/'N巴' -> 'n8n'；'A症'/'AJ' -> 'Agent'）；
    纠正明显拼写与同音字错误。
 2. 边界约束（严禁幻觉脑补）：
-   - 仅允许在发音/字形高度相似且有现场板书关键词佐证时修正专有名词与同音错字；
+   - 修正明显的同音/近音误听词与技术专有名词（例如："短件工程" -> "软件工程"、"最高区" -> "最高频"、"用不到"结合语境 -> "用得到"、"Agent 呢 ICG" -> "AIGC"、"宽快来开始" -> "快问快答来开始"、"le Claude Code" -> "Learn Claude Code"）；
+   - 同一人名/产品名在上下文中若出现多种音近错写（如"新路/星途"），统一为最合理一致的写法；
    - 严禁对语义不全、短句或疑似杂音的句子做自由发挥、无中生有扩写或编造内容；
    - 英文发言必须严格保留英文原文，严禁在此阶段翻译为中文；中文发言保持中文；
    - 若某行无需修正或无确凿依据，必须原样输出原句，不要做任何猜测性修改。
@@ -3266,11 +3281,15 @@ def refine_full_session_transcripts(
     target_lang = str(language or "zh").strip().lower()
     total_segs = len(raw_segments)
 
-    # 3A. Fast SenseVoice pass + language routing (~0.15s/chunk)
+    # 3A. Fast SenseVoice pass + language routing (~0.15s/chunk), decoding from CLEAN separated track when pure mic/system
     prepared: List[Dict[str, object]] = []
     prev_was_en = False
     for idx, (st, ed) in enumerate(raw_segments):
-        chunk = samples[int(st * sr) : int(ed * sr)]
+        seg_audio_src = _classify_audio_source(st, ed)
+        if seg_audio_src in ("system", "mic") and (mic_track is not None or sys_track is not None):
+            chunk = _get_clean_chunk(st, ed, seg_audio_src)
+        else:
+            chunk = samples[int(st * sr) : int(ed * sr)]
         dur = len(chunk) / float(sr)
         if dur < 0.35:
             continue
@@ -3299,6 +3318,7 @@ def refine_full_session_transcripts(
             "is_en_cand": is_en_cand,
             "raw_text": sv_text,
             "whisper_decoded": False,
+            "audio_source": seg_audio_src,
         })
 
     # 3B. Parallel Faster-Whisper Medium refinement for English chunks (utilizes num_workers=2)
