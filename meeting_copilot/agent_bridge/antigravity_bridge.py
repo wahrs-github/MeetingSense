@@ -589,16 +589,22 @@ def unload_local_llama_server() -> bool:
     """
     Gracefully unloads the managed llama-server process to release RAM/VRAM without
     blocking future on-demand restarts (does NOT set _LLAMA_STOPPING).
+    Detaches under _LLAMA_LOCK and terminates/waits OUTSIDE the lock to avoid blocking
+    concurrent llama_request_guard() or status checks.
     Returns True if a running managed server was unloaded.
     """
+    proc = None
     with _LLAMA_LOCK:
         if _LLAMA_ACTIVE_REQUESTS > 0:
             return False
         if _LLAMA_SERVER_PROC is None or _LLAMA_SERVER_PROC.poll() is not None:
             return False
-        _terminate_managed_llama_locked()
+        proc = _detach_managed_llama_locked()
+    if proc is not None:
+        _terminate_proc_unlocked(proc)
         print("[LLM] Unloaded local llama-server to release RAM/VRAM.")
         return True
+    return False
 
 
 def _ensure_idle_watchdog_locked() -> None:
@@ -626,14 +632,17 @@ def _ensure_idle_watchdog_locked() -> None:
                 if (_cfg.DATA_DIR / "active_session.json").exists():
                     touch_local_llama_activity()
                     continue
+                proc_to_stop = None
                 with _LLAMA_LOCK:
                     if _LLAMA_SERVER_PROC is None or _LLAMA_SERVER_PROC.poll() is not None:
                         continue
                     if _LLAMA_ACTIVE_REQUESTS > 0:
                         continue
                     if _LLAMA_LAST_USED_MONO > 0 and (_t.monotonic() - _LLAMA_LAST_USED_MONO) >= idle_limit:
-                        _terminate_managed_llama_locked()
-                        print(f"[LLM] Auto-unloaded idle llama-server after {idle_limit}s to release RAM/VRAM.")
+                        proc_to_stop = _detach_managed_llama_locked()
+                if proc_to_stop is not None:
+                    _terminate_proc_unlocked(proc_to_stop)
+                    print(f"[LLM] Auto-unloaded idle llama-server after {idle_limit}s to release RAM/VRAM.")
             except Exception as exc:
                 print(f"[LLM] Idle watchdog iteration error (continuing): {exc}")
 
@@ -690,11 +699,16 @@ def _get_running_llama_n_ctx(timeout: float = 0.8) -> int:
     return 0
 
 
-def _terminate_managed_llama_locked() -> None:
-    """Terminates the managed llama-server child process WITHOUT setting _LLAMA_STOPPING."""
+def _detach_managed_llama_locked():
+    """Detaches _LLAMA_SERVER_PROC under _LLAMA_LOCK so callers can terminate/wait outside the lock."""
     global _LLAMA_SERVER_PROC
     proc = _LLAMA_SERVER_PROC
     _LLAMA_SERVER_PROC = None
+    return proc
+
+
+def _terminate_proc_unlocked(proc) -> None:
+    """Terminates a detached Popen handle without holding _LLAMA_LOCK."""
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
@@ -705,6 +719,12 @@ def _terminate_managed_llama_locked() -> None:
                 proc.wait(timeout=1.5)
             except Exception:
                 pass
+
+
+def _terminate_managed_llama_locked() -> None:
+    """Terminates the managed llama-server child process WITHOUT setting _LLAMA_STOPPING."""
+    proc = _detach_managed_llama_locked()
+    _terminate_proc_unlocked(proc)
 
 
 def _terminate_external_llama_on_port(port: int) -> bool:

@@ -18,6 +18,14 @@ MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 
+if sys.platform == "win32":
+    from ctypes import wintypes as _wintypes
+    _user32 = ctypes.windll.user32
+    _user32.RegisterHotKey.argtypes = [_wintypes.HWND, ctypes.c_int, _wintypes.UINT, _wintypes.UINT]
+    _user32.RegisterHotKey.restype = _wintypes.BOOL
+    _user32.UnregisterHotKey.argtypes = [_wintypes.HWND, ctypes.c_int]
+    _user32.UnregisterHotKey.restype = _wintypes.BOOL
+
 
 class GlobalHotkeyManager(QAbstractNativeEventFilter):
     """Registers system-wide Windows hotkeys cleanly and unregisters them on shutdown."""

@@ -1462,7 +1462,7 @@ class StreamingASREngine:
         self.is_paused = False
         self._flush_requested = False
 
-        self._chunk_queue: queue.Queue = queue.Queue()
+        self._chunk_queue: queue.Queue = queue.Queue(maxsize=400)
         self._preroll: collections.deque = collections.deque()
         self._preroll_samples: int = 0
         self._max_preroll_samples: int = int(16000 * 0.8)  # 0.8s pre-roll buffer
@@ -1552,7 +1552,17 @@ class StreamingASREngine:
 
     def feed_pcm(self, pcm_samples: np.ndarray, meta: Optional[Dict[str, object]] = None) -> None:
         if self.is_running and not self.is_paused:
-            self._chunk_queue.put((pcm_samples, meta))
+            try:
+                self._chunk_queue.put_nowait((pcm_samples, meta))
+            except queue.Full:
+                try:
+                    self._chunk_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._chunk_queue.put_nowait((pcm_samples, meta))
+                except queue.Full:
+                    pass
 
     def _ensure_model(self) -> None:
         if self._recognizer is not None:
@@ -2257,10 +2267,10 @@ class StreamingASREngine:
                 last_partial_time = now
                 if self._recognizer is not None:
                     try:
-                        # Align preview window with 7.0s max buffer cap so left words never chop mid-utterance
+                        # Align preview window with 11.5s soft buffer cap so left words never chop mid-utterance
                         preview_slice = (
-                            self._speech_buffer[-int(16000 * 7.0):]
-                            if buf_len > int(16000 * 7.0)
+                            self._speech_buffer[-int(16000 * 11.5):]
+                            if buf_len > int(16000 * 11.5)
                             else self._speech_buffer
                         )
                         norm_sub = smooth_zero_dropouts(agc_normalize(preview_slice), sr=16000)
@@ -3161,6 +3171,14 @@ def refine_full_session_transcripts(
         except Exception as e:
             print(f"[ASR] Error reading wav for full refinement: {e}")
             return []
+
+    if sr != 16000 and len(samples) > 0:
+        try:
+            from meeting_copilot.core.recorder import _resample_to_16k
+            samples = _resample_to_16k(samples, sr)
+            sr = 16000
+        except Exception as e:
+            print(f"[ASR] Resample to 16kHz failed ({sr}Hz): {e}")
 
     total_dur = len(samples) / float(sr)
     if total_dur < 0.4:

@@ -10,6 +10,11 @@ import threading
 import traceback
 from pathlib import Path
 
+# Enforce strict offline & zero-telemetry defaults for OpenVINO / HuggingFace SDKs
+os.environ.setdefault("OPENVINO_TELEMETRY_OPT_IN", "0")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 workspace_dir = Path(__file__).resolve().parent
 if str(workspace_dir) not in sys.path:
     sys.path.insert(0, str(workspace_dir))

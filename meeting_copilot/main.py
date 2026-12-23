@@ -552,6 +552,16 @@ class MeetingCopilotApp:
     ):
         if self.floating_ball.state != "idle" or self._shutting_down:
             return
+        if self._finalize_thread is not None and self._finalize_thread.is_alive():
+            self.tray.showMessage(
+                "MeetingSense",
+                "Previous meeting is still finalizing, please wait a few seconds."
+                if is_english()
+                else "上一场会议仍在后台收尾整理中，请稍候几秒再开始新录制。",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+            return
         if system_audio is None:
             system_audio = bool(self.settings.get("enable_system_audio", True))
         if auto_ocr_slides is None:
@@ -1260,7 +1270,13 @@ class MeetingCopilotApp:
             def _package_media():
                 if raw_wav.exists() and raw_mp4.exists():
                     try:
-                        merge_audio_video(raw_mp4, raw_wav, final_mp4)
+                        ok_mp4 = merge_audio_video(raw_mp4, raw_wav, final_mp4)
+                        if ok_mp4 and final_mp4.exists():
+                            from meeting_copilot.config import update_history_item
+                            update_history_item(
+                                session_id,
+                                lambda old: {**old, "final_video_path": str(final_mp4.resolve())},
+                            )
                     except Exception as e:
                         print(f"[Meeting Copilot] Video merge error: {e}")
                 if slides:
@@ -1364,10 +1380,20 @@ class MeetingCopilotApp:
             import traceback
             print(f"[Meeting Copilot] Finalize worker failed: {e}\n{traceback.format_exc()}")
         finally:
+            # Only delete active_session.json / live_context.json if they still belong to THIS session
             for stale_file in (DATA_DIR / "active_session.json", DATA_DIR / "live_context.json"):
                 try:
                     if stale_file.exists():
-                        stale_file.unlink()
+                        owner_ok = True
+                        try:
+                            st_data = json.loads(stale_file.read_text(encoding="utf-8"))
+                            st_sid = str(st_data.get("session_id") or "")
+                            if st_sid and st_sid != session_id:
+                                owner_ok = False
+                        except Exception:
+                            pass
+                        if owner_ok:
+                            stale_file.unlink()
                 except Exception:
                     pass
             if not locals().get("emitted_open", False):
@@ -1410,19 +1436,25 @@ class MeetingCopilotApp:
         self.on_history_requested(focus_session_id=session_id or self.session_id)
 
     def _on_manual_unload_llm(self):
-        from meeting_copilot.agent_bridge.antigravity_bridge import unload_local_llama_server
-        unloaded = unload_local_llama_server()
-        if getattr(self, "tray", None):
-            en = is_english()
-            title = "MeetingSense"
-            if unloaded:
-                msg = "Local LLM unloaded to free RAM/VRAM." if en else "已释放本地大模型内存，下次使用时将自动拉起。"
-            else:
-                msg = "No idle local LLM running (or currently generating)." if en else "当前无空闲本地大模型（或正在生成纪要中）。"
-            try:
-                self.tray.showMessage(title, msg, QSystemTrayIcon.MessageIcon.Information, 3000)
-            except Exception:
-                pass
+        def _bg_unload():
+            from meeting_copilot.agent_bridge.antigravity_bridge import unload_local_llama_server
+            unloaded = unload_local_llama_server()
+            if getattr(self, "tray", None):
+                en = is_english()
+                title = "MeetingSense"
+                if unloaded:
+                    msg = "Local LLM unloaded to free RAM/VRAM." if en else "已释放本地大模型内存，下次使用时将自动拉起。"
+                else:
+                    msg = "No idle local LLM running (or currently generating)." if en else "当前无空闲本地大模型（或正在生成纪要中）。"
+                try:
+                    QTimer.singleShot(
+                        0,
+                        lambda m=msg: self.tray.showMessage(title, m, QSystemTrayIcon.MessageIcon.Information, 3000),
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(target=_bg_unload, daemon=True, name="ManualUnloadLLM").start()
 
     def request_quit(self):
         """Interactive quit guard: prevents accidental data loss during recording or finalizing."""

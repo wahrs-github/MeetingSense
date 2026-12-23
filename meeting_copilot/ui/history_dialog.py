@@ -1562,16 +1562,6 @@ class _AppleTimelineScrubber(QWidget):
             self.scrub_preview.emit(target)
             e.accept()
 
-    def enterEvent(self, e):
-        super().enterEvent(e)
-        for b in getattr(self, "_hover_btns", ()):
-            b.show()
-
-    def leaveEvent(self, e):
-        super().leaveEvent(e)
-        for b in getattr(self, "_hover_btns", ()):
-            b.hide()
-
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
@@ -1967,7 +1957,16 @@ class _AudioPlayerBar(QFrame):
         self.btn_video.hide()
         lay.addWidget(self.btn_video)
 
+        self._vol_debounce_timer = QTimer(self)
+        self._vol_debounce_timer.setSingleShot(True)
+        self._vol_debounce_timer.setInterval(120)
+        self._vol_debounce_timer.timeout.connect(self._apply_debounced_volume)
+
         self.refresh_language()
+
+    def _apply_debounced_volume(self):
+        if self.is_playing:
+            self._start_sd_from(self.current_sec, self._segment_end_sec)
 
     def set_video_available(self, available: bool):
         if hasattr(self, "btn_video"):
@@ -1985,7 +1984,7 @@ class _AudioPlayerBar(QFrame):
             self.is_muted = False
         self.btn_mute.setIcon(self._make_vol_icon(self.is_muted or self.volume <= 0.001))
         if self.is_playing:
-            self._start_sd_from(self.current_sec, self._segment_end_sec)
+            self._vol_debounce_timer.start()
 
     def refresh_language(self):
         en = is_english()
@@ -2038,7 +2037,8 @@ class _AudioPlayerBar(QFrame):
                         raw = wf.readframes(n_frames)
                         samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
                         if n_ch > 1:
-                            samples = samples.reshape(-1, n_ch).mean(axis=1)
+                            usable = len(samples) - (len(samples) % n_ch)
+                            samples = samples[:usable].reshape(-1, n_ch).mean(axis=1)
                         peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
                         if 0.005 < peak < 0.75:
                             samples = np.clip(samples / peak * 0.80, -0.98, 0.98)
@@ -5401,7 +5401,7 @@ class HistoryDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "导出 Markdown 纪要", def_name, "Markdown (*.md)")
         if not path:
             return
-        min_content, _ = load_meeting_minutes_content(self._current)
+        min_content, _ = load_meeting_minutes_content(self._current, auto_generate=False)
         content = min_content or ""
         if not content:
             p = self._current.get("minutes_md_path")
@@ -5536,7 +5536,7 @@ class HistoryDialog(QDialog):
                     lines.append(f"--- Slide {sl.get('slide_index', idx_s)} ---\n{ocr}")
             text_to_copy = "\n\n".join(lines)
         else:
-            md, _ = load_meeting_minutes_content(self._current)
+            md, _ = load_meeting_minutes_content(self._current, auto_generate=False)
             if not md:
                 p = self._current.get("minutes_md_path")
                 md = Path(p).read_text(encoding="utf-8") if p and Path(p).exists() else ""

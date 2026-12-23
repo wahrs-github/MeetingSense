@@ -1552,36 +1552,67 @@ class SpeakerMatcher:
                     sd[sk] = sd.get(sk, 0.0) + _dur(core_idx[k])
             return self._dominant_source_from_durs(sd)
 
-        # 4. Average-Linkage Agglomerative Clustering on A with Min-Pairwise Chaining Guard
+        # 4. Average-Linkage Agglomerative Clustering on A with Min-Pairwise Chaining Guard (O(M^2) incremental)
         clusters: List[List[int]] = [[i] for i in range(m_core)]
-        while len(clusters) > 1:
-            best_pair = None
-            best_score = -999.0
-            cl_srcs = [_cl_dom_source(cl) for cl in clusters]
-            for i in range(len(clusters)):
-                for j in range(i + 1, len(clusters)):
-                    if self._sources_conflict(cl_srcs[i], cl_srcs[j]):
-                        continue
-                    pair_a = [A[a, b] for a in clusters[i] for b in clusters[j]]
-                    avg_sim = float(np.mean(pair_a))
-                    if avg_sim < base_th:
-                        continue
-                    pair_v = [float(V[a, b]) for a in clusters[i] for b in clusters[j]]
-                    min_v = min(pair_v)
-                    # Guard against agglomerative chaining across acoustically distant speakers
-                    if min_v < (base_th - 0.14):
-                        continue
-                    if len(clusters[i]) >= 2 and len(clusters[j]) >= 2:
-                        if float(np.mean(pair_v)) < (base_th - 0.04):
+        if m_core > 1:
+            sum_a = A.astype(np.float64, copy=True)
+            sum_v = V.astype(np.float64, copy=True)
+            min_v_mat = V.astype(np.float64, copy=True)
+            cl_sizes = [1] * m_core
+            cl_sdurs: List[Dict[str, float]] = []
+            for k in range(m_core):
+                sk = _seg_src(core_idx[k])
+                cl_sdurs.append({sk: _dur(core_idx[k])} if sk else {})
+            cl_srcs: List[str] = [self._dominant_source_from_durs(sd) for sd in cl_sdurs]
+            active_ids: List[int] = list(range(m_core))
+
+            while len(active_ids) > 1:
+                best_pair = None
+                best_score = -999.0
+                n_act = len(active_ids)
+                for p in range(n_act):
+                    ci = active_ids[p]
+                    si = cl_sizes[ci]
+                    src_i = cl_srcs[ci]
+                    row_a = sum_a[ci]
+                    row_v = sum_v[ci]
+                    row_mv = min_v_mat[ci]
+                    for q in range(p + 1, n_act):
+                        cj = active_ids[q]
+                        if self._sources_conflict(src_i, cl_srcs[cj]):
                             continue
-                    if avg_sim > best_score:
+                        denom = float(si * cl_sizes[cj])
+                        avg_sim = float(row_a[cj]) / denom
+                        if avg_sim < base_th or avg_sim <= best_score:
+                            continue
+                        # Guard against agglomerative chaining across acoustically distant speakers
+                        if float(row_mv[cj]) < (base_th - 0.14):
+                            continue
+                        if si >= 2 and cl_sizes[cj] >= 2:
+                            if (float(row_v[cj]) / denom) < (base_th - 0.04):
+                                continue
                         best_score = avg_sim
-                        best_pair = (i, j)
-            if best_pair is None:
-                break
-            i, j = best_pair
-            clusters[i] = clusters[i] + clusters[j]
-            clusters.pop(j)
+                        best_pair = (p, q, ci, cj)
+                if best_pair is None:
+                    break
+                _, q_idx, ci, cj = best_pair
+                clusters[ci].extend(clusters[cj])
+                clusters[cj] = []
+                cl_sizes[ci] += cl_sizes[cj]
+                for sk, dv in cl_sdurs[cj].items():
+                    cl_sdurs[ci][sk] = cl_sdurs[ci].get(sk, 0.0) + dv
+                cl_srcs[ci] = self._dominant_source_from_durs(cl_sdurs[ci])
+                # Incremental O(M) matrix update for merged cluster ci
+                sum_a[ci, :] += sum_a[cj, :]
+                sum_a[:, ci] = sum_a[ci, :]
+                sum_v[ci, :] += sum_v[cj, :]
+                sum_v[:, ci] = sum_v[ci, :]
+                merged_mv = np.minimum(min_v_mat[ci, :], min_v_mat[cj, :])
+                min_v_mat[ci, :] = merged_mv
+                min_v_mat[:, ci] = merged_mv
+                active_ids.pop(q_idx)
+
+            clusters = [clusters[ci] for ci in active_ids]
 
         # 5. Post-agglomerative Centroid Merge & Micro-cluster Absorption (with cohesion-gap & single-face guards)
         def _cl_centroid(members: List[int]) -> np.ndarray:
@@ -1714,17 +1745,81 @@ class SpeakerMatcher:
             return centroids, exemplars, c_fdurs, dom_srcs
 
         for _em in range(3):
-            _, _, c_fdurs, _ = _build_models()
+            base_cents, base_exems, c_fdurs, base_dom_srcs = _build_models()
             f_bind = self._solve_optimal_face_assignment(c_fdurs, min_dur=1.2) if has_multi_faces else {}
+            # Pre-index per-cluster members so leave-one-out only recomputes cur_c (O(N) instead of O(N^2))
+            c_members: Dict[int, List[int]] = {}
+            for j in anon_idx:
+                cid_j = labels[j]
+                if cid_j >= 0 and seg_embs[j] is not None:
+                    c_members.setdefault(cid_j, []).append(j)
+
+            def _loo_cluster_model(cid_target: int, exclude_idx: int):
+                items = [(_dur(j), seg_embs[j]) for j in c_members.get(cid_target, []) if j != exclude_idx]
+                if not items:
+                    return None, None, ""
+                sd: Dict[str, float] = {}
+                for j in c_members.get(cid_target, []):
+                    if j == exclude_idx:
+                        continue
+                    sk = _seg_src(j)
+                    if sk:
+                        sd[sk] = sd.get(sk, 0.0) + _dur(j)
+                long_it = [(d, e) for d, e in items if d >= 1.2] or items
+                vec = np.sum([e * d for d, e in long_it], axis=0)
+                nrm = float(np.linalg.norm(vec))
+                cent = (vec / nrm).astype(np.float32) if nrm > 1e-6 else None
+                ex = None
+                if cent is not None:
+                    ranked = sorted(long_it, key=lambda x: float(np.dot(x[1], cent)) + 0.02 * min(x[0], 10.0), reverse=True)
+                    ex = [e for _, e in ranked[:5]]
+                return cent, ex, self._dominant_source_from_durs(sd)
+
+            def _refresh_cluster(cid_target: int) -> None:
+                if cid_target < 0:
+                    return
+                cent, ex, dom_s = _loo_cluster_model(cid_target, -1)
+                if cent is None:
+                    base_cents.pop(cid_target, None)
+                    base_exems.pop(cid_target, None)
+                    base_dom_srcs.pop(cid_target, None)
+                else:
+                    base_cents[cid_target] = cent
+                    base_exems[cid_target] = ex or [cent]
+                    base_dom_srcs[cid_target] = dom_s
+
+            def _move_seg(seg_i: int, old_c: int, new_c: int) -> None:
+                labels[seg_i] = new_c
+                if old_c >= 0 and seg_i in c_members.get(old_c, ()):
+                    c_members[old_c].remove(seg_i)
+                    _refresh_cluster(old_c)
+                if new_c >= 0:
+                    c_members.setdefault(new_c, []).append(seg_i)
+                    _refresh_cluster(new_c)
+
             changed = False
             for i in anon_idx:
                 emb = seg_embs[i]
                 if emb is None:
                     continue
                 cur_c = labels[i]
-                cur_others = sum(1 for j in anon_idx if j != i and labels[j] == cur_c and seg_embs[j] is not None)
+                cur_others = len(c_members.get(cur_c, ())) - (1 if cur_c >= 0 and i in c_members.get(cur_c, ()) else 0)
                 is_singleton_orphan = (cur_c >= 0 and cur_others == 0)
-                cents, exems, _, cid_dom_srcs = _build_models(exclude_seg=(i if cur_c >= 0 else -1))
+                if cur_c >= 0:
+                    loo_cent, loo_ex, loo_src = _loo_cluster_model(cur_c, i)
+                    cents = dict(base_cents)
+                    exems = dict(base_exems)
+                    cid_dom_srcs = dict(base_dom_srcs)
+                    if loo_cent is None:
+                        cents.pop(cur_c, None)
+                        exems.pop(cur_c, None)
+                        cid_dom_srcs.pop(cur_c, None)
+                    else:
+                        cents[cur_c] = loo_cent
+                        exems[cur_c] = loo_ex or [loo_cent]
+                        cid_dom_srcs[cur_c] = loo_src
+                else:
+                    cents, exems, cid_dom_srcs = base_cents, base_exems, base_dom_srcs
                 if not cents:
                     continue
                 best_c = cur_c
@@ -1765,7 +1860,7 @@ class SpeakerMatcher:
                     tgt_diff_face = bool(has_multi_faces and cf and f_bind.get(str(best_c)) and f_bind.get(str(best_c)) != cf)
                     orphan_th = max(0.50, base_th - 0.18) if _dur(i) <= 3.0 else max(0.60, base_th - 0.08)
                     if not tgt_diff_face and best_sc >= orphan_th:
-                        labels[i] = best_c
+                        _move_seg(i, cur_c, best_c)
                         changed = True
                     continue
                 if has_multi_faces:
@@ -1779,13 +1874,13 @@ class SpeakerMatcher:
                     # rather than forcing an opposite-voice turn into an unrelated speaker.
                     if _dur(i) >= 0.85 and best_v_cent < 0.36:
                         new_cid = max((c_val for c_val in labels.values() if c_val >= 0), default=-1) + 1
-                        labels[i] = new_cid
+                        _move_seg(i, cur_c, new_cid)
                         changed = True
                     else:
-                        labels[i] = best_c
+                        _move_seg(i, cur_c, best_c)
                         changed = True
                 elif best_c != cur_c and (best_sc - cur_sc) >= 0.03:
-                    labels[i] = best_c
+                    _move_seg(i, cur_c, best_c)
                     changed = True
             if not changed:
                 break

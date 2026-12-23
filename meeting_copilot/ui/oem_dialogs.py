@@ -827,6 +827,7 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
 
         self._level_ready.connect(lambda v: self.level_bar.setValue(int(max(0, min(100, v * 100)))))
         self._record_done.connect(self._on_record_done)
+        self._pending_enroll_name: Optional[str] = None
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.setInterval(100)
@@ -851,12 +852,19 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
             return
         if self._recording:
             return
+        self._pending_enroll_name = spk_name
         self._recording = True
         self._stop_event.clear()
         self._elapsed_ms = 0
         self.name_input.setEnabled(False)
         self.btn_rec.setEnabled(False)
         self._countdown_timer.start()
+
+        def _safe_emit_done(ok_flag: bool, msg_text: str):
+            try:
+                self._record_done.emit(ok_flag, msg_text)
+            except RuntimeError:
+                pass
 
         def _worker():
             tmp_wav = None
@@ -884,9 +892,10 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
                 if self._stop_event.is_set():
                     return
                 if not chunks:
-                    self._record_done.emit(False, "No audio captured" if en else "未采集到麦克风音频")
+                    _safe_emit_done(False, "No audio captured" if en else "未采集到麦克风音频")
                     return
                 audio = np.concatenate(chunks, axis=0)
+                dur_actual = max(0.5, len(audio) / float(sr))
                 pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
                 tmp_wav = Path(tempfile.gettempdir()) / f"ms_enroll_{os.getpid()}_{int(time.time())}.wav"
                 with wave.open(str(tmp_wav), "wb") as wf:
@@ -897,19 +906,23 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
 
                 from meeting_copilot.core.speaker_matcher import SpeakerMatcher
                 sm = SpeakerMatcher(SPEAKERS_FILE)
-                ok = sm.enroll_speaker_from_wav(spk_name, tmp_wav)
+                ok = sm.enroll_speaker_from_wav(
+                    wav_path=tmp_wav,
+                    segments=[{"start": 0.0, "end": dur_actual, "speaker": spk_name}],
+                    target_speaker=spk_name,
+                    new_name=spk_name,
+                )
                 if ok:
-                    self.enrolled_name = spk_name
-                    self._record_done.emit(True, f"Enrolled '{spk_name}'!" if en else f"已成功录入「{spk_name}」声纹！")
+                    _safe_emit_done(True, f"Enrolled '{spk_name}'!" if en else f"已成功录入「{spk_name}」声纹！")
                 else:
-                    self._record_done.emit(
+                    _safe_emit_done(
                         False,
                         "Voice too quiet/short. Please speak clearly and retry."
                         if en else
                         "有效语音过短或音量过小，请靠近麦克风清晰朗读后重试。",
                     )
             except Exception as e:
-                self._record_done.emit(False, str(e))
+                _safe_emit_done(False, str(e))
             finally:
                 if tmp_wav and tmp_wav.exists():
                     try:
@@ -927,6 +940,7 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
         self.btn_rec.setEnabled(True)
         self.lbl_status.setText(msg)
         if ok:
+            self.enrolled_name = self._pending_enroll_name
             self.accept()
 
     def reject(self):

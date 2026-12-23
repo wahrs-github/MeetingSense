@@ -566,6 +566,7 @@ class RealtimeAudioStreamer:
         try:
             import pyaudiowpatch as pyaudio
             pa = pyaudio.PyAudio()
+            self._pa = pa
             wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
             def_out = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
             loopback = None
@@ -577,7 +578,7 @@ class RealtimeAudioStreamer:
                         loopback = lb
                         break
             if loopback is None:
-                pa.terminate()
+                self._close_wasapi_loopback()
                 return False
 
             src_sr = int(loopback["defaultSampleRate"])
@@ -610,9 +611,8 @@ class RealtimeAudioStreamer:
                 frames_per_buffer=max(256, int(src_sr * 0.04)),
                 stream_callback=_lb_cb,
             )
-            stream.start_stream()
-            self._pa = pa
             self._lb_stream = stream
+            stream.start_stream()
             self._lb_active = True
             print(f"[Recorder] WASAPI Loopback active: {loopback['name']} ({src_sr}Hz, {src_ch}ch)")
             return True
@@ -977,15 +977,23 @@ class RealtimeAudioStreamer:
     def stop(self) -> bool:
         self._stop_event.set()
         self._close_wasapi_loopback()
-        if self.proc:
+        proc = self.proc
+        self.proc = None
+        if proc:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=1.5)
+                proc.terminate()
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    self.proc.kill()
+                    proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
         if self._mic_reader_thread:
             self._mic_reader_thread.join(timeout=1.5)
         if self._thread:
@@ -1267,8 +1275,21 @@ def merge_audio_video(video_path: Path, audio_path: Path, output_path: Path) -> 
         ("copy", ["-c:v", "copy"]),
     ]
 
+    # Scale FFmpeg timeout dynamically for long meetings (16kHz mono int16 = 32000 B/s)
+    try:
+        est_audio_sec = max(0.0, float(audio_path.stat().st_size) / 32000.0)
+    except Exception:
+        est_audio_sec = 0.0
+    merge_timeout = max(180, int(est_audio_sec * 0.6) + 60)
+    tmp_out = output_path.with_name(f"{output_path.stem}.tmp.mp4")
+
     last_err = ""
     for label, v_args in encoder_profiles:
+        try:
+            if tmp_out.exists():
+                tmp_out.unlink()
+        except Exception:
+            pass
         cmd = [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(video_path.resolve()),
@@ -1276,7 +1297,7 @@ def merge_audio_video(video_path: Path, audio_path: Path, output_path: Path) -> 
             *v_args,
             "-c:a", "aac", "-b:a", "128k",
             "-movflags", "+faststart",
-            str(output_path.resolve()),
+            str(tmp_out.resolve()),
         ]
         try:
             res = subprocess.run(
@@ -1286,14 +1307,21 @@ def merge_audio_video(video_path: Path, audio_path: Path, output_path: Path) -> 
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=180,
+                timeout=merge_timeout,
                 creationflags=no_win,
             )
-            if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+            if res.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                os.replace(str(tmp_out), str(output_path))
                 return True
             last_err = f"{label} rc={res.returncode}: {(res.stderr or '').strip()[:240]}"
         except Exception as e:
             last_err = f"{label} exc: {e}"
+        finally:
+            try:
+                if tmp_out.exists():
+                    tmp_out.unlink()
+            except Exception:
+                pass
 
     print(f"[Recorder] merge_audio_video ffmpeg failed ({last_err})")
     return False

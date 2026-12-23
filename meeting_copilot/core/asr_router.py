@@ -89,8 +89,9 @@ def filter_repetition_loops(text: str) -> str:
                 for i in range(len(ngrams) - n * 2):
                     g = ngrams[i]
                     if g == ngrams[i + n] == ngrams[i + n * 2]:
-                        # Loop detected, truncate at first repeat
+                        # Loop detected, truncate at first repeat and refresh words
                         clean = " ".join(words[: i + n])
+                        words = clean.split()
                         break
 
     return clean.strip()

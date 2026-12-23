@@ -84,7 +84,11 @@ def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
 
     elif tool_name == "save_minutes":
         from meeting_copilot.agent_bridge.antigravity_bridge import save_ai_minutes
-        path = save_ai_minutes(str(arguments.get("session_id", "")), str(arguments.get("markdown", "")))
+        from meeting_copilot.config import RECORDINGS_DIR
+        sid = str(arguments.get("session_id", "")).strip()
+        if not sid or any(tok in sid for tok in ("/", "\\", "..")) or not _is_contained_path(RECORDINGS_DIR / sid):
+            return {"error": "无效的会议 ID 或路径越界。"}
+        path = save_ai_minutes(sid, str(arguments.get("markdown", "")))
         if not path or not _is_contained_path(path):
             return {"error": "未找到对应会议记录。"}
         return {"status": "saved", "path": path, "message": "智能纪要已保存，MeetingSense 窗口将自动显示。"}
