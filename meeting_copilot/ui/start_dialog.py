@@ -1087,16 +1087,18 @@ class StartRecordingDialog(QDialog):
         slide_src = "screen" if screen_on else "camera"
 
         if not self._settings_only and not mic_on and not sys_on and not cam_on and not screen_on:
-            from PySide6.QtWidgets import QMessageBox
+            from meeting_copilot.ui.popup_menu import show_flagship_alert
             en = (get_language() == "en")
-            QMessageBox.warning(
-                self,
-                "No Capture Source Selected" if en else "未选择任何采集源",
-                (
+            show_flagship_alert(
+                title="No Capture Source Selected" if en else "未选择任何采集源",
+                message=(
                     "Please enable at least one capture source (Microphone, System Audio, Camera, or Screen Capture) before starting."
                     if en else
                     "请至少开启麦克风、系统声音、摄像头或捕捉电脑屏幕中的一项后再开始录制。"
                 ),
+                buttons=[("ok", "OK" if en else "知道了", "primary")],
+                tone="warning",
+                parent=self,
             )
             return
 

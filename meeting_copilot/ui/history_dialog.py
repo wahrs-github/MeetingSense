@@ -3374,31 +3374,12 @@ class HistoryDialog(QDialog):
         if not found:
             return
         idx, target_data = found
-        menu = QMenu(self)
-        remove_win11_border(menu)
-        menu.setStyleSheet(
-            f"QMenu{{background:{C.bg_surface}; border:1px solid {C.line_strong}; border-radius:{R.md}px; padding:5px;}}"
-            f"QMenu::item{{padding:7px 18px; border-radius:{R.xs}px; color:{C_TEXT}; font-family:{FONT}; font-size:12px;}}"
-            f"QMenu::item:selected{{background:{C_BLUE}; color:{C.accent_on};}}"
-        )
+        from meeting_copilot.ui.popup_menu import FlagshipPopupMenu
+
         en = is_english()
         is_pinned = bool(target_data.get("pinned"))
-        a_pin = menu.addAction(("Unpin" if is_pinned else "📌 Pin to Top") if en else ("取消置顶" if is_pinned else "📌 置顶会议"))
-        a_cat = menu.addAction("📁 Set Folder..." if en else "📁 设置分类文件夹...")
-        a_ren = menu.addAction("✎ Rename Title..." if en else "✎ 修改会议标题...")
-        menu.addSeparator()
-        a_folder = menu.addAction(tr("hist_menu_folder"))
-        a_del = menu.addAction(tr("hist_menu_delete"))
-        act = menu.exec(self.list_widget.mapToGlobal(pos))
-        if act == a_pin:
-            self._toggle_pin_meeting(target_data)
-        elif act == a_cat:
-            self._set_meeting_folder(target_data)
-        elif act == a_ren:
-            self._rename_meeting_title(target_data)
-        elif act == a_folder:
-            self._open_folder(target_data)
-        elif act == a_del:
+
+        def _do_delete():
             confirmed, del_disk = self._confirm(
                 tr("hist_del_title"),
                 tr("hist_del_msg"),
@@ -3424,9 +3405,31 @@ class HistoryDialog(QDialog):
                 next_focus = str(self._current.get("session_id") or "") if self._current else None
                 self._load_list(next_focus)
                 if del_disk:
-                    self._show_toast("已从列表及磁盘彻底物理删除")
+                    self._show_toast("Permanently deleted from list & disk" if en else "已从列表及磁盘彻底物理删除")
                 else:
-                    self._show_toast("已从列表中移除")
+                    self._show_toast("Removed from list" if en else "已从列表中移除")
+
+        menu = FlagshipPopupMenu(self, min_width=206)
+        menu.add_item(
+            ("Unpin Meeting" if is_pinned else "Pin to Top") if en else ("取消置顶" if is_pinned else "置顶会议"),
+            "pin",
+            lambda: self._toggle_pin_meeting(target_data),
+        )
+        menu.add_item(
+            "Set Folder..." if en else "设置分类文件夹...",
+            "folder",
+            lambda: self._set_meeting_folder(target_data),
+        )
+        menu.add_item(
+            "Rename Title..." if en else "修改会议标题...",
+            "edit",
+            lambda: self._rename_meeting_title(target_data),
+        )
+        menu.add_separator()
+        menu.add_item(tr("hist_menu_folder"), "folder", lambda: self._open_folder(target_data))
+        menu.add_item(tr("hist_menu_delete"), "trash", _do_delete, variant="danger")
+        self._active_popup_menu = menu
+        menu.popup_at(self.list_widget.mapToGlobal(pos))
 
     def _refresh_meta_label(self, data: Dict):
         groups = clean_transcripts(data.get("transcripts") or [])
@@ -5302,39 +5305,19 @@ class HistoryDialog(QDialog):
     def _show_export_menu(self):
         if not self._current:
             return
-        menu = QMenu(self)
-        menu.setStyleSheet(
-            f"QMenu{{background-color:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong};"
-            f" border-radius:{R.md}px; padding:6px; font-family:{FONT}; font-size:12px;}}"
-            f"QMenu::item{{padding:7px 24px 7px 14px; border-radius:{R.xs}px; margin:1px 4px;}}"
-            f"QMenu::item:selected{{background-color:{C.accent_tint}; color:{C.accent};}}"
-            f"QMenu::item:disabled{{color:{C.ink_disabled};}}"
-            f"QMenu::separator{{height:1px; background:{C.line_subtle}; margin:4px 8px;}}"
-        )
-        act_md = menu.addAction(tr("hist_export_md"))
-        act_md.triggered.connect(self._export_markdown)
+        from meeting_copilot.ui.popup_menu import FlagshipPopupMenu
 
-        act_docx = menu.addAction(tr("hist_export_docx"))
-        act_docx.triggered.connect(self._export_docx)
-
-        act_html = menu.addAction(tr("hist_export_html"))
-        act_html.triggered.connect(self._export_html)
-
-        act_txt = menu.addAction(tr("hist_export_txt"))
-        act_txt.triggered.connect(self._export_txt)
-
-        act_pdf = menu.addAction(tr("hist_export_pdf"))
-        act_pdf.triggered.connect(self._export_pdf)
-
-        menu.addSeparator()
-
-        act_copy_all = menu.addAction(tr("hist_export_copy"))
-        act_copy_all.triggered.connect(self._copy_minutes)
-
-        act_open_dir = menu.addAction(tr("hist_export_dir"))
-        act_open_dir.triggered.connect(self._open_folder)
-
-        menu.exec(self.btn_export.mapToGlobal(QPoint(0, self.btn_export.height() + 4)))
+        menu = FlagshipPopupMenu(self, min_width=242)
+        menu.add_item(tr("hist_export_md"), "file_md", self._export_markdown)
+        menu.add_item(tr("hist_export_docx"), "file_doc", self._export_docx, variant="primary")
+        menu.add_item(tr("hist_export_html"), "file_html", self._export_html)
+        menu.add_item(tr("hist_export_txt"), "file_txt", self._export_txt)
+        menu.add_item(tr("hist_export_pdf"), "file_pdf", self._export_pdf)
+        menu.add_separator()
+        menu.add_item(tr("hist_export_copy"), "copy", self._copy_minutes)
+        menu.add_item(tr("hist_export_dir"), "folder", self._open_folder)
+        self._active_popup_menu = menu
+        menu.popup_at(self.btn_export.mapToGlobal(QPoint(0, self.btn_export.height() + 4)))
 
     def _export_docx(self):
         if not self._current:

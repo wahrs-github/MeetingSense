@@ -695,10 +695,13 @@ class AboutAndToolsDialog(_FramelessOEMDialog):
         cnt, freed = cleanup_reclaimable_storage(include_orphans=True)
         mb = freed / (1024.0 * 1024.0)
         self._refresh_storage_summary()
-        QMessageBox.information(
-            self,
-            "Cleanup Complete" if en else "清理完成",
-            f"Removed {cnt} items, freed {mb:.1f} MB." if en else f"已安全清理 {cnt} 项，释放磁盘空间 {mb:.1f} MB。",
+        from meeting_copilot.ui.popup_menu import show_flagship_alert
+        show_flagship_alert(
+            title="Cleanup Complete" if en else "清理完成",
+            message=f"Removed {cnt} items, freed {mb:.1f} MB." if en else f"已安全清理 {cnt} 项，释放磁盘空间 {mb:.1f} MB。",
+            buttons=[("ok", "OK" if en else "知道了", "primary")],
+            tone="info",
+            parent=self,
         )
 
     def _export_logs(self):
@@ -712,15 +715,24 @@ class AboutAndToolsDialog(_FramelessOEMDialog):
         )
         if not out_path:
             return
+        from meeting_copilot.ui.popup_menu import show_flagship_alert
         try:
             export_diagnostic_logs_zip(Path(out_path))
-            QMessageBox.information(
-                self,
-                "Exported" if en else "导出成功",
-                f"Diagnostic logs saved to:\n{out_path}" if en else f"诊断日志已导出至：\n{out_path}",
+            show_flagship_alert(
+                title="Exported" if en else "导出成功",
+                message=f"Diagnostic logs saved to:\n{out_path}" if en else f"诊断日志已导出至：\n{out_path}",
+                buttons=[("ok", "OK" if en else "完成", "primary")],
+                tone="info",
+                parent=self,
             )
         except Exception as e:
-            QMessageBox.warning(self, "Error" if en else "导出失败", str(e))
+            show_flagship_alert(
+                title="Export Failed" if en else "导出失败",
+                message=str(e),
+                buttons=[("ok", "OK" if en else "关闭", "secondary")],
+                tone="warning",
+                parent=self,
+            )
 
     def _open_oobe(self):
         if callable(self._on_rerun_oobe):
@@ -848,7 +860,14 @@ class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
         en = is_english()
         spk_name = self.name_input.text().strip()
         if not spk_name:
-            QMessageBox.warning(self, "Name Required" if en else "请输入姓名", "Please enter speaker name first." if en else "请先输入发言人姓名。")
+            from meeting_copilot.ui.popup_menu import show_flagship_alert
+            show_flagship_alert(
+                title="Name Required" if en else "请输入姓名",
+                message="Please enter speaker name first." if en else "请先输入发言人姓名。",
+                buttons=[("ok", "OK" if en else "知道了", "primary")],
+                tone="warning",
+                parent=self,
+            )
             return
         if self._recording:
             return

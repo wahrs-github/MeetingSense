@@ -185,79 +185,90 @@ class MeetingCopilotApp:
             self.tray.setIcon(QIcon(pixmap))
 
         self.tray.setToolTip(tr("tray_tooltip"))
-
-        tray_menu = QMenu()
-        tray_menu.setStyleSheet(
-            f"QMenu{{background-color:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong};"
-            f" border-radius:{R.md}px; padding:6px; font-family:{FONT_UI}; font-size:{T.caption.size}px;}}"
-            f"QMenu::item{{padding:7px 24px 7px 14px; border-radius:{R.xs}px; margin:1px 4px;}}"
-            f"QMenu::item:selected{{background-color:{C.accent_tint}; color:{C.accent};}}"
-            f"QMenu::item:disabled{{color:{C.ink_disabled};}}"
-            f"QMenu::separator{{height:1px; background:{C.line_subtle}; margin:4px 8px;}}"
-        )
-        self.act_start = tray_menu.addAction(tr("tray_start"))
-        self.act_start.triggered.connect(self.on_start_requested)
-
-        self.act_locate = tray_menu.addAction("Locate Floating Orb" if is_english() else "定位/恢复悬浮球")
-        self.act_locate.triggered.connect(self.floating_ball.relocate_to_default_position)
-
-        self.act_sub = tray_menu.addAction(tr("ball_btn_subtitles"))
-        self.act_sub.triggered.connect(self.live_subtitles.reopen_by_user)
-
-        self.act_click_through = tray_menu.addAction(
-            "Subtitle Click-Through" if is_english() else "字幕鼠标穿透"
-        )
-        self.act_click_through.setCheckable(True)
-        self.act_click_through.setChecked(bool(self.settings.get("click_through_subtitles", False)))
-        self.act_click_through.toggled.connect(self._on_click_through_toggled)
-
-        self.act_history = tray_menu.addAction(tr("tray_history"))
-        self.act_history.triggered.connect(lambda: self.on_history_requested())
-        self.act_settings = tray_menu.addAction(tr("tray_settings"))
-        self.act_settings.triggered.connect(self.on_settings_requested)
-        self.act_about = tray_menu.addAction("About & Tools" if is_english() else "关于与系统工具")
-        self.act_about.triggered.connect(self.on_about_tools_requested)
-        self.act_lang = tray_menu.addAction(tr("menu_switch_lang"))
-        self.act_lang.triggered.connect(lambda: set_language("en" if get_language() == "zh" else "zh"))
-        self.act_unload_llm = tray_menu.addAction("Release LLM Memory" if is_english() else "释放大模型内存")
-        self.act_unload_llm.triggered.connect(self._on_manual_unload_llm)
-        tray_menu.addSeparator()
-        self.act_quit = tray_menu.addAction(tr("tray_quit"))
-        self.act_quit.triggered.connect(self.request_quit)
-
-        def _sync_tray_menu():
-            is_idle = self.floating_ball.state == "idle"
-            en = is_english()
-            self.act_start.setEnabled(is_idle)
-            if is_idle:
-                self.act_start.setText(tr("tray_start"))
-            else:
-                self.act_start.setText(f"In Progress ({self.floating_ball.state})" if en else f"会议进行中 ({self.floating_ball.state})")
-            self.act_locate.setText("Locate Floating Orb" if en else "定位/恢复悬浮球")
-            self.act_sub.setText(tr("ball_btn_subtitles"))
-            self.act_click_through.setText("Subtitle Click-Through" if en else "字幕鼠标穿透")
-            self.act_click_through.blockSignals(True)
-            self.act_click_through.setChecked(bool(self.live_subtitles.click_through))
-            self.act_click_through.blockSignals(False)
-            self.act_history.setText(tr("tray_history"))
-            self.act_settings.setText(tr("tray_settings"))
-            self.act_about.setText("About & Tools" if en else "关于与系统工具")
-            self.act_lang.setText(tr("menu_switch_lang"))
-            self.act_unload_llm.setText("Release LLM Memory" if en else "释放大模型内存")
-            try:
-                from meeting_copilot.agent_bridge.antigravity_bridge import is_local_llama_running
-                self.act_unload_llm.setEnabled(is_local_llama_running())
-            except Exception:
-                self.act_unload_llm.setEnabled(False)
-            self.act_quit.setText(tr("tray_quit"))
-
-        tray_menu.aboutToShow.connect(_sync_tray_menu)
-        self.tray_menu = tray_menu
-        self.tray.setContextMenu(tray_menu)
+        self._active_tray_menu = None
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
         register_language_listener(self._on_language_changed)
+
+    def _show_tray_context_menu(self):
+        from PySide6.QtGui import QCursor
+        from meeting_copilot.ui.popup_menu import FlagshipPopupMenu
+        from meeting_copilot.ui.design_tokens import G
+
+        en = is_english()
+        st = self.floating_ball.state
+        is_idle = (st == "idle")
+
+        menu = FlagshipPopupMenu(None, min_width=236)
+        if st == "recording":
+            m_s = int(self.floating_ball.elapsed_sec // 60)
+            s_s = int(self.floating_ball.elapsed_sec % 60)
+            menu.add_header("MeetingSense", f"● {m_s:02d}:{s_s:02d}", G.rec, C.rec_tint)
+        elif st == "paused":
+            menu.add_header("MeetingSense", "Paused" if en else "已暂停", G.warning, C.warning_tint)
+        elif st == "finalizing":
+            menu.add_header("MeetingSense", "Summarizing" if en else "整理中", C.accent, C.accent_tint)
+        else:
+            menu.add_header("MeetingSense", "Ready" if en else "已就绪", G.success, C.success_tint)
+
+        menu.add_separator()
+        if is_idle:
+            menu.add_item(tr("ball_menu_start"), "record", self.on_start_requested, variant="primary")
+        elif st in ("recording", "paused"):
+            menu.add_item(
+                "Stop & Generate Summary" if en else "停止录制并生成纪要",
+                "stop",
+                self.on_stop_requested,
+                variant="danger",
+            )
+        else:
+            menu.add_item("Generating summary..." if en else "正在整理纪要...", "tools", enabled=False)
+
+        menu.add_separator()
+        menu.add_item(
+            "Locate Floating Orb" if en else "定位 / 恢复悬浮球",
+            "locate",
+            self.floating_ball.relocate_to_default_position,
+        )
+        menu.add_item(
+            "Show / Hide Live Captions" if en else "显示 / 隐藏实时字幕",
+            "captions",
+            self.live_subtitles.reopen_by_user,
+        )
+        cur_ct = bool(self.live_subtitles.click_through)
+        menu.add_item(
+            "Subtitle Click-Through" if en else "字幕鼠标穿透",
+            "cursor",
+            lambda: self._on_click_through_toggled(not cur_ct),
+            checked=cur_ct,
+        )
+
+        menu.add_separator()
+        menu.add_item(tr("ball_menu_history"), "history", lambda: self.on_history_requested())
+        menu.add_item(tr("ball_menu_settings"), "settings", self.on_settings_requested)
+        menu.add_item("About & System Tools" if en else "关于与系统工具", "tools", self.on_about_tools_requested)
+        lang_clean = tr("menu_switch_lang").replace("🌐", "").strip()
+        menu.add_item(lang_clean, "globe", lambda: set_language("en" if get_language() == "zh" else "zh"))
+
+        llm_running = False
+        try:
+            from meeting_copilot.agent_bridge.antigravity_bridge import is_local_llama_running
+            llm_running = bool(is_local_llama_running())
+        except Exception:
+            llm_running = False
+        menu.add_item(
+            "Release LLM Memory" if en else "释放大模型内存",
+            "memory",
+            self._on_manual_unload_llm,
+            enabled=llm_running,
+        )
+
+        menu.add_separator()
+        menu.add_item(tr("tray_quit"), "quit", self.request_quit, variant="danger")
+
+        self._active_tray_menu = menu
+        menu.popup_at(QCursor.pos(), anchor_above=True)
 
     def _on_language_changed(self, lang: str):
         self.settings["language"] = lang
@@ -269,6 +280,9 @@ class MeetingCopilotApp:
         self.floating_ball.update()
 
     def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Context:
+            self._show_tray_context_menu()
+            return
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.floating_ball.relocate_to_default_position()
             if self.floating_ball.state in ("recording", "paused"):
@@ -1458,28 +1472,31 @@ class MeetingCopilotApp:
 
     def request_quit(self):
         """Interactive quit guard: prevents accidental data loss during recording or finalizing."""
+        from meeting_copilot.ui.popup_menu import show_flagship_alert
+
         en = is_english()
         st = self.floating_ball.state
         if st in ("recording", "paused"):
-            box = QMessageBox(self.floating_ball)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Recording in Progress" if en else "正在录制会议")
-            box.setText(
-                "A meeting is currently being recorded. Save and finalize before quitting?"
-                if en else
-                "当前正在录制会议，直接退出将中断录制。建议先停止并保存会议后再退出。"
+            choice = show_flagship_alert(
+                title="Recording in Progress" if en else "正在录制会议",
+                message=(
+                    "A meeting is currently being recorded. Save and finalize before quitting?"
+                    if en else
+                    "当前正在录制会议，直接退出将中断录制。建议先停止并保存会议后再退出。"
+                ),
+                buttons=[
+                    ("cancel", "Cancel" if en else "取消", "secondary"),
+                    ("force", "Quit Without Saving" if en else "直接强制退出", "danger"),
+                    ("save", "Stop, Save & Quit" if en else "停止并保存后退出", "primary"),
+                ],
+                tone="warning",
+                parent=self.floating_ball,
             )
-            btn_save = box.addButton("Stop, Save & Quit" if en else "停止并保存后退出", QMessageBox.ButtonRole.AcceptRole)
-            btn_force = box.addButton("Quit Without Saving" if en else "直接强制退出", QMessageBox.ButtonRole.DestructiveRole)
-            box.addButton("Cancel" if en else "取消", QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(btn_save)
-            box.exec()
-            clicked = box.clickedButton()
-            if clicked == btn_save:
+            if choice == "save":
                 self._quit_after_finalize = True
                 self.on_stop_requested()
                 return
-            elif clicked == btn_force:
+            elif choice == "force":
                 self._force_quit_requested = True
                 app = QApplication.instance()
                 if app is not None:
@@ -1488,19 +1505,21 @@ class MeetingCopilotApp:
             return
 
         if st == "finalizing" or (self._finalize_thread is not None and self._finalize_thread.is_alive()):
-            box = QMessageBox(self.floating_ball)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle("Finalizing Meeting" if en else "正在生成会议纪要")
-            box.setText(
-                "Meeting minutes and video packaging are still running. Quitting now may leave them incomplete."
-                if en else
-                "正在整理会议纪要与合成录像，现在退出会中断保存。是否继续等待完成？"
+            choice = show_flagship_alert(
+                title="Finalizing Meeting" if en else "正在生成会议纪要",
+                message=(
+                    "Meeting minutes and video packaging are still running. Quitting now may leave them incomplete."
+                    if en else
+                    "正在整理会议纪要与合成录像，现在退出会中断保存。是否继续等待完成？"
+                ),
+                buttons=[
+                    ("force", "Force Quit" if en else "仍要强制退出", "danger"),
+                    ("wait", "Keep Waiting" if en else "继续等待完成", "primary"),
+                ],
+                tone="warning",
+                parent=self.floating_ball,
             )
-            btn_wait = box.addButton("Keep Waiting" if en else "继续等待完成", QMessageBox.ButtonRole.RejectRole)
-            btn_force = box.addButton("Force Quit" if en else "仍要强制退出", QMessageBox.ButtonRole.DestructiveRole)
-            box.setDefaultButton(btn_wait)
-            box.exec()
-            if box.clickedButton() == btn_force:
+            if choice == "force":
                 self._force_quit_requested = True
                 app = QApplication.instance()
                 if app is not None:
@@ -1541,19 +1560,24 @@ class MeetingCopilotApp:
                 pass
             return
 
+        from meeting_copilot.ui.popup_menu import show_flagship_alert
+
         en = is_english()
-        res = QMessageBox.question(
-            self.floating_ball,
-            "Recover Interrupted Recording" if en else "发现未正常保存的会议录音",
-            (
+        res = show_flagship_alert(
+            title="Recover Interrupted Recording" if en else "发现未正常保存的会议录音",
+            message=(
                 f"Detected an interrupted meeting ({sid}) with recorded audio.\nRecover and generate transcript & minutes now?"
                 if en else
                 f"检测到上次异常退出的会议录音（{sid}），磁盘音频完整。\n是否立即恢复转写并补全到历史记录？"
             ),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
+            buttons=[
+                ("no", "Discard" if en else "忽略", "secondary"),
+                ("yes", "Recover Now" if en else "立即恢复", "primary"),
+            ],
+            tone="info",
+            parent=self.floating_ball,
         )
-        if res == QMessageBox.StandardButton.Yes:
+        if res == "yes":
             self._recover_crashed_session(sid, sdir)
         else:
             try:
