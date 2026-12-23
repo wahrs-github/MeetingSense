@@ -602,67 +602,252 @@ class DesktopFloatingBall(QWidget):
         self._snap_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._snap_anim.start()
 
+    @staticmethod
+    def _make_menu_icon(kind: str, color_hex: str = "#475569"):
+        from PySide6.QtGui import QIcon, QPixmap
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        col = QColor(color_hex)
+        pen = QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        if kind == "record":
+            p.setPen(QPen(QColor(_LC.accent), 2.2))
+            p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(_LC.accent))
+            p.drawEllipse(QRectF(11.5, 11.5, 9.0, 9.0))
+        elif kind == "stop":
+            p.setPen(QPen(QColor(G.rec), 2.2))
+            p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(G.rec))
+            p.drawRoundedRect(QRectF(12.0, 12.0, 8.0, 8.0), 1.8, 1.8)
+        elif kind == "captions":
+            p.drawRoundedRect(QRectF(5.0, 8.5, 22.0, 15.0), 3.0, 3.0)
+            p.drawLine(QPointF(9.5, 14.0), QPointF(22.5, 14.0))
+            p.drawLine(QPointF(9.5, 18.5), QPointF(18.0, 18.5))
+        elif kind == "camera":
+            p.drawRoundedRect(QRectF(5.0, 9.5, 14.5, 13.0), 3.0, 3.0)
+            tri = QPainterPath()
+            tri.moveTo(20.5, 13.5)
+            tri.lineTo(27.0, 10.0)
+            tri.lineTo(27.0, 22.0)
+            tri.lineTo(20.5, 18.5)
+            tri.closeSubpath()
+            p.drawPath(tri)
+        elif kind == "star":
+            star = QPainterPath()
+            for k in range(10):
+                ang = math.radians(-90 + k * 36)
+                rr = 10.5 if k % 2 == 0 else 4.6
+                pt = QPointF(16.0 + rr * math.cos(ang), 16.0 + rr * math.sin(ang))
+                if k == 0:
+                    star.moveTo(pt)
+                else:
+                    star.lineTo(pt)
+            star.closeSubpath()
+            p.drawPath(star)
+        elif kind == "history":
+            p.drawRoundedRect(QRectF(7.0, 5.5, 18.0, 21.0), 3.0, 3.0)
+            p.drawLine(QPointF(11.0, 11.5), QPointF(21.0, 11.5))
+            p.drawLine(QPointF(11.0, 16.0), QPointF(21.0, 16.0))
+            p.drawLine(QPointF(11.0, 20.5), QPointF(17.0, 20.5))
+        elif kind == "settings":
+            p.drawLine(QPointF(6.0, 10.5), QPointF(26.0, 10.5))
+            p.drawLine(QPointF(6.0, 21.5), QPointF(26.0, 21.5))
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawEllipse(QRectF(10.0, 7.0, 7.0, 7.0))
+            p.drawEllipse(QRectF(16.0, 18.0, 7.0, 7.0))
+        elif kind == "tools":
+            p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
+            p.drawLine(QPointF(16.0, 14.5), QPointF(16.0, 21.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawEllipse(QRectF(14.6, 10.0, 2.8, 2.8))
+        elif kind == "globe":
+            p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
+            p.drawEllipse(QRectF(11.0, 6.0, 10.0, 20.0))
+            p.drawLine(QPointF(6.5, 16.0), QPointF(25.5, 16.0))
+        elif kind == "quit":
+            p.drawArc(QRectF(7.0, 8.0, 18.0, 18.0), 130 * 16, 280 * 16)
+            p.drawLine(QPointF(16.0, 5.5), QPointF(16.0, 15.0))
+
+        p.end()
+        pm.setDevicePixelRatio(2.0)
+        return QIcon(pm)
+
     def _show_context_menu(self, pos: QPoint):
-        menu = QMenu(self)
-        remove_win11_border(menu)
-        menu.setStyleSheet(
-            f"QMenu{{background-color:{_LC.bg_surface}; border:1px solid {_LC.line_strong}; border-radius:{R.md}px; padding:6px;}}"
-            f"QMenu::item{{padding:8px 22px 8px 14px; font-family:{FONT_UI}; font-size:{T.caption.size}px;"
-            f" color:{_LC.ink_primary}; border-radius:{R.xs}px; margin:1px 4px;}}"
-            f"QMenu::item:selected{{background-color:{_LC.accent_tint}; color:{_LC.accent};}}"
-            f"QMenu::item:disabled{{color:{_LC.ink_disabled};}}"
-            f"QMenu::separator{{height:1px; background:{_LC.line_subtle}; margin:4px 8px;}}"
-        )
+        from PySide6.QtCore import QSize
+        from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QVBoxLayout
 
-        if self.state == "idle":
-            act_start = menu.addAction(tr("ball_menu_start"))
-            act_start.triggered.connect(self.start_requested.emit)
-        elif self.state in ("recording", "paused"):
-            if is_english():
-                sub_label = "Hide Live Captions" if self.subtitles_visible else "Show Live Captions"
-                cam_label = "Toggle Camera Window"
-                stop_label = "Stop & Generate Summary"
-            else:
-                sub_label = "隐藏实时字幕框" if self.subtitles_visible else "打开实时字幕框"
-                cam_label = "显示/隐藏摄像头悬浮窗"
-                stop_label = "停止录制并生成纪要"
-            act_sub = menu.addAction(sub_label)
-            act_sub.triggered.connect(self.subtitle_toggled.emit)
+        en = is_english()
 
-            act_cam = menu.addAction(cam_label)
-            act_cam.triggered.connect(self.camera_toggled.emit)
+        class _OrbPopupMenu(QWidget):
+            """Flagship frameless translucent floating menu with zero sharp Win11 corners."""
 
-            act_bm = menu.addAction("★ Mark Highlight (Ctrl+Alt+M)" if is_english() else "★ 标记重点 (Ctrl+Alt+M)")
-            act_bm.triggered.connect(lambda: (self.flash_bookmark_saved(), self.bookmark_requested.emit()))
+            def __init__(self, parent_orb: "DesktopFloatingBall"):
+                super().__init__(None)
+                self.setWindowFlags(
+                    Qt.WindowType.Popup
+                    | Qt.WindowType.FramelessWindowHint
+                    | Qt.WindowType.NoDropShadowWindowHint
+                    | Qt.WindowType.WindowStaysOnTopHint
+                )
+                self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+                self._orb = parent_orb
 
-            menu.addSeparator()
+                outer = QVBoxLayout(self)
+                outer.setContentsMargins(10, 10, 10, 12)
+                outer.setSpacing(0)
 
-            act_stop = menu.addAction(stop_label)
-            act_stop.triggered.connect(self.stop_requested.emit)
-        else:
-            act_fin = menu.addAction("Generating summary..." if is_english() else "正在整理纪要...")
-            act_fin.setEnabled(False)
+                card = QFrame(self)
+                card.setObjectName("orb_menu_card")
+                card.setMinimumWidth(224)
+                card.setStyleSheet(
+                    f"QFrame#orb_menu_card{{background:#FFFFFF; border:1px solid {_LC.line_strong}; border-radius:12px;}}"
+                )
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(6, 8, 6, 6)
+                cl.setSpacing(2)
 
-        menu.addSeparator()
+                # Compact Brand + Status Header
+                hdr = QHBoxLayout()
+                hdr.setContentsMargins(8, 2, 8, 6)
+                hdr.setSpacing(8)
+                brand = QLabel("MeetingSense")
+                brand.setStyleSheet(
+                    f"color:{_LC.ink_primary}; font-family:{FONT_UI}; font-size:12px; font-weight:700; background:transparent;"
+                )
+                hdr.addWidget(brand)
+                hdr.addStretch()
 
-        act_history = menu.addAction(tr("ball_menu_history"))
-        act_history.triggered.connect(self.history_requested.emit)
+                if parent_orb.state == "recording":
+                    m_s = int(parent_orb.elapsed_sec // 60)
+                    s_s = int(parent_orb.elapsed_sec % 60)
+                    st_txt = f"● {m_s:02d}:{s_s:02d}"
+                    st_fg, st_bg = G.rec, _LC.rec_tint
+                elif parent_orb.state == "paused":
+                    st_txt = "Paused" if en else "已暂停"
+                    st_fg, st_bg = G.warning, _LC.warning_tint
+                elif parent_orb.state == "finalizing":
+                    st_txt = "Summarizing" if en else "整理中"
+                    st_fg, st_bg = _LC.accent, _LC.accent_tint
+                else:
+                    st_txt = "Ready" if en else "已就绪"
+                    st_fg, st_bg = G.success, _LC.success_tint
+                st_pill = QLabel(st_txt)
+                st_pill.setStyleSheet(
+                    f"background:{st_bg}; color:{st_fg}; border-radius:8px; padding:1px 7px;"
+                    f" font-family:{FONT_UI}; font-size:10.5px; font-weight:600;"
+                )
+                hdr.addWidget(st_pill)
+                cl.addLayout(hdr)
 
-        act_settings = menu.addAction(tr("ball_menu_settings"))
-        act_settings.triggered.connect(self.settings_requested.emit)
+                def _add_sep():
+                    sep = QFrame(card)
+                    sep.setFixedHeight(1)
+                    sep.setStyleSheet(f"background:{_LC.line_subtle}; border:none; margin:3px 6px;")
+                    cl.addWidget(sep)
 
-        act_about = menu.addAction("About & Tools" if is_english() else "关于与系统工具")
-        act_about.triggered.connect(self.about_tools_requested.emit)
+                def _add_item(label: str, icon_kind: str, callback=None, variant: str = "normal", enabled: bool = True):
+                    btn = QPushButton(label, card)
+                    btn.setFixedHeight(34)
+                    btn.setEnabled(enabled)
+                    btn.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+                    icon_col = _LC.accent if variant == "primary" else (G.rec if variant == "danger" else "#475569")
+                    btn.setIcon(DesktopFloatingBall._make_menu_icon(icon_kind, icon_col))
+                    btn.setIconSize(QSize(15, 15))
+                    if variant == "danger":
+                        css = (
+                            f"QPushButton{{background:transparent; color:{G.rec}; border:none; border-radius:7px;"
+                            f" text-align:left; padding:0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
+                            f"QPushButton:hover{{background:{_LC.rec_tint}; color:{G.rec};}}"
+                        )
+                    elif variant == "primary":
+                        css = (
+                            f"QPushButton{{background:transparent; color:{_LC.accent}; border:none; border-radius:7px;"
+                            f" text-align:left; padding:0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;}}"
+                            f"QPushButton:hover{{background:{_LC.accent_tint}; color:{_LC.accent_hover};}}"
+                        )
+                    else:
+                        css = (
+                            f"QPushButton{{background:transparent; color:{_LC.ink_primary}; border:none; border-radius:7px;"
+                            f" text-align:left; padding:0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
+                            f"QPushButton:hover{{background:{_LC.bg_sunken}; color:{_LC.ink_primary};}}"
+                            f"QPushButton:disabled{{color:{_LC.ink_disabled};}}"
+                        )
+                    btn.setStyleSheet(css)
+                    if callback is not None:
+                        def _run():
+                            self.close()
+                            QTimer.singleShot(0, callback)
+                        btn.clicked.connect(_run)
+                    cl.addWidget(btn)
 
-        act_lang = menu.addAction(tr("menu_switch_lang"))
-        act_lang.triggered.connect(lambda: set_language("en" if get_language() == "zh" else "zh"))
+                _add_sep()
 
-        menu.addSeparator()
+                if parent_orb.state == "idle":
+                    _add_item(tr("ball_menu_start"), "record", parent_orb.start_requested.emit, variant="primary")
+                elif parent_orb.state in ("recording", "paused"):
+                    sub_label = (
+                        ("Hide Live Captions" if parent_orb.subtitles_visible else "Show Live Captions")
+                        if en else
+                        ("隐藏实时字幕框" if parent_orb.subtitles_visible else "打开实时字幕框")
+                    )
+                    cam_label = "Toggle Camera Window" if en else "显示/隐藏摄像头悬浮窗"
+                    bm_label = "Mark Highlight (Ctrl+Alt+M)" if en else "标记重点 (Ctrl+Alt+M)"
+                    stop_label = "Stop & Generate Summary" if en else "停止录制并生成纪要"
+                    _add_item(sub_label, "captions", parent_orb.subtitle_toggled.emit)
+                    _add_item(cam_label, "camera", parent_orb.camera_toggled.emit)
+                    _add_item(bm_label, "star", lambda: (parent_orb.flash_bookmark_saved(), parent_orb.bookmark_requested.emit()))
+                    _add_sep()
+                    _add_item(stop_label, "stop", parent_orb.stop_requested.emit, variant="danger")
+                else:
+                    _add_item("Generating summary..." if en else "正在整理纪要...", "tools", enabled=False)
 
-        act_quit = menu.addAction(tr("ball_menu_quit"))
-        act_quit.triggered.connect(self.quit_requested.emit)
+                _add_sep()
+                _add_item(tr("ball_menu_history"), "history", parent_orb.history_requested.emit)
+                _add_item(tr("ball_menu_settings"), "settings", parent_orb.settings_requested.emit)
+                _add_item("About & System Tools" if en else "设置与系统工具", "tools", parent_orb.about_tools_requested.emit)
+                lang_clean = tr("menu_switch_lang").replace("🌐", "").strip()
+                _add_item(lang_clean, "globe", lambda: set_language("en" if get_language() == "zh" else "zh"))
 
-        menu.exec(pos)
+                _add_sep()
+                _add_item(tr("ball_menu_quit"), "quit", parent_orb.quit_requested.emit, variant="danger")
+
+                outer.addWidget(card)
+                self.adjustSize()
+
+            def showEvent(self, ev):
+                super().showEvent(ev)
+                remove_win11_border(self)
+
+            def paintEvent(self, ev):
+                p = QPainter(self)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                # Soft cool ambient drop shadow (zero sharp Win11 corners)
+                card_r = QRectF(10.0, 10.0, self.width() - 20.0, self.height() - 22.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                for inset, dy, alpha in [(8, 4, 5), (5, 3, 9), (3, 2, 13), (1, 1, 16)]:
+                    sh = card_r.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
+                    p.setBrush(QColor(15, 23, 42, alpha))
+                    p.drawRoundedRect(sh, 12.0 + inset * 0.5, 12.0 + inset * 0.5)
+
+        popup = _OrbPopupMenu(self)
+        self._active_context_menu = popup
+
+        # Smart screen-bounds placement so menu never clips off right/bottom edges
+        scr = self._current_screen()
+        geom = scr.availableGeometry() if scr else QRect(0, 0, 1920, 1080)
+        mx = min(max(geom.x() + 6, pos.x() - 10), geom.x() + geom.width() - popup.width() - 6)
+        my = min(max(geom.y() + 6, pos.y() - 10), geom.y() + geom.height() - popup.height() - 6)
+        popup.move(mx, my)
+        popup.show()
+        popup.raise_()
 
     def closeEvent(self, event):
         if not self._allow_close and self.state != "idle":
