@@ -148,12 +148,15 @@ def _rounded_pixmap(
     p.setClipPath(path)
 
     if not src.isNull():
+        # Normalize incoming DPR to 1.0 so HiDPI QPixmaps (e.g. from _initial_avatar) never shrink to 1/4 size
+        src_norm = QPixmap(src)
+        src_norm.setDevicePixelRatio(1.0)
         mode = (
             Qt.AspectRatioMode.KeepAspectRatioByExpanding
             if crop
             else Qt.AspectRatioMode.KeepAspectRatio
         )
-        scaled = src.scaled(tw, th, mode, Qt.TransformationMode.SmoothTransformation)
+        scaled = src_norm.scaled(tw, th, mode, Qt.TransformationMode.SmoothTransformation)
         if not crop:
             p.fillRect(QRectF(0, 0, tw, th), QColor("#181715"))
         p.drawPixmap((tw - scaled.width()) // 2, (th - scaled.height()) // 2, scaled)
@@ -697,8 +700,18 @@ class WinConfirmDialog(QDialog):
         body.setSpacing(16)
         body.setContentsMargins(8, 0, 8, 2)
 
-        icon_lbl = _AppleIllustration("sparkle" if not danger else "mic", size=48)
-        body.addWidget(icon_lbl)
+        if danger:
+            # Crisp rose warning exclamation badge for destructive confirmations (never a microphone!)
+            icon_lbl = QLabel("!")
+            icon_lbl.setFixedSize(46, 46)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_lbl.setStyleSheet(
+                f"background:{C.rec_tint}; color:{C.rec}; border:1px solid #FECDD3; border-radius:23px;"
+                f" font-family:{FONT}; font-size:22px; font-weight:700;"
+            )
+        else:
+            icon_lbl = _AppleIllustration("sparkle", size=48)
+        body.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
         txt_col.setSpacing(6)
@@ -708,13 +721,14 @@ class WinConfirmDialog(QDialog):
         txt_col.addWidget(self.lbl_msg)
 
         if show_disk_option:
+            _chk_p = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
             self.chk_delete_disk = QCheckBox("同时彻底删除磁盘原始文件（释放空间）")
             self.chk_delete_disk.setStyleSheet(
                 f"QCheckBox{{font-family:{FONT_UI}; font-size:12px; color:{C.ink_secondary}; spacing:8px; margin-top:4px;}}"
                 f"QCheckBox:hover{{color:{C.rec};}}"
                 f"QCheckBox::indicator{{width:16px; height:16px; border:1.5px solid {C.line_strong}; border-radius:4px; background:{C.bg_surface};}}"
                 f"QCheckBox::indicator:hover{{border-color:{C.rec};}}"
-                f"QCheckBox::indicator:checked{{background:{C.rec}; border-color:{C.rec}; image:none;}}"
+                f"QCheckBox::indicator:checked{{background:{C.rec}; border-color:{C.rec}; image:url('{_chk_p}');}}"
             )
             self.chk_delete_disk.toggled.connect(self._on_disk_option_toggled)
             txt_col.addWidget(self.chk_delete_disk)
@@ -865,14 +879,15 @@ class WinRenameSpeakerDialog(QDialog):
         self.edit.returnPressed.connect(self.accept)
         lay.addWidget(self.edit)
 
-        # Checkbox: Remember into speaker library
+        # Checkbox: Remember into speaker library (with crisp white checkmark)
         from PySide6.QtWidgets import QCheckBox
+        _chk_p2 = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
         self.cb_enroll = QCheckBox("存入团队发言人库，下次会议自动识别姓名与相片")
         self.cb_enroll.setChecked(True)
         self.cb_enroll.setStyleSheet(
             f"QCheckBox{{color:{C_TEXT}; font-family:{FONT}; font-size:12px; font-weight:500; spacing:8px;}}"
             f"QCheckBox::indicator{{width:16px; height:16px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};}}"
-            f"QCheckBox::indicator:checked{{background:{C_BLUE}; border-color:{C_BLUE}; image:none;}}"
+            f"QCheckBox::indicator:checked{{background:{C_BLUE}; border-color:{C_BLUE}; image:url('{_chk_p2}');}}"
         )
         lay.addWidget(self.cb_enroll)
 
@@ -2906,13 +2921,24 @@ class HistoryDialog(QDialog):
 
         foot = QHBoxLayout()
         foot.setContentsMargins(2, 4, 2, 0)
+        foot.setSpacing(6)
         self.lbl_count = _label("", 11, C_SUB)
         foot.addWidget(self.lbl_count)
         foot.addStretch()
+        self.btn_sys_tools = QPushButton("Settings" if is_english() else "设置")
+        self.btn_sys_tools.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sys_tools.setToolTip("Settings, Offline Mode, Storage Cleanup & Logs" if is_english() else "设置、纯离线模式、空间清理与诊断日志")
+        self.btn_sys_tools.setStyleSheet(
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:11px; padding:2px 6px; border-radius:4px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; color:{C.accent};}}"
+        )
+        self.btn_sys_tools.clicked.connect(self._open_about_and_tools)
+        foot.addWidget(self.btn_sys_tools)
+
         self.btn_clear = QPushButton(tr("hist_clear_all"))
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setStyleSheet(
-            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:11px; padding:2px 6px;}}"
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:11px; padding:2px 6px; border-radius:4px;}}"
             f"QPushButton:hover{{color:{C.rec};}}"
         )
         self.btn_clear.clicked.connect(self._clear_history)
@@ -5755,6 +5781,9 @@ class HistoryDialog(QDialog):
         self.btn_nav_speakers.setText(tr("hist_nav_speakers"))
         self.search_input.setPlaceholderText(tr("hist_search_ph"))
         self.btn_clear.setText(tr("hist_clear_all"))
+        if hasattr(self, "btn_sys_tools"):
+            self.btn_sys_tools.setText("Settings" if is_english() else "设置")
+            self.btn_sys_tools.setToolTip("Settings, Offline Mode, Storage Cleanup & Logs" if is_english() else "设置、纯离线模式、空间清理与诊断日志")
         self.btn_lang_switch.setText(tr("lang_toggle_btn"))
         self.btn_lang_switch.setToolTip(tr("lang_toggle_tip"))
         self.btn_export.setText(tr("hist_export").replace("▾", "").replace("⌄", "").replace(" v", "").strip())
@@ -5961,6 +5990,13 @@ class HistoryDialog(QDialog):
                 card = self._create_speaker_library_card(spk, sm)
                 self.global_speakers_layout.addWidget(card)
             self.global_speakers_layout.addStretch()
+
+    def _open_about_and_tools(self):
+        try:
+            from meeting_copilot.ui.oem_dialogs import AboutAndToolsDialog
+            AboutAndToolsDialog(self).exec()
+        except Exception as e:
+            self._show_toast(f"打开设置失败: {e}")
 
     def _prompt_record_speaker_mic(self):
         from meeting_copilot.ui.oem_dialogs import MicVoiceprintEnrollDialog

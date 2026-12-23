@@ -53,7 +53,7 @@ from meeting_copilot.config import (
     save_settings,
 )
 from meeting_copilot.i18n import get_language, is_english, set_language
-from meeting_copilot.ui.design_tokens import C, FONT_UI, R
+from meeting_copilot.ui.design_tokens import C, FONT_UI, R, qss
 
 APP_VERSION = "1.0.0-OEM"
 _RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -268,62 +268,139 @@ def export_diagnostic_logs_zip(output_zip: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Shared Frameless Rounded Dialog Base (matches Architectural Gallery Light)
+# ---------------------------------------------------------------------------
+def _oem_chk_css() -> str:
+    chk_p = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
+    return (
+        f"QCheckBox{{color:{C.ink_primary}; font-family:{FONT_UI}; font-size:13px; spacing:9px; background:transparent;}}"
+        f"QCheckBox::indicator{{width:16px; height:16px; border-radius:4px; border:1px solid {C.line_strong}; background:{C.bg_surface};}}"
+        f"QCheckBox::indicator:hover{{border-color:{C.accent};}}"
+        f"QCheckBox::indicator:checked{{background:{C.accent}; border-color:{C.accent}; image:url('{chk_p}');}}"
+    )
+
+
+class _FramelessOEMDialog(QDialog):
+    """Unified frameless rounded modal shell matching StartRecordingDialog & HistoryDialog."""
+
+    def __init__(self, parent=None, w: int = 520, h: int = 440):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(w, h)
+        self._drag_pos = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        try:
+            from meeting_copilot.ui.win_effects import remove_win11_border
+            remove_win11_border(self)
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 54:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.MouseButton.LeftButton and self._drag_pos is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QPainter, QPen
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        p.setBrush(QColor(C.bg_surface))
+        p.setPen(QPen(QColor(C.line_strong), 1.0))
+        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+
+
+# ---------------------------------------------------------------------------
 # 4. 3-Step First-Run Onboarding Wizard (OOBE)
 # ---------------------------------------------------------------------------
-class OnboardingDialog(QDialog):
+class OnboardingDialog(_FramelessOEMDialog):
     """3-step first-run onboarding wizard: Hardware Check -> Privacy & Startup -> Shortcuts Ready."""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        super().__init__(parent, w=540, h=416)
+        from meeting_copilot.ui.win_controls import WinCaptionButton
         self.settings = load_settings()
         en = is_english()
         self.setWindowTitle("Welcome to MeetingSense" if en else "欢迎使用 MeetingSense 智能会议助手")
-        self.setFixedSize(540, 400)
-        self.setStyleSheet(f"QDialog{{background:{C.bg_canvas}; color:{C.ink_primary}; font-family:{FONT_UI};}}")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setContentsMargins(28, 22, 24, 24)
         lay.setSpacing(14)
 
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
         self.lbl_step = QLabel()
-        self.lbl_step.setStyleSheet(f"color:{C.accent}; font-size:12px; font-weight:700;")
-        lay.addWidget(self.lbl_step)
+        self.lbl_step.setStyleSheet(
+            f"background:{C.accent_tint}; color:{C.accent}; border-radius:10px; padding:3px 10px;"
+            f" font-family:{FONT_UI}; font-size:11.5px; font-weight:600;"
+        )
+        top_bar.addWidget(self.lbl_step)
+        top_bar.addStretch()
+        btn_x = WinCaptionButton("close", "Close" if en else "关闭", parent=self)
+        btn_x.clicked.connect(self.reject)
+        top_bar.addWidget(btn_x)
+        lay.addLayout(top_bar)
 
         self.stack = QStackedWidget()
+        self.stack.setStyleSheet("QStackedWidget{background:transparent;}")
         lay.addWidget(self.stack, 1)
 
-        # Page 0: Hardware & Privacy check
+        # Page 0: Hardware & Privacy check (single clean surface, zero nested double cards)
         p0 = QWidget()
         p0l = QVBoxLayout(p0)
+        p0l.setContentsMargins(0, 4, 0, 0)
         p0l.setSpacing(10)
         t0 = QLabel("100% Local AI Meeting Assistant" if en else "100% 纯本地离线 AI 会议助手")
-        t0.setStyleSheet(f"font-size:18px; font-weight:700; color:{C.ink_primary};")
+        t0.setStyleSheet(f"font-family:{FONT_UI}; font-size:19px; font-weight:700; color:{C.ink_primary}; background:transparent;")
         p0l.addWidget(t0)
         d0 = QLabel(
-            "All voice transcription, speaker recognition, whiteboard OCR, and AI summaries run locally on your PC — zero cloud uploads."
+            "Voice transcription, speaker identification, whiteboard OCR, and AI summaries all run locally on your PC with zero cloud uploads."
             if en else
             "语音转写、发言人识别、白板 PPT 提取与 AI 纪要全部在您的本机运行，不上传任何会议内容到公网。"
         )
         d0.setWordWrap(True)
-        d0.setStyleSheet(f"color:{C.ink_secondary}; font-size:13px;")
+        d0.setStyleSheet(f"font-family:{FONT_UI}; color:{C.ink_secondary}; font-size:13px; line-height:150%; background:transparent;")
         p0l.addWidget(d0)
+        p0l.addSpacing(4)
 
         diag = collect_system_diagnostics()
-        npu_txt = ("Intel AI Boost NPU Ready" if diag.get("npu_available") else "CPU Vision Fallback Ready") if en else (
-            "Intel AI Boost NPU 视觉加速就绪" if diag.get("npu_available") else "CPU 视觉引擎就绪"
+        npu_txt = ("Intel AI Boost NPU Vision Ready" if diag.get("npu_available") else "Local CPU Vision Engine Ready") if en else (
+            "Intel AI Boost NPU 视觉加速已就绪" if diag.get("npu_available") else "本地视觉引擎已就绪"
         )
         card = QFrame()
-        card.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px; padding:12px;}}")
+        card.setObjectName("oobe_card")
+        card.setStyleSheet(f"QFrame#oobe_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}")
         cl = QVBoxLayout(card)
-        cl.setSpacing(6)
+        cl.setContentsMargins(18, 14, 18, 14)
+        cl.setSpacing(10)
         for line in (
-            f"✓ {npu_txt}",
-            f"✓ {'Pure Offline Privacy Mode Enabled' if en else '默认开启纯本地离线隐私保护（零公网外发）'}",
-            f"✓ {'LGPL H.264 Video & PySide6 Commercial Stack' if en else '商用合规底座（PySide6 + LGPL H.264 编码）'}",
+            npu_txt,
+            "Pure Offline Privacy Mode Enabled (Zero Cloud Uploads)" if en else "默认开启纯本地离线隐私保护（会议内容绝不外发）",
+            "On-Device Voiceprint & Face Matching with Local LLM Summaries" if en else "端侧声纹与人脸联合识别，会后自动生成结构化纪要",
         ):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            chk_ic = QLabel("✓")
+            chk_ic.setStyleSheet(f"color:{C.accent}; font-weight:700; font-size:13px; background:transparent;")
+            chk_ic.setFixedWidth(16)
+            row.addWidget(chk_ic)
             lbl = QLabel(line)
-            lbl.setStyleSheet(f"color:{C.ink_primary}; font-size:12.5px; font-weight:500;")
-            cl.addWidget(lbl)
+            lbl.setStyleSheet(f"font-family:{FONT_UI}; color:{C.ink_primary}; font-size:13px; font-weight:500; background:transparent;")
+            row.addWidget(lbl, 1)
+            cl.addLayout(row)
         p0l.addWidget(card)
         p0l.addStretch()
         self.stack.addWidget(p0)
@@ -331,73 +408,106 @@ class OnboardingDialog(QDialog):
         # Page 1: Quick Preferences
         p1 = QWidget()
         p1l = QVBoxLayout(p1)
+        p1l.setContentsMargins(0, 4, 0, 0)
         p1l.setSpacing(12)
         t1 = QLabel("Quick Preferences" if en else "常用偏好设置")
-        t1.setStyleSheet(f"font-size:18px; font-weight:700; color:{C.ink_primary};")
+        t1.setStyleSheet(f"font-family:{FONT_UI}; font-size:19px; font-weight:700; color:{C.ink_primary}; background:transparent;")
         p1l.addWidget(t1)
 
+        pref_card = QFrame()
+        pref_card.setObjectName("pref_card")
+        pref_card.setStyleSheet(f"QFrame#pref_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}")
+        pfl = QVBoxLayout(pref_card)
+        pfl.setContentsMargins(18, 16, 18, 16)
+        pfl.setSpacing(12)
+
+        _ccss = _oem_chk_css()
         self.cb_offline = QCheckBox(
             "Strict Offline Mode (block all external web translation APIs)"
             if en else
-            "开启纯本地离线模式（严禁向第三方公网翻译发送会议文本）"
+            "开启纯本地离线模式（严禁向公网翻译发送会议文本）"
         )
+        self.cb_offline.setStyleSheet(_ccss)
         self.cb_offline.setChecked(bool(self.settings.get("offline_only_mode", True)))
-        p1l.addWidget(self.cb_offline)
+        pfl.addWidget(self.cb_offline)
 
         self.cb_autostart = QCheckBox(
-            "Launch MeetingSense automatically when Windows starts"
+            "Launch automatically with Windows (silent tray, zero camera usage)"
             if en else
-            "开机自动启动 MeetingSense（静默驻留托盘，绝不提前占用摄像头）"
+            "开机自动启动（静默驻留托盘，绝不提前占用摄像头）"
         )
+        self.cb_autostart.setStyleSheet(_ccss)
         self.cb_autostart.setChecked(bool(self.settings.get("auto_start", False) or is_autostart_enabled()))
-        p1l.addWidget(self.cb_autostart)
+        pfl.addWidget(self.cb_autostart)
 
         self.cb_sys_audio = QCheckBox(
             "Capture System Audio by default (for Teams / Zoom / Tencent Meeting)"
             if en else
-            "默认同时采集电脑系统声音（线上开腾讯会议 / Teams 也能清晰转写）"
+            "默认采集电脑系统声音（线上开腾讯会议 / Teams 同样清晰转写）"
         )
+        self.cb_sys_audio.setStyleSheet(_ccss)
         self.cb_sys_audio.setChecked(bool(self.settings.get("enable_system_audio", True)))
-        p1l.addWidget(self.cb_sys_audio)
+        pfl.addWidget(self.cb_sys_audio)
+        p1l.addWidget(pref_card)
         p1l.addStretch()
         self.stack.addWidget(p1)
 
         # Page 2: Shortcuts & Ready
         p2 = QWidget()
         p2l = QVBoxLayout(p2)
+        p2l.setContentsMargins(0, 4, 0, 0)
         p2l.setSpacing(10)
         t2 = QLabel("You're All Set!" if en else "全部就绪，随时开会！")
-        t2.setStyleSheet(f"font-size:18px; font-weight:700; color:{C.ink_primary};")
+        t2.setStyleSheet(f"font-family:{FONT_UI}; font-size:19px; font-weight:700; color:{C.ink_primary}; background:transparent;")
         p2l.addWidget(t2)
         sc_card = QFrame()
-        sc_card.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px; padding:12px;}}")
+        sc_card.setObjectName("sc_card")
+        sc_card.setStyleSheet(f"QFrame#sc_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}")
         scl = QVBoxLayout(sc_card)
-        scl.setSpacing(8)
+        scl.setContentsMargins(18, 16, 18, 16)
+        scl.setSpacing(12)
         for k, desc in (
             ("Ctrl + Alt + P", "Pause / Resume Recording" if en else "暂停 / 继续录制"),
             ("Ctrl + Alt + S", "Snap Whiteboard / Screen PPT" if en else "一键拍白板 / 抓屏幕 PPT"),
-            ("Ctrl + Alt + M", "Mark Highlight Bookmark (★)" if en else "一键标记会议重点书签 (★)"),
+            ("Ctrl + Alt + M", "Mark Highlight Bookmark" if en else "一键标记会议重点书签"),
         ):
-            r = QLabel(f"<b>{k}</b> &nbsp;—&nbsp; {desc}")
-            r.setStyleSheet(f"font-size:13px; color:{C.ink_primary};")
-            scl.addWidget(r)
+            r = QHBoxLayout()
+            r.setSpacing(12)
+            kbd = QLabel(k)
+            kbd.setStyleSheet(
+                f"background:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong};"
+                f" border-radius:5px; padding:2px 8px; font-family:Consolas,monospace; font-size:12px; font-weight:600;"
+            )
+            kbd.setFixedWidth(124)
+            kbd.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            r.addWidget(kbd)
+            dlbl = QLabel(desc)
+            dlbl.setStyleSheet(f"font-family:{FONT_UI}; font-size:13px; color:{C.ink_primary}; background:transparent;")
+            r.addWidget(dlbl, 1)
+            scl.addLayout(r)
         p2l.addWidget(sc_card)
         p2l.addStretch()
         self.stack.addWidget(p2)
 
-        # Navigation buttons
+        # Navigation footer
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        lay.addWidget(sep)
+
         nav = QHBoxLayout()
+        nav.setSpacing(10)
         self.btn_back = QPushButton("Back" if en else "上一步")
-        self.btn_back.setFixedHeight(34)
+        self.btn_back.setFixedSize(96, 36)
+        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_back.setStyleSheet(qss.button("secondary", R.sm))
         self.btn_back.clicked.connect(self._prev_step)
         nav.addWidget(self.btn_back)
         nav.addStretch()
         self.btn_next = QPushButton("Next" if en else "下一步")
-        self.btn_next.setFixedSize(120, 34)
-        self.btn_next.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:#FFFFFF; border:none; border-radius:{R.sm}px; font-weight:600;}}"
-            f"QPushButton:hover{{background:{C.accent_hover};}}"
-        )
+        self.btn_next.setFixedSize(124, 36)
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_next.setStyleSheet(qss.button("primary", R.sm))
         self.btn_next.clicked.connect(self._next_step)
         nav.addWidget(self.btn_next)
         lay.addLayout(nav)
@@ -436,63 +546,85 @@ class OnboardingDialog(QDialog):
 # ---------------------------------------------------------------------------
 # 5. About & OEM Tools Dialog
 # ---------------------------------------------------------------------------
-class AboutAndToolsDialog(QDialog):
+class AboutAndToolsDialog(_FramelessOEMDialog):
     """About MeetingSense + Auto-Start + Offline Privacy + Disk Cleanup + Export Diagnostic Logs."""
 
     def __init__(self, parent=None, on_rerun_oobe=None):
-        super().__init__(parent)
+        super().__init__(parent, w=548, h=468)
+        from meeting_copilot.ui.win_controls import WinCaptionButton
         self.settings = load_settings()
         self._on_rerun_oobe = on_rerun_oobe
         en = is_english()
-        self.setWindowTitle("About & System Tools" if en else "关于 MeetingSense 与系统工具")
-        self.setFixedSize(520, 440)
-        self.setStyleSheet(f"QDialog{{background:{C.bg_canvas}; color:{C.ink_primary}; font-family:{FONT_UI};}}")
+        self.setWindowTitle("About & System Tools" if en else "设置与系统工具")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 18, 22, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(26, 20, 22, 22)
+        lay.setSpacing(14)
 
-        hdr = QLabel(f"MeetingSense Copilot  v{APP_VERSION}")
-        hdr.setStyleSheet(f"font-size:18px; font-weight:700; color:{C.ink_primary};")
-        lay.addWidget(hdr)
+        # Header row with brand title + version pill + close button
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(10)
+        hdr = QLabel("MeetingSense Copilot")
+        hdr.setStyleSheet(f"font-family:{FONT_UI}; font-size:18px; font-weight:700; color:{C.ink_primary}; background:transparent;")
+        hdr_row.addWidget(hdr)
+        ver_pill = QLabel(f"v{APP_VERSION}")
+        ver_pill.setStyleSheet(
+            f"background:{C.bg_sunken}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
+            f" border-radius:10px; padding:2px 9px; font-family:Consolas,monospace; font-size:11.5px; font-weight:600;"
+        )
+        hdr_row.addWidget(ver_pill)
+        hdr_row.addStretch()
+        btn_x = WinCaptionButton("close", "Close" if en else "关闭", parent=self)
+        btn_x.clicked.connect(self.accept)
+        hdr_row.addWidget(btn_x)
+        lay.addLayout(hdr_row)
 
         sub = QLabel(
-            "Commercial-Ready Local AI Meeting Suite (PySide6 LGPLv3 · FFmpeg LGPL · OpenVINO NPU · sherpa-onnx)"
+            "Local Multimodal AI Meeting Suite · OpenVINO NPU · 100% On-Device Privacy"
             if en else
-            "本地化多模态智能会议软件（PySide6 LGPLv3 · FFmpeg LGPL · OpenVINO NPU · 100% 纯离线）"
+            "端侧多模态智能会议助手 · OpenVINO NPU 视觉加速 · 100% 纯本地隐私保护"
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet(f"font-size:12px; color:{C.ink_secondary};")
+        sub.setStyleSheet(f"font-family:{FONT_UI}; font-size:12.5px; color:{C.ink_secondary}; background:transparent;")
         lay.addWidget(sub)
 
-        # System Toggles Card
+        # System Toggles Card (single clean surface, crisp checkmark indicators)
         t_card = QFrame()
-        t_card.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px; padding:12px;}}")
+        t_card.setObjectName("t_card")
+        t_card.setStyleSheet(f"QFrame#t_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}")
         tl = QVBoxLayout(t_card)
-        tl.setSpacing(8)
+        tl.setContentsMargins(16, 14, 16, 14)
+        tl.setSpacing(10)
+        _ccss = _oem_chk_css()
         self.cb_autostart = QCheckBox("Start automatically with Windows" if en else "开机自动启动 MeetingSense")
+        self.cb_autostart.setStyleSheet(_ccss)
         self.cb_autostart.setChecked(is_autostart_enabled() or bool(self.settings.get("auto_start", False)))
         self.cb_autostart.toggled.connect(self._on_autostart_toggled)
         tl.addWidget(self.cb_autostart)
 
-        self.cb_offline = QCheckBox("100% Pure Offline Mode (no external web translation)" if en else "100% 纯本地离线模式（禁止公网翻译外发）")
+        self.cb_offline = QCheckBox("100% Pure Offline Mode (block external web translation)" if en else "100% 纯本地离线模式（禁止公网翻译外发）")
+        self.cb_offline.setStyleSheet(_ccss)
         self.cb_offline.setChecked(bool(self.settings.get("offline_only_mode", True)))
         self.cb_offline.toggled.connect(self._on_offline_toggled)
         tl.addWidget(self.cb_offline)
         lay.addWidget(t_card)
 
-        # Disk Cleanup Card
+        # Disk Cleanup Card (single clean surface, full word-wrap, zero text clipping)
         d_card = QFrame()
-        d_card.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px; padding:12px;}}")
+        d_card.setObjectName("d_card")
+        d_card.setStyleSheet(f"QFrame#d_card{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}")
         dl = QVBoxLayout(d_card)
-        dl.setSpacing(8)
+        dl.setContentsMargins(16, 14, 16, 14)
+        dl.setSpacing(10)
         self.lbl_disk = QLabel()
         self.lbl_disk.setWordWrap(True)
-        self.lbl_disk.setStyleSheet(f"font-size:12.5px; color:{C.ink_primary};")
+        self.lbl_disk.setStyleSheet(f"font-family:{FONT_UI}; font-size:13px; color:{C.ink_primary}; line-height:150%; background:transparent;")
         dl.addWidget(self.lbl_disk)
         d_row = QHBoxLayout()
         self.btn_cleanup = QPushButton("Clean Reclaimable Files" if en else "一键清理冗余录像与孤儿目录")
-        self.btn_cleanup.setFixedHeight(30)
+        self.btn_cleanup.setFixedHeight(34)
+        self.btn_cleanup.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cleanup.setStyleSheet(qss.button("secondary", R.sm))
         self.btn_cleanup.clicked.connect(self._run_cleanup)
         d_row.addWidget(self.btn_cleanup)
         d_row.addStretch()
@@ -500,26 +632,35 @@ class AboutAndToolsDialog(QDialog):
         lay.addWidget(d_card)
         self._refresh_storage_summary()
 
-        # Diagnostic Logs & OOBE row
-        tool_row = QHBoxLayout()
-        tool_row.setSpacing(8)
-        self.btn_logs = QPushButton("Export Diagnostic Logs (.zip)" if en else "导出诊断日志 (.zip)")
-        self.btn_logs.setFixedHeight(32)
-        self.btn_logs.clicked.connect(self._export_logs)
-        tool_row.addWidget(self.btn_logs)
-
-        self.btn_oobe = QPushButton("Run Setup Guide" if en else "重新打开新手引导")
-        self.btn_oobe.setFixedHeight(32)
-        self.btn_oobe.clicked.connect(self._open_oobe)
-        tool_row.addWidget(self.btn_oobe)
-        tool_row.addStretch()
-        lay.addLayout(tool_row)
-
         lay.addStretch()
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        lay.addWidget(sep)
+
+        # Unified bottom action bar: utility tools on left, Close on right
         close_row = QHBoxLayout()
+        close_row.setSpacing(10)
+        self.btn_logs = QPushButton("Export Logs (.zip)" if en else "导出诊断日志 (.zip)")
+        self.btn_logs.setFixedHeight(34)
+        self.btn_logs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_logs.setStyleSheet(qss.button("secondary", R.sm))
+        self.btn_logs.clicked.connect(self._export_logs)
+        close_row.addWidget(self.btn_logs)
+
+        self.btn_oobe = QPushButton("Setup Guide" if en else "新手引导")
+        self.btn_oobe.setFixedHeight(34)
+        self.btn_oobe.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_oobe.setStyleSheet(qss.button("secondary", R.sm))
+        self.btn_oobe.clicked.connect(self._open_oobe)
+        close_row.addWidget(self.btn_oobe)
+
         close_row.addStretch()
-        btn_ok = QPushButton("Close" if en else "关闭")
-        btn_ok.setFixedSize(96, 32)
+        btn_ok = QPushButton("Done" if en else "完成")
+        btn_ok.setFixedSize(92, 34)
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ok.setStyleSheet(qss.button("primary", R.sm))
         btn_ok.clicked.connect(self.accept)
         close_row.addWidget(btn_ok)
         lay.addLayout(close_row)
@@ -541,11 +682,11 @@ class AboutAndToolsDialog(QDialog):
         n_orph = len(info["orphan_dirs"])
         if en:
             self.lbl_disk.setText(
-                f"Reclaimable storage: <b>{mb:.1f} MB</b> ({n_raw} redundant raw videos, {n_orph} unindexed folders)."
+                f"Reclaimable storage: <b>{mb:.1f} MB</b> ({n_raw} redundant raw videos, {n_orph} unindexed folders)"
             )
         else:
             self.lbl_disk.setText(
-                f"可安全清理空间：<b>{mb:.1f} MB</b>（已合并冗余原始录像 {n_raw} 个，孤儿录音目录 {n_orph} 个）。"
+                f"可安全清理空间：<b>{mb:.1f} MB</b>（已合并冗余原始录像 {n_raw} 个，孤儿录音目录 {n_orph} 个）"
             )
         self.btn_cleanup.setEnabled(info["total_bytes"] > 0)
 
@@ -591,14 +732,15 @@ class AboutAndToolsDialog(QDialog):
 # ---------------------------------------------------------------------------
 # 6. Live Microphone Voiceprint Enrollment Dialog (PM #17)
 # ---------------------------------------------------------------------------
-class MicVoiceprintEnrollDialog(QDialog):
+class MicVoiceprintEnrollDialog(_FramelessOEMDialog):
     """Records a 6-second microphone sample live and enrolls the speaker's voiceprint."""
 
     _level_ready = Signal(float)
     _record_done = Signal(bool, str)  # (ok, message)
 
     def __init__(self, parent=None, duration_sec: float = 6.0):
-        super().__init__(parent)
+        super().__init__(parent, w=472, h=338)
+        from meeting_copilot.ui.win_controls import WinCaptionButton
         self.duration_sec = max(3.0, float(duration_sec))
         self.enrolled_name: Optional[str] = None
         self._recording = False
@@ -606,21 +748,32 @@ class MicVoiceprintEnrollDialog(QDialog):
         self._elapsed_ms = 0
 
         en = is_english()
-        self.setWindowTitle("Record Voiceprint via Microphone" if en else "麦克风当场直录声纹")
-        self.setFixedSize(460, 290)
-        self.setStyleSheet(f"QDialog{{background:{C.bg_canvas}; color:{C.ink_primary}; font-family:{FONT_UI};}}")
+        self.setWindowTitle("Record Voiceprint via Microphone" if en else "麦克风直录声纹")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setContentsMargins(24, 18, 20, 22)
         lay.setSpacing(12)
 
-        lbl_n = QLabel("Speaker Name:" if en else "发言人姓名：")
-        lbl_n.setStyleSheet("font-size:12.5px; font-weight:600;")
+        # Frameless modal header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        t_lbl = QLabel("Record Voiceprint" if en else "麦克风直录声纹")
+        t_lbl.setStyleSheet(f"font-family:{FONT_UI}; font-size:16px; font-weight:700; color:{C.ink_primary}; background:transparent;")
+        hdr.addWidget(t_lbl)
+        hdr.addStretch()
+        btn_x = WinCaptionButton("close", "Close" if en else "关闭", parent=self)
+        btn_x.clicked.connect(self.reject)
+        hdr.addWidget(btn_x)
+        lay.addLayout(hdr)
+
+        lbl_n = QLabel("Speaker Name" if en else "发言人姓名")
+        lbl_n.setStyleSheet(f"font-family:{FONT_UI}; font-size:12.5px; font-weight:600; color:{C.ink_secondary}; background:transparent;")
         lay.addWidget(lbl_n)
 
         self.name_input = QLineEdit()
         self.name_input.setPlaceholderText("e.g. Alex / Zhang" if en else "例如：张总 / 李明")
-        self.name_input.setFixedHeight(34)
+        self.name_input.setFixedHeight(36)
+        self.name_input.setStyleSheet(qss.input(R.sm))
         lay.addWidget(self.name_input)
 
         prompt_txt = (
@@ -631,8 +784,8 @@ class MicVoiceprintEnrollDialog(QDialog):
         lbl_p = QLabel(prompt_txt)
         lbl_p.setWordWrap(True)
         lbl_p.setStyleSheet(
-            f"background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;"
-            f" padding:10px; font-size:12.5px; color:{C.ink_secondary};"
+            f"background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;"
+            f" padding:11px 13px; font-family:{FONT_UI}; font-size:12.5px; line-height:150%; color:{C.ink_secondary};"
         )
         lay.addWidget(lbl_p)
 
@@ -640,26 +793,34 @@ class MicVoiceprintEnrollDialog(QDialog):
         self.level_bar.setRange(0, 100)
         self.level_bar.setValue(0)
         self.level_bar.setTextVisible(False)
-        self.level_bar.setFixedHeight(10)
+        self.level_bar.setFixedHeight(8)
+        self.level_bar.setStyleSheet(
+            f"QProgressBar{{background:{C.line_subtle}; border:none; border-radius:4px;}}"
+            f"QProgressBar::chunk{{background:{C.accent}; border-radius:4px;}}"
+        )
         lay.addWidget(self.level_bar)
 
-        self.lbl_status = QLabel("Ready to record" if en else "准备就绪，点击下方按钮开始录制声纹")
-        self.lbl_status.setStyleSheet(f"font-size:12px; color:{C.ink_secondary};")
+        self.lbl_status = QLabel("Ready — click below to start recording" if en else "准备就绪，点击下方按钮开始录制声纹")
+        self.lbl_status.setStyleSheet(f"font-family:{FONT_UI}; font-size:12px; color:{C.ink_tertiary}; background:transparent;")
         lay.addWidget(self.lbl_status)
 
+        lay.addStretch()
+
         btns = QHBoxLayout()
+        btns.setSpacing(10)
+        btns.addStretch()
         self.btn_cancel = QPushButton("Cancel" if en else "取消")
-        self.btn_cancel.setFixedHeight(34)
+        self.btn_cancel.setFixedSize(92, 36)
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel.setStyleSheet(qss.button("secondary", R.sm))
         self.btn_cancel.clicked.connect(self.reject)
         btns.addWidget(self.btn_cancel)
-        btns.addStretch()
 
-        self.btn_rec = QPushButton("🎙 Start 6s Recording" if en else "🎙 开始 6 秒直录")
-        self.btn_rec.setFixedHeight(34)
-        self.btn_rec.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:#FFFFFF; border:none; border-radius:{R.sm}px; padding:0 16px; font-weight:600;}}"
-            f"QPushButton:hover{{background:{C.accent_hover};}}"
-        )
+        self.btn_rec = QPushButton("Start 6s Recording" if en else "开始 6 秒直录")
+        self.btn_rec.setFixedHeight(36)
+        self.btn_rec.setMinimumWidth(136)
+        self.btn_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rec.setStyleSheet(qss.button("primary", R.sm))
         self.btn_rec.clicked.connect(self._start_recording)
         btns.addWidget(self.btn_rec)
         lay.addLayout(btns)
