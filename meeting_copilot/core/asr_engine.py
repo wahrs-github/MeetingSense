@@ -1900,30 +1900,35 @@ class StreamingASREngine:
                         self._speech_sys_buffer = np.concatenate([self._speech_sys_buffer, sys_c_arr])
                     silence_samples = 0
 
-                    # Max buffer cap: split at a low-energy pause inside last 1.2s if continuous speech exceeds 7.0s
-                    if len(self._speech_buffer) >= int(16000 * 7.0):
+                    # Soft continuous-speech cap (11.5s): SenseVoice decodes 11.5s in <100ms while partial
+                    # captions keep updating every ~0.4s. Search a 3.5s window with a 120ms smoothed RMS
+                    # window to locate a genuine breath pause rather than a 20ms mid-word syllable gap.
+                    if len(self._speech_buffer) >= int(16000 * 11.5):
                         buf = self._speech_buffer
                         mic_b = self._speech_mic_buffer
                         sys_b = self._speech_sys_buffer
                         total_n = len(buf)
-                        win = 320  # 20ms frame
-                        search_start = max(int(16000 * 5.4), total_n - int(16000 * 1.2))
-                        search_end = max(search_start + win, total_n - int(16000 * 0.1))
-                        n_frames = (search_end - search_start) // win
-                        if n_frames >= 1:
-                            seg_view = buf[search_start : search_start + n_frames * win].reshape(n_frames, win)
-                            frame_rms = np.sqrt(np.mean(seg_view ** 2, axis=1))
-                            cut_sample = search_start + int(np.argmin(frame_rms)) * win + (win // 2)
-                        else:
-                            cut_sample = total_n - int(16000 * 0.2)
+                        win = 1920  # 120ms smoothed pause window
+                        step = 320  # 20ms hop
+                        search_start = max(int(16000 * 7.2), total_n - int(16000 * 3.5))
+                        search_end = max(search_start + win, total_n - int(16000 * 0.25))
+                        best_rms = float("inf")
+                        cut_sample = total_n - int(16000 * 0.25)
+                        for pos_s in range(search_start, search_end - win + 1, step):
+                            seg_w = buf[pos_s : pos_s + win]
+                            r_val = float(np.sqrt(np.mean(seg_w ** 2)))
+                            if r_val < best_rms:
+                                best_rms = r_val
+                                cut_sample = pos_s + (win // 2)
 
                         head_dur = cut_sample / 16000.0
+                        head_end = min(total_n, cut_sample + int(16000 * 0.06))
                         tail = buf[cut_sample:]
                         tail_mic = mic_b[cut_sample:] if len(mic_b) == total_n else np.zeros(len(tail), dtype=np.float32)
                         tail_sys = sys_b[cut_sample:] if len(sys_b) == total_n else np.zeros(len(tail), dtype=np.float32)
-                        self._speech_buffer = buf[:cut_sample]
-                        self._speech_mic_buffer = mic_b[:cut_sample] if len(mic_b) == total_n else np.zeros(cut_sample, dtype=np.float32)
-                        self._speech_sys_buffer = sys_b[:cut_sample] if len(sys_b) == total_n else np.zeros(cut_sample, dtype=np.float32)
+                        self._speech_buffer = buf[:head_end]
+                        self._speech_mic_buffer = mic_b[:head_end] if len(mic_b) == total_n else np.zeros(head_end, dtype=np.float32)
+                        self._speech_sys_buffer = sys_b[:head_end] if len(sys_b) == total_n else np.zeros(head_end, dtype=np.float32)
                         next_start = self._current_speech_start + head_dur
                         self._transcribe_speech_buffer()
                         # Advance utterance_id for continuing tail so GUI never drops subsequent partials!
@@ -1973,14 +1978,17 @@ class StreamingASREngine:
 
                         # Natural sentence/turn commit:
                         # - Short utterance (<3.0s): 0.65s pause
-                        # - Medium sentence (>=3.0s): 0.48s pause (catches natural sentence & speaker-turn pauses)
-                        # - Long sentence (>=5.5s): 0.35s pause (commits cleanly before hitting 7.0s hard cap)
+                        # - Medium sentence (>=3.0s): 0.48s pause
+                        # - Long sentence (>=6.0s): 0.35s pause
+                        # - Extended sentence (>=8.5s): 0.28s pause (commits cleanly before 11.5s soft cap)
                         should_commit = False
                         if silence_dur >= 0.65:
                             should_commit = True
                         elif buf_dur >= 3.0 and silence_dur >= 0.48:
                             should_commit = True
-                        elif buf_dur >= 5.5 and silence_dur >= 0.35:
+                        elif buf_dur >= 6.0 and silence_dur >= 0.35:
+                            should_commit = True
+                        elif buf_dur >= 8.5 and silence_dur >= 0.28:
                             should_commit = True
 
                         if should_commit:
