@@ -2338,3 +2338,109 @@ def build_standalone_meeting_html(item_data: Dict[str, object]) -> str:
 </body>
 </html>
 """
+
+
+def ask_meeting_local_llm(
+    question: str,
+    title: str,
+    transcripts: List[Dict[str, object]],
+    slides: List[Dict[str, object]],
+    minutes_md: str = "",
+    language: str = "zh",
+) -> Tuple[bool, str]:
+    """
+    Answers a user follow-up question strictly grounded in the current meeting's
+    minutes, timestamped transcripts, and slide OCR using the local 16K llama-server.
+    Zero cloud calls; protected by llama_request_guard().
+    """
+    q = str(question or "").strip()
+    if not q:
+        return False, "请输入您想追问的问题。" if language != "en" else "Please enter a question."
+
+    if not ensure_local_llama_server(wait=True, max_wait_sec=90.0):
+        return False, (
+            "Local LLM server is unavailable. Please ensure a GGUF model is installed."
+            if language == "en"
+            else "本地大模型服务未就绪，请检查 models/llm 目录下的模型文件。"
+        )
+
+    # Assemble grounded meeting context within 16K budget
+    lines: List[str] = []
+    for seg in (transcripts or []):
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        spk = str(seg.get("speaker") or "发言人")
+        t_sec = float(seg.get("start") or 0.0)
+        mm, ss = int(t_sec // 60), int(t_sec % 60)
+        lines.append(f"[{mm:02d}:{ss:02d}] {spk}: {txt}")
+    transcript_block = "\n".join(lines)[:9000]
+
+    ocr_bits: List[str] = []
+    for s in (slides or [])[:20]:
+        ot = str(s.get("ocr_text") or "").strip()
+        if ot:
+            ocr_bits.append(ot[:300])
+    ocr_block = "\n---\n".join(ocr_bits)[:2000]
+
+    min_block = str(minutes_md or "").strip()[:4000]
+
+    is_en = (str(language or "zh").lower() == "en")
+    if is_en:
+        sys_prompt = (
+            "You are MeetingSense, a precise local AI meeting assistant. "
+            "Answer the user's question strictly based on the provided meeting minutes, transcripts, and slide OCR. "
+            "Cite speaker names and [MM:SS] timestamps when helpful. "
+            "If the meeting did not cover the asked detail, state that clearly instead of guessing. "
+            "Use concise, well-structured Markdown."
+        )
+        user_prompt = (
+            f"Meeting Title: {title}\n\n"
+            f"=== Summary ===\n{min_block or '(none)'}\n\n"
+            f"=== Transcript ===\n{transcript_block or '(none)'}\n\n"
+            f"=== Slide OCR ===\n{ocr_block or '(none)'}\n\n"
+            f"User Question: {q}"
+        )
+    else:
+        sys_prompt = (
+            "你是 MeetingSense 本地会议助手。请严格依据下方提供的会议纪要、逐字稿与板书 OCR 回答用户追问。"
+            "尽量引用具体发言人和 [MM:SS] 时间锚点；如果会议中未提及相关信息，请如实说明，严禁编造。"
+            "回答使用清晰、简洁的 Markdown 排版。"
+        )
+        user_prompt = (
+            f"会议标题：{title}\n\n"
+            f"=== 会议纪要 ===\n{min_block or '（无）'}\n\n"
+            f"=== 逐字稿 ===\n{transcript_block or '（无）'}\n\n"
+            f"=== 板书 OCR ===\n{ocr_block or '（无）'}\n\n"
+            f"用户追问：{q}"
+        )
+
+    import urllib.request
+    payload = json.dumps({
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 900,
+        "cache_prompt": True,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with llama_request_guard():
+            with _urlopen_local(req, timeout=120.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        content = str(data["choices"][0]["message"]["content"]).strip()
+        content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
+        if not content:
+            return False, "No response generated." if is_en else "本地模型未返回有效内容。"
+        return True, content
+    except Exception as e:
+        return False, (f"Local LLM error: {e}" if is_en else f"本地模型推理出错：{e}")
+

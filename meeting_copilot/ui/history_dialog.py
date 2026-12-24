@@ -48,12 +48,10 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QProgressDialog,
     QPushButton,
     QScrollArea,
@@ -2564,7 +2562,7 @@ _WinCaptionButton = WinCaptionButton
 
 # ---------------------------------------------------------------- list item
 class _MeetingListItemWidget(QWidget):
-    def __init__(self, title: str, meta: str, has_ai: bool):
+    def __init__(self, title: str, meta: str, has_ai: bool, pinned: bool = False):
         super().__init__()
         self.setAutoFillBackground(False)
         self._is_selected = False
@@ -2576,7 +2574,7 @@ class _MeetingListItemWidget(QWidget):
         lay.setSpacing(4)
 
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(6)
 
         # 1. Title Label with generous height so descenders (g, p, y) are never clipped
         self.lbl_title = _label(title, 13, C_TEXT, 600)
@@ -2586,6 +2584,16 @@ class _MeetingListItemWidget(QWidget):
         row.addWidget(self.lbl_title, 1)
 
         self._badge: Optional[QLabel] = None
+        if pinned:
+            b = QLabel("Pinned" if is_english() else "置顶", self)
+            b.setFixedHeight(18)
+            b.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            b.setStyleSheet(
+                f"background:{C.accent_tint}; color:{C.accent}; border-radius:9px;"
+                f" padding:0 7px; font-family:{FONT}; font-size:10px; font-weight:600;"
+            )
+            row.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._badge = b
         lay.addLayout(row)
 
         m = _label(meta, 11.5, C.ink_tertiary)
@@ -2660,6 +2668,7 @@ class HistoryDialog(QDialog):
     _bg_import_progress = Signal(int, str)
     _minutes_stream_sig = Signal(str, str, str)
     _minutes_stage_sig = Signal(str, str, str)
+    _ask_ai_done = Signal(str, bool, str)
 
     def __init__(self, parent=None, focus_session_id: Optional[str] = None, on_start_recording: Optional[Callable] = None):
         super().__init__(parent)
@@ -2697,6 +2706,8 @@ class HistoryDialog(QDialog):
         self._bg_import_progress.connect(self._on_import_progress)
         self._minutes_stream_sig.connect(self.on_minutes_stream_chunk)
         self._minutes_stage_sig.connect(self.on_minutes_stage_changed)
+        self._ask_ai_done.connect(self._on_ask_ai_done)
+        self._ask_ai_state: Dict[str, Dict] = {}
         self._import_progress_dlg: Optional[QProgressDialog] = None
 
         self._build_ui()
@@ -3274,7 +3285,7 @@ class HistoryDialog(QDialog):
                     continue
 
                 is_pinned = bool(data.get("pinned"))
-                grp = ("📌 Pinned" if en else "📌 已置顶") if is_pinned else _group_label(str(data.get("date", "")))
+                grp = ("Pinned" if en else "已置顶") if is_pinned else _group_label(str(data.get("date", "")))
                 if grp != last_group:
                     hdr = QListWidgetItem(grp)
                     hdr.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -3293,7 +3304,7 @@ class HistoryDialog(QDialog):
                 meta_bits = [date[11:16] if len(date) >= 16 else date, dur_disp]
                 fld = str(data.get("folder") or "").strip()
                 if fld:
-                    meta_bits.append(f"📁 {fld}")
+                    meta_bits.append(fld)
                 if data.get("slides_count"):
                     sc = data.get("slides_count")
                     meta_bits.append((f"{sc} slide" if sc == 1 else f"{sc} slides") if en else f"{sc} 页板书")
@@ -3302,11 +3313,11 @@ class HistoryDialog(QDialog):
                     data.get("slides") or [],
                 )
                 min_content, _ = load_meeting_minutes_content(data, auto_generate=False)
-                disp_title = f"📌 {title_str}" if is_pinned else title_str
                 w = _MeetingListItemWidget(
-                    disp_title,
+                    title_str,
                     "  ·  ".join(b for b in meta_bits if b),
                     bool(has_valid_content and min_content),
+                    pinned=is_pinned,
                 )
                 it = QListWidgetItem()
                 sid_key = str(data.get("session_id") or f"__idx:{idx}")
@@ -3874,6 +3885,10 @@ class HistoryDialog(QDialog):
             QTimer.singleShot(0, _sync_doc_fade)
             dcl.addWidget(body_scroll, 1)
 
+            # 4-stage pipeline progress strip while generating/streaming
+            if cur_stage in ("streaming_fast", "fast_ready", "streaming_full"):
+                lay.addWidget(self._build_minutes_stage_bar(cur_stage, en))
+
             if btn_view_fast is not None and btn_view_full is not None:
                 def _show_fast_v():
                     btn_view_fast.setChecked(True)
@@ -3920,6 +3935,8 @@ class HistoryDialog(QDialog):
             btn_ed_cancel.clicked.connect(_cancel_edit)
             btn_ed_save.clicked.connect(_save_edit)
             lay.addWidget(doc_card, 1)
+            if has_valid and not is_streaming_now:
+                lay.addWidget(self._build_ask_meeting_card(data, groups, slides, min_content or "", en))
             lay.setContentsMargins(0, 12, 5, 2)
             return inner
         else:
@@ -3955,6 +3972,8 @@ class HistoryDialog(QDialog):
                 t_tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
             )
             tag_row.addWidget(t_tag)
+            if is_generating:
+                scl.addWidget(self._build_minutes_stage_bar("loading_llm", en_sc))
             desc_txt = (
                 ("Generating structured AI minutes in background; will refresh automatically" if is_generating else "Concise session synced cleanly")
                 if en_sc else
@@ -5082,15 +5101,15 @@ class HistoryDialog(QDialog):
                 meta_bits = [date[11:16] if len(date) >= 16 else date, dur_disp]
                 fld = str(self._current.get("folder") or "").strip()
                 if fld:
-                    meta_bits.append(f"📁 {fld}")
+                    meta_bits.append(fld)
                 if self._current.get("slides_count"):
                     sc = self._current.get("slides_count")
                     meta_bits.append((f"{sc} slide" if sc == 1 else f"{sc} slides") if en_now else f"{sc} 页板书")
-                disp_title = f"📌 {title_str}" if self._current.get("pinned") else title_str
                 new_w = _MeetingListItemWidget(
-                    disp_title,
+                    title_str,
                     "  ·  ".join(b for b in meta_bits if b),
                     bool(has_valid_content and ai_md),
+                    pinned=bool(self._current.get("pinned")),
                 )
                 new_w.set_selected(True)
                 self.list_widget.setItemWidget(cur_it, new_w)
@@ -5106,6 +5125,226 @@ class HistoryDialog(QDialog):
                 self.stack.insertWidget(0, self._build_minutes_page(self._current, groups, slides))
                 self.stack.setCurrentIndex(cur_idx)
                 self._refresh_meta_label(self._current)
+
+    def _build_minutes_stage_bar(self, stage: str, en: bool) -> QFrame:
+        """Compact 4-stage pipeline progress strip shown during post-session LLM generation."""
+        bar = QFrame()
+        bar.setObjectName("stage_bar")
+        bar.setFixedHeight(40)
+        bar.setStyleSheet(
+            f"QFrame#stage_bar{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
+        )
+        hl = QHBoxLayout(bar)
+        hl.setContentsMargins(16, 0, 16, 0)
+        hl.setSpacing(10)
+
+        stage_to_idx = {
+            "loading_llm": 1,
+            "streaming_fast": 2,
+            "fast_ready": 3,
+            "streaming_full": 3,
+            "full_ready": 4,
+        }
+        cur_i = stage_to_idx.get(stage, 1)
+        steps = (
+            ["Audio & Speakers", "Load Local LLM", "Fast Brief", "Full Minutes"]
+            if en else
+            ["声纹精修", "加载本地模型", "极速速览", "完整纪要"]
+        )
+        for idx_s, label in enumerate(steps):
+            if idx_s > 0:
+                arrow = QLabel("›")
+                arrow.setStyleSheet(f"color:{C.ink_disabled}; font-size:13px; background:transparent;")
+                hl.addWidget(arrow)
+            done = idx_s < cur_i
+            active = idx_s == cur_i
+            prefix = "✓ " if done else ("● " if active else "○ ")
+            pill = QLabel(prefix + label)
+            if active:
+                pill.setStyleSheet(
+                    f"background:{C.accent_tint}; color:{C.accent}; border-radius:8px; padding:2px 9px;"
+                    f" font-family:{FONT}; font-size:11.5px; font-weight:600;"
+                )
+            elif done:
+                pill.setStyleSheet(
+                    f"background:transparent; color:{C.ink_secondary}; font-family:{FONT}; font-size:11.5px; font-weight:500;"
+                )
+            else:
+                pill.setStyleSheet(
+                    f"background:transparent; color:{C.ink_tertiary}; font-family:{FONT}; font-size:11.5px; font-weight:400;"
+                )
+            hl.addWidget(pill)
+        hl.addStretch()
+        return bar
+
+    def _build_ask_meeting_card(self, data: Dict, groups: List[Dict], slides: List[Dict], min_md: str, en: bool) -> QFrame:
+        """Sleek local-LLM Ask Meeting Q&A card grounded in the current session."""
+        sid = str(data.get("session_id") or "")
+        card = QFrame()
+        card.setObjectName("ask_meeting_card")
+        card.setStyleSheet(
+            f"QFrame#ask_meeting_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
+        )
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 12, 16, 12)
+        cl.setSpacing(8)
+
+        # Row 1: Input + Ask button
+        in_row = QHBoxLayout()
+        in_row.setSpacing(8)
+        inp = QLineEdit()
+        inp.setFixedHeight(32)
+        inp.setPlaceholderText(
+            "Ask local AI about this meeting (100% offline)..."
+            if en else
+            "向本地 AI 追问本场会议内容（纯本地 16K 推理，不联网）..."
+        )
+        inp.setStyleSheet(
+            f"QLineEdit{{background:{C.bg_sunken}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
+            f" border-radius:8px; padding:0 12px; font-family:{FONT}; font-size:12.5px;}}"
+            f"QLineEdit:focus{{border-color:{C.accent}; background:{C.bg_surface};}}"
+        )
+        btn_ask = _pill_button("Ask" if en else "提问", primary=True)
+        btn_ask.setFixedHeight(32)
+        in_row.addWidget(inp, 1)
+        in_row.addWidget(btn_ask)
+        cl.addLayout(in_row)
+
+        # Row 2: 3 quick-prompt chips
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(6)
+        prompts = (
+            [
+                ("Action items & owners", "List every action item, owner, and deadline discussed in this meeting."),
+                ("Risks & open questions", "Summarize key risks, disagreements, and unresolved open questions."),
+                ("Draft follow-up email", "Draft a concise, professional follow-up email summarizing this meeting's outcomes and next steps."),
+            ]
+            if en else
+            [
+                ("提炼待办与负责人", "请按「事项 / 负责人 / 截止时间」列出本场会议所有待办事项，并标注时间锚点。"),
+                ("总结分歧与风险", "请提炼本场会议中存在争议、风险或尚未敲定的遗留问题。"),
+                ("生成对外跟进邮件", "请基于本场会议结论，起草一封简洁专业的会后跟进邮件。"),
+            ]
+        )
+        chip_css = (
+            f"QPushButton{{background:{C.bg_sunken}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
+            f" border-radius:12px; padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
+            f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
+        )
+
+        # Answer container (hidden until first question)
+        ans_wrap = QFrame()
+        ans_wrap.setObjectName("ask_ans_wrap")
+        ans_wrap.setStyleSheet(
+            f"QFrame#ask_ans_wrap{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:8px;}}"
+        )
+        al = QVBoxLayout(ans_wrap)
+        al.setContentsMargins(12, 10, 12, 10)
+        al.setSpacing(6)
+
+        ans_hdr = QHBoxLayout()
+        lbl_ans_tag = _label("✦ Local AI Answer" if en else "✦ 本地 AI 回答", 11.5, C.accent, 600)
+        btn_copy_ans = _pill_button("Copy" if en else "复制回答", primary=False)
+        btn_copy_ans.setFixedHeight(24)
+        ans_hdr.addWidget(lbl_ans_tag)
+        ans_hdr.addStretch()
+        ans_hdr.addWidget(btn_copy_ans)
+        al.addLayout(ans_hdr)
+
+        ans_browser = _AutoHeightBrowser()
+        ans_browser.setMaximumHeight(260)
+        ans_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        al.addWidget(ans_browser)
+        ans_wrap.hide()
+
+        state_rec = {
+            "inp": inp,
+            "btn_ask": btn_ask,
+            "ans_wrap": ans_wrap,
+            "ans_browser": ans_browser,
+            "btn_copy": btn_copy_ans,
+            "last_md": "",
+        }
+        self._ask_ai_state[sid] = state_rec
+
+        def _copy_answer():
+            txt = str(state_rec.get("last_md") or "").strip()
+            if txt:
+                QApplication.clipboard().setText(txt)
+                self._show_toast("Answer copied" if en else "已复制 AI 回答")
+
+        btn_copy_ans.clicked.connect(_copy_answer)
+
+        def _submit_question(q_text: Optional[str] = None):
+            q = (q_text if q_text is not None else inp.text()).strip()
+            if not q:
+                return
+            inp.setText(q)
+            btn_ask.setEnabled(False)
+            inp.setEnabled(False)
+            ans_wrap.show()
+            ans_browser.setHtml(
+                f"<p style='color:{C.ink_tertiary}; font-size:12.5px;'>"
+                + ("Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...")
+                + "</p>"
+            )
+            ans_browser._sync_height()
+
+            title_s = derive_meeting_title(data)
+            lang_s = get_language()
+
+            def _bg_ask():
+                from meeting_copilot.agent_bridge.antigravity_bridge import ask_meeting_local_llm
+                ok, ans = ask_meeting_local_llm(
+                    question=q,
+                    title=title_s,
+                    transcripts=groups,
+                    slides=slides,
+                    minutes_md=min_md,
+                    language=lang_s,
+                )
+                try:
+                    self._ask_ai_done.emit(sid, bool(ok), str(ans))
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=_bg_ask, daemon=True, name="AskMeetingLLM").start()
+
+        btn_ask.clicked.connect(lambda: _submit_question())
+        inp.returnPressed.connect(lambda: _submit_question())
+
+        for chip_lbl, chip_q in prompts:
+            c_btn = QPushButton(chip_lbl)
+            c_btn.setFixedHeight(24)
+            c_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            c_btn.setStyleSheet(chip_css)
+            c_btn.clicked.connect(lambda _=False, q=chip_q: _submit_question(q))
+            chip_row.addWidget(c_btn)
+        chip_row.addStretch()
+        cl.addLayout(chip_row)
+        cl.addWidget(ans_wrap)
+        return card
+
+    @Slot(str, bool, str)
+    def _on_ask_ai_done(self, session_id: str, ok: bool, answer_md: str):
+        rec = self._ask_ai_state.get(session_id)
+        if not rec:
+            return
+        try:
+            rec["btn_ask"].setEnabled(True)
+            rec["inp"].setEnabled(True)
+            rec["ans_wrap"].show()
+            if ok:
+                rec["last_md"] = answer_md
+                rec["ans_browser"].setHtml(_md_to_html(answer_md))
+            else:
+                rec["last_md"] = ""
+                rec["ans_browser"].setHtml(
+                    f"<p style='color:{G.rec}; font-size:12.5px;'>{html.escape(answer_md)}</p>"
+                )
+            rec["ans_browser"]._sync_height()
+        except RuntimeError:
+            pass
 
     def _rebuild_minutes_tab_inplace(self):
         """Rebuilds only tab 0 (minutes page) without touching audio playback or active tab."""
