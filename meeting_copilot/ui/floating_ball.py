@@ -173,6 +173,8 @@ class DesktopFloatingBall(QWidget):
 
         self._drag_pos = QPoint()
         self._idle_pos: Optional[QPoint] = None
+        self._pre_record_center: Optional[QPoint] = None
+        self._moved_while_recording: bool = False
         self.is_dragging = False
         self._hover_zone = None  # "sub", "pause", "stop", or None
         self._is_hovered = False
@@ -277,7 +279,8 @@ class DesktopFloatingBall(QWidget):
             tx, ty = geom.x() + geom.width() - w - 18, geom.y() + (geom.height() // 2) - 80
         else:
             tx, ty = 1200, 400
-        self.setGeometry(int(tx), int(ty), int(w), int(h))
+        self.setFixedSize(int(w), int(h))
+        self.move(int(tx), int(ty))
         self.show()
         self.raise_()
         self.pulse(3000)
@@ -350,20 +353,28 @@ class DesktopFloatingBall(QWidget):
     def set_state(self, new_state: str):
         if getattr(self, "_snap_anim", None) is not None:
             self._snap_anim.stop()
+            self._snap_anim = None
+
         old_x = self.x()
-        old_right = old_x + self.width()
-        old_center_x = old_x + self.width() // 2
-        old_center_y = self.y() + self.height() // 2
+        old_w = self.width()
+        old_h = self.height()
+        old_right = old_x + old_w
+        old_center_x = old_x + old_w // 2
+        old_center_y = self.y() + old_h // 2
 
         screen = self._current_screen()
         geom = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
         margin = 14
-        on_right_half = old_center_x >= (geom.x() + geom.width() // 2)
+        near_right = (geom.x() + geom.width() - old_right) <= 72
+        near_left = (old_x - geom.x()) <= 72
 
         prev_state = self.state
         self.state = new_state
         if new_state in ["recording", "paused", "finalizing"]:
             self.welcome_tip.hide()
+            if prev_state == "idle":
+                self._pre_record_center = QPoint(old_center_x, old_center_y)
+                self._moved_while_recording = False
             new_w, new_h = (178, 46) if new_state == "finalizing" else (262, 46)
             if new_state == "recording":
                 if prev_state == "idle":
@@ -383,12 +394,18 @@ class DesktopFloatingBall(QWidget):
                 self.sec_timer.stop()
                 self.set_silence_warning(False)
 
-            # Expand in-place right at the floating orb's anchored edge (never jumping away or clipping off-screen)
-            new_x = (old_right - new_w) if on_right_half else old_x
+            # Anchor strictly in-place: right-edge expands left, left-edge expands right, mid-screen expands centered
+            if near_right:
+                new_x = old_right - new_w
+            elif near_left:
+                new_x = old_x
+            else:
+                new_x = old_center_x - new_w // 2
             new_y = old_center_y - new_h // 2
             new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
             new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
-            self.setGeometry(int(new_x), int(new_y), int(new_w), int(new_h))
+            self.setFixedSize(int(new_w), int(new_h))
+            self.move(int(new_x), int(new_y))
             self.raise_()
             QTimer.singleShot(0, self._ensure_within_screen_bounds)
         else:
@@ -399,11 +416,24 @@ class DesktopFloatingBall(QWidget):
             self._silent_sec = 0
             self.set_silence_warning(False)
             new_w, new_h = 56, 56
-            new_x = (old_right - new_w) if on_right_half else old_x
-            new_y = old_center_y - new_h // 2
+            if self._pre_record_center is not None and not self._moved_while_recording:
+                new_x = self._pre_record_center.x() - new_w // 2
+                new_y = self._pre_record_center.y() - new_h // 2
+            elif near_right:
+                new_x = old_right - new_w
+                new_y = old_center_y - new_h // 2
+            elif near_left:
+                new_x = old_x
+                new_y = old_center_y - new_h // 2
+            else:
+                new_x = old_center_x - new_w // 2
+                new_y = old_center_y - new_h // 2
+            self._pre_record_center = None
+            self._moved_while_recording = False
             new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
             new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
-            self.setGeometry(int(new_x), int(new_y), int(new_w), int(new_h))
+            self.setFixedSize(int(new_w), int(new_h))
+            self.move(int(new_x), int(new_y))
             QTimer.singleShot(0, self._ensure_within_screen_bounds)
 
         remove_win11_border(self)
@@ -477,6 +507,8 @@ class DesktopFloatingBall(QWidget):
                     event.accept()
                     return
                 self.is_dragging = True
+                if self.state in ("recording", "paused"):
+                    self._moved_while_recording = True
             self.move(event.globalPosition().toPoint() - self._drag_pos)
             if self._silence_warning:
                 self._position_silence_pill()
@@ -536,20 +568,19 @@ class DesktopFloatingBall(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             consumed = getattr(self, "_press_consumed", False)
             press_state = getattr(self, "_press_state", None)
+            was_dragging = self.is_dragging
             self._press_consumed = False
             self._press_state = None
-            if consumed:
-                self._drag_pos = QPoint()
-                self.is_dragging = False
-                event.accept()
-                return
-            if not self.is_dragging:
-                if self.state == "idle" and press_state == "idle":
-                    self.start_requested.emit()
-            else:
-                self._snap_to_screen_edge()
             self.is_dragging = False
             self._drag_pos = QPoint()
+            if consumed:
+                event.accept()
+                return
+            if not was_dragging:
+                if self.state == "idle" and press_state == "idle":
+                    QTimer.singleShot(0, self.start_requested.emit)
+            else:
+                self._snap_to_screen_edge()
             event.accept()
 
     def _snap_to_screen_edge(self):
@@ -565,11 +596,13 @@ class DesktopFloatingBall(QWidget):
         max_y = geom.y() + geom.height() - self.height() - margin
 
         if self.state == "idle":
-            # Idle orb: magnetic snap to closest horizontal edge (left or right)
-            center_x = cur_pos.x() + self.width() / 2.0
-            screen_center_x = geom.x() + geom.width() / 2.0
-            target_x = min_x if center_x < screen_center_x else max_x
+            # Gentle edge magnetism: stay where the user dropped it, only snap if within 48px of left/right edge
+            target_x = max(min_x, min(cur_pos.x(), max_x))
             target_y = max(min_y, min(cur_pos.y(), max_y))
+            if target_x - min_x <= 48:
+                target_x = min_x
+            elif max_x - target_x <= 48:
+                target_x = max_x
             self._idle_pos = QPoint(int(target_x), int(target_y))
         else:
             # Recording capsule: free placement within bounds with gentle snap near top / center / side edges
