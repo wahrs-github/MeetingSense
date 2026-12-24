@@ -2415,6 +2415,7 @@ def ask_meeting_local_llm(
             f"用户追问：{q}"
         )
 
+    import json
     import urllib.request
     payload = json.dumps({
         "messages": [

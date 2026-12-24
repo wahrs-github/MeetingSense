@@ -5260,15 +5260,18 @@ class HistoryDialog(QDialog):
             lang_s = get_language()
 
             def _bg_ask():
-                from meeting_copilot.agent_bridge.antigravity_bridge import ask_meeting_local_llm
-                ok, ans = ask_meeting_local_llm(
-                    question=q,
-                    title=title_s,
-                    transcripts=groups,
-                    slides=slides,
-                    minutes_md=min_md,
-                    language=lang_s,
-                )
+                try:
+                    from meeting_copilot.agent_bridge.antigravity_bridge import ask_meeting_local_llm
+                    ok, ans = ask_meeting_local_llm(
+                        question=q,
+                        title=title_s,
+                        transcripts=groups,
+                        slides=slides,
+                        minutes_md=min_md,
+                        language=lang_s,
+                    )
+                except Exception as exc:
+                    ok, ans = False, (f"Local AI request failed: {exc}" if lang_s == "en" else f"本地 AI 追问失败：{exc}")
                 try:
                     self._ask_ai_done.emit(sid, bool(ok), str(ans))
                 except RuntimeError:
