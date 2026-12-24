@@ -16,10 +16,9 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
     QPainter,
-    QPainterPath,
-    QPen,
     QPixmap,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -33,174 +32,159 @@ from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G, R
 from meeting_copilot.ui.win_effects import remove_win11_border
 
 
-def make_menu_icon(kind: str, color_hex: str) -> QIcon:
-    """Renders crisp 2x HiDPI monochrome vector icons for all popup menus."""
-    pm = QPixmap(32, 32)
+# Authentic Lucide 24x24 SVG icon inner paths (MIT licensed, optical stroke-width 1.85)
+_LUCIDE_PATHS = {
+    "record": (
+        '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>'
+        '<path d="M19 10v2a7 7 0 0 1-14 0v-2"/>'
+        '<line x1="12" x2="12" y1="19" y2="22"/>'
+    ),
+    "stop": '<rect width="12" height="12" x="6" y="6" rx="2.5" fill="currentColor" stroke="none"/>',
+    "captions": (
+        '<rect width="18" height="14" x="3" y="5" rx="2" ry="2"/>'
+        '<path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>'
+    ),
+    "camera": (
+        '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/>'
+        '<rect x="2" y="6" width="14" height="12" rx="2"/>'
+    ),
+    "star": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    "history": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>'
+    ),
+    "settings": (
+        '<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/>'
+        '<line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/>'
+        '<line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/>'
+        '<line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/>'
+        '<line x1="16" x2="16" y1="18" y2="22"/>'
+    ),
+    "tools": (
+        '<circle cx="12" cy="12" r="10"/>'
+        '<path d="M12 16v-4"/><path d="M12 8h.01"/>'
+    ),
+    "globe": (
+        '<circle cx="12" cy="12" r="10"/>'
+        '<path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>'
+        '<path d="M2 12h20"/>'
+    ),
+    "quit": (
+        '<path d="M12 2v10"/>'
+        '<path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>'
+    ),
+    "locate": (
+        '<circle cx="12" cy="12" r="10"/>'
+        '<line x1="22" x2="18" y1="12" y2="12"/><line x1="6" x2="2" y1="12" y2="12"/>'
+        '<line x1="12" x2="12" y1="6" y2="2"/><line x1="12" x2="12" y1="22" y2="18"/>'
+    ),
+    "cursor": (
+        '<path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/>'
+        '<path d="M7.2 2.2 8 5.1"/>'
+        '<path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/>'
+    ),
+    "memory": (
+        '<rect width="16" height="16" x="4" y="4" rx="2"/>'
+        '<rect width="6" height="6" x="9" y="9" rx="1"/>'
+        '<path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/>'
+        '<path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>'
+    ),
+    "pin": (
+        '<path d="M12 17v5"/>'
+        '<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>'
+    ),
+    "folder_tag": (
+        '<path d="M12 10v6"/><path d="M9 13h6"/>'
+        '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
+    ),
+    "folder_open": (
+        '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>'
+    ),
+    "folder": (
+        '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>'
+    ),
+    "edit": (
+        '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>'
+        '<path d="m15 5 4 4"/>'
+    ),
+    "trash": (
+        '<path d="M3 6h18"/>'
+        '<path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/>'
+        '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>'
+        '<line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>'
+    ),
+    "refresh": (
+        '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/>'
+        '<path d="M21 3v5h-5"/>'
+        '<path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>'
+        '<path d="M8 16H3v5"/>'
+    ),
+    "copy": (
+        '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+        '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>'
+    ),
+    "file_md": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>'
+    ),
+    "file_doc": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="M9 13v-1h6v1"/><path d="M12 12v6"/><path d="M11 18h2"/>'
+    ),
+    "file_html": (
+        '<path d="M4 22h14a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v4"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<path d="m5 12-3 3 3 3"/><path d="m9 18 3-3-3-3"/>'
+    ),
+    "file_txt": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<line x1="8" x2="16" y1="13" y2="13"/><line x1="8" x2="13" y1="17" y2="17"/>'
+    ),
+    "file_pdf": (
+        '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>'
+        '<path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+        '<circle cx="10" cy="13" r="1.5"/><path d="m20 17-3.5-3.5a1.5 1.5 0 0 0-2.1 0L9 19"/>'
+    ),
+    "check": '<path d="M20 6 9 17l-5-5"/>',
+}
+
+_ICON_CACHE: dict = {}
+
+
+def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
+    """Renders razor-sharp Lucide 24x24 SVG icons at exact native screen DPR (zero bitmap blur)."""
+    scr = QGuiApplication.primaryScreen()
+    dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
+    cache_key = (kind, color_hex, size, round(dpr, 2))
+    cached = _ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    inner = _LUCIDE_PATHS.get(kind, _LUCIDE_PATHS["tools"])
+    svg_xml = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
+        f' fill="none" stroke="{color_hex}" stroke-width="1.85"'
+        f' stroke-linecap="round" stroke-linejoin="round" color="{color_hex}">'
+        f'{inner}</svg>'
+    ).encode("utf-8")
+
+    px = max(16, int(round(size * dpr)))
+    pm = QPixmap(px, px)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    col = QColor(color_hex)
-    pen = QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-
-    if kind == "record":
-        p.drawRoundedRect(QRectF(12.0, 5.5, 8.0, 13.0), 4.0, 4.0)
-        p.drawArc(QRectF(8.5, 11.0, 15.0, 12.0), 180 * 16, 180 * 16)
-        p.drawLine(QPointF(16.0, 23.0), QPointF(16.0, 27.0))
-        p.drawLine(QPointF(12.0, 27.0), QPointF(20.0, 27.0))
-    elif kind == "stop":
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(col)
-        p.drawRoundedRect(QRectF(9.0, 9.0, 14.0, 14.0), 3.0, 3.0)
-    elif kind == "captions":
-        p.drawRoundedRect(QRectF(5.0, 8.5, 22.0, 15.0), 3.0, 3.0)
-        p.drawLine(QPointF(9.5, 14.0), QPointF(22.5, 14.0))
-        p.drawLine(QPointF(9.5, 18.5), QPointF(18.0, 18.5))
-    elif kind == "camera":
-        p.drawRoundedRect(QRectF(5.0, 9.5, 14.5, 13.0), 3.0, 3.0)
-        tri = QPainterPath()
-        tri.moveTo(20.5, 13.5)
-        tri.lineTo(27.0, 10.0)
-        tri.lineTo(27.0, 22.0)
-        tri.lineTo(20.5, 18.5)
-        tri.closeSubpath()
-        p.drawPath(tri)
-    elif kind == "star":
-        star = QPainterPath()
-        for k in range(10):
-            ang = math.radians(-90 + k * 36)
-            rr = 10.5 if k % 2 == 0 else 4.6
-            pt = QPointF(16.0 + rr * math.cos(ang), 16.0 + rr * math.sin(ang))
-            if k == 0:
-                star.moveTo(pt)
-            else:
-                star.lineTo(pt)
-        star.closeSubpath()
-        p.drawPath(star)
-    elif kind == "history":
-        p.drawRoundedRect(QRectF(7.0, 5.5, 18.0, 21.0), 3.0, 3.0)
-        p.drawLine(QPointF(11.0, 11.5), QPointF(21.0, 11.5))
-        p.drawLine(QPointF(11.0, 16.0), QPointF(21.0, 16.0))
-        p.drawLine(QPointF(11.0, 20.5), QPointF(17.0, 20.5))
-    elif kind == "settings":
-        p.drawLine(QPointF(6.0, 10.5), QPointF(26.0, 10.5))
-        p.drawLine(QPointF(6.0, 21.5), QPointF(26.0, 21.5))
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(10.0, 7.0, 7.0, 7.0))
-        p.drawEllipse(QRectF(16.0, 18.0, 7.0, 7.0))
-    elif kind == "tools":
-        p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
-        p.drawLine(QPointF(16.0, 14.5), QPointF(16.0, 21.0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(col)
-        p.drawEllipse(QRectF(14.6, 10.0, 2.8, 2.8))
-    elif kind == "globe":
-        p.drawEllipse(QRectF(6.0, 6.0, 20.0, 20.0))
-        p.drawEllipse(QRectF(11.0, 6.0, 10.0, 20.0))
-        p.drawLine(QPointF(6.5, 16.0), QPointF(25.5, 16.0))
-    elif kind == "quit":
-        p.drawArc(QRectF(7.0, 8.0, 18.0, 18.0), 130 * 16, 280 * 16)
-        p.drawLine(QPointF(16.0, 5.5), QPointF(16.0, 15.0))
-    elif kind == "locate":
-        p.drawEllipse(QRectF(8.5, 8.5, 15.0, 15.0))
-        p.drawLine(QPointF(16.0, 4.5), QPointF(16.0, 8.5))
-        p.drawLine(QPointF(16.0, 23.5), QPointF(16.0, 27.5))
-        p.drawLine(QPointF(4.5, 16.0), QPointF(8.5, 16.0))
-        p.drawLine(QPointF(23.5, 16.0), QPointF(27.5, 16.0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(col)
-        p.drawEllipse(QRectF(14.0, 14.0, 4.0, 4.0))
-    elif kind == "cursor":
-        path = QPainterPath()
-        path.moveTo(9.0, 6.0)
-        path.lineTo(23.0, 15.0)
-        path.lineTo(16.5, 16.8)
-        path.lineTo(19.5, 24.0)
-        path.lineTo(16.2, 25.4)
-        path.lineTo(13.2, 18.2)
-        path.lineTo(9.0, 22.0)
-        path.closeSubpath()
-        p.drawPath(path)
-    elif kind == "memory":
-        p.drawRoundedRect(QRectF(9.0, 9.0, 14.0, 14.0), 2.5, 2.5)
-        for offset in (12.5, 19.5):
-            p.drawLine(QPointF(offset, 5.5), QPointF(offset, 9.0))
-            p.drawLine(QPointF(offset, 23.0), QPointF(offset, 26.5))
-            p.drawLine(QPointF(5.5, offset), QPointF(9.0, offset))
-            p.drawLine(QPointF(23.0, offset), QPointF(26.5, offset))
-    elif kind == "pin":
-        p.drawLine(QPointF(12.0, 7.0), QPointF(20.0, 7.0))
-        p.drawLine(QPointF(13.0, 7.0), QPointF(11.5, 16.0))
-        p.drawLine(QPointF(19.0, 7.0), QPointF(20.5, 16.0))
-        p.drawLine(QPointF(9.0, 16.0), QPointF(23.0, 16.0))
-        p.drawLine(QPointF(16.0, 16.0), QPointF(16.0, 26.5))
-    elif kind == "folder":
-        path = QPainterPath()
-        path.moveTo(5.5, 10.0)
-        path.lineTo(5.5, 23.5)
-        path.lineTo(26.5, 23.5)
-        path.lineTo(26.5, 11.5)
-        path.lineTo(15.5, 11.5)
-        path.lineTo(13.0, 8.5)
-        path.lineTo(7.0, 8.5)
-        path.closeSubpath()
-        p.drawPath(path)
-    elif kind == "edit":
-        path = QPainterPath()
-        path.moveTo(7.0, 25.0)
-        path.lineTo(11.5, 24.0)
-        path.lineTo(24.5, 11.0)
-        path.lineTo(21.0, 7.5)
-        path.lineTo(8.0, 20.5)
-        path.closeSubpath()
-        p.drawPath(path)
-    elif kind == "trash":
-        p.drawLine(QPointF(7.0, 9.5), QPointF(25.0, 9.5))
-        p.drawLine(QPointF(13.0, 6.5), QPointF(19.0, 6.5))
-        p.drawRoundedRect(QRectF(9.5, 9.5, 13.0, 16.5), 2.0, 2.0)
-        p.drawLine(QPointF(13.8, 13.5), QPointF(13.8, 22.0))
-        p.drawLine(QPointF(18.2, 13.5), QPointF(18.2, 22.0))
-    elif kind == "copy":
-        p.drawRoundedRect(QRectF(11.0, 10.5, 14.0, 15.5), 2.5, 2.5)
-        path = QPainterPath()
-        path.moveTo(11.0, 21.5)
-        path.lineTo(7.5, 21.5)
-        path.lineTo(7.5, 6.5)
-        path.lineTo(20.5, 6.5)
-        path.lineTo(20.5, 10.5)
-        p.drawPath(path)
-    elif kind in ("file_md", "file_doc", "file_html", "file_txt", "file_pdf"):
-        path = QPainterPath()
-        path.moveTo(8.0, 5.5)
-        path.lineTo(19.0, 5.5)
-        path.lineTo(24.0, 10.5)
-        path.lineTo(24.0, 26.5)
-        path.lineTo(8.0, 26.5)
-        path.closeSubpath()
-        p.drawPath(path)
-        p.drawLine(QPointF(18.5, 5.5), QPointF(18.5, 11.0))
-        p.drawLine(QPointF(18.5, 11.0), QPointF(24.0, 11.0))
-        if kind == "file_doc":
-            p.drawLine(QPointF(11.5, 16.0), QPointF(20.5, 16.0))
-            p.drawLine(QPointF(11.5, 20.5), QPointF(20.5, 20.5))
-        elif kind == "file_html":
-            p.drawLine(QPointF(13.5, 16.0), QPointF(11.0, 18.5))
-            p.drawLine(QPointF(11.0, 18.5), QPointF(13.5, 21.0))
-            p.drawLine(QPointF(18.5, 16.0), QPointF(21.0, 18.5))
-            p.drawLine(QPointF(21.0, 18.5), QPointF(18.5, 21.0))
-        elif kind == "file_pdf":
-            p.drawRoundedRect(QRectF(11.5, 15.0, 9.0, 7.0), 1.5, 1.5)
-        else:
-            p.drawLine(QPointF(11.5, 16.5), QPointF(20.5, 16.5))
-            p.drawLine(QPointF(11.5, 21.0), QPointF(17.5, 21.0))
-    elif kind == "check":
-        p.drawLine(QPointF(8.0, 16.5), QPointF(13.5, 22.0))
-        p.drawLine(QPointF(13.5, 22.0), QPointF(24.0, 10.5))
-
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer = QSvgRenderer(svg_xml)
+    renderer.render(p, QRectF(0.0, 0.0, float(px), float(px)))
     p.end()
-    pm.setDevicePixelRatio(2.0)
-    return QIcon(pm)
+    pm.setDevicePixelRatio(dpr)
+    icon = QIcon(pm)
+    _ICON_CACHE[cache_key] = icon
+    return icon
 
 
 class FlagshipPopupMenu(QWidget):
@@ -285,7 +269,7 @@ class FlagshipPopupMenu(QWidget):
         else:
             icon_col = "#475569"
 
-        btn.setIcon(make_menu_icon(icon_kind, icon_col))
+        btn.setIcon(make_menu_icon(icon_kind, icon_col, size=15))
         btn.setIconSize(QSize(15, 15))
 
         if checked is not None:

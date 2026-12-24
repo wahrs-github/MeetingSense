@@ -3428,7 +3428,7 @@ class HistoryDialog(QDialog):
         )
         menu.add_item(
             "Set Folder..." if en else "设置分类文件夹...",
-            "folder",
+            "folder_tag",
             lambda: self._set_meeting_folder(target_data),
         )
         menu.add_item(
@@ -3437,7 +3437,7 @@ class HistoryDialog(QDialog):
             lambda: self._rename_meeting_title(target_data),
         )
         menu.add_separator()
-        menu.add_item(tr("hist_menu_folder"), "folder", lambda: self._open_folder(target_data))
+        menu.add_item(tr("hist_menu_folder"), "folder_open", lambda: self._open_folder(target_data))
         menu.add_item(tr("hist_menu_delete"), "trash", _do_delete, variant="danger")
         self._active_popup_menu = menu
         menu.popup_at(self.list_widget.mapToGlobal(pos))
@@ -4751,40 +4751,8 @@ class HistoryDialog(QDialog):
 
     @staticmethod
     def _make_hdr_icon(kind: str, color_hex: str = C_SUB):
-        from PySide6.QtCore import QPointF
-        from PySide6.QtGui import QIcon, QPolygonF
-        pm = QPixmap(30, 30)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(color_hex), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        if kind == "edit":
-            # Crisp minimal pencil icon
-            poly = QPolygonF([
-                QPointF(19.5, 6.5),
-                QPointF(23.5, 10.5),
-                QPointF(11.5, 22.5),
-                QPointF(6.5, 23.5),
-                QPointF(7.5, 18.5),
-            ])
-            p.drawPolygon(poly)
-            p.drawLine(QPointF(16.8, 9.2), QPointF(20.8, 13.2))
-        elif kind == "pin":
-            # Crisp minimal pushpin icon (tilted 45deg)
-            p.drawLine(QPointF(16.0, 6.5), QPointF(23.5, 14.0))
-            p.drawLine(QPointF(17.5, 8.0), QPointF(11.5, 13.5))
-            p.drawLine(QPointF(22.0, 12.5), QPointF(16.5, 18.5))
-            p.drawLine(QPointF(9.5, 11.5), QPointF(18.5, 20.5))
-            p.drawLine(QPointF(13.5, 16.5), QPointF(6.5, 23.5))
-        elif kind == "refresh":
-            # Crisp circular refresh arrow
-            p.drawArc(QRectF(6.5, 6.5, 17.0, 17.0), 40 * 16, 290 * 16)
-            p.drawLine(QPointF(20.5, 6.5), QPointF(22.2, 11.5))
-            p.drawLine(QPointF(17.2, 11.2), QPointF(22.2, 11.5))
-        p.end()
-        return QIcon(pm)
+        from meeting_copilot.ui.popup_menu import make_menu_icon
+        return make_menu_icon(kind, color_hex, size=15)
 
     def _rename_current_meeting_title(self):
         if self._current:
