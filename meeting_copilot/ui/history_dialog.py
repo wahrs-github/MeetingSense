@@ -3885,10 +3885,6 @@ class HistoryDialog(QDialog):
             QTimer.singleShot(0, _sync_doc_fade)
             dcl.addWidget(body_scroll, 1)
 
-            # 4-stage pipeline progress strip while generating/streaming
-            if cur_stage in ("streaming_fast", "fast_ready", "streaming_full"):
-                lay.addWidget(self._build_minutes_stage_bar(cur_stage, en))
-
             if btn_view_fast is not None and btn_view_full is not None:
                 def _show_fast_v():
                     btn_view_fast.setChecked(True)
@@ -3934,6 +3930,8 @@ class HistoryDialog(QDialog):
             btn_edit_min.clicked.connect(_enter_edit)
             btn_ed_cancel.clicked.connect(_cancel_edit)
             btn_ed_save.clicked.connect(_save_edit)
+            if cur_stage in ("streaming_fast", "fast_ready", "streaming_full"):
+                lay.addWidget(self._build_minutes_stage_bar(cur_stage, en))
             lay.addWidget(doc_card, 1)
             if has_valid and not is_streaming_now:
                 lay.addWidget(self._build_ask_meeting_card(data, groups, slides, min_content or "", en))

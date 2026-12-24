@@ -524,9 +524,9 @@ class CameraPiPWindow(QWidget):
             status_parts.append("Fullscreen · ESC or double-click to exit" if is_english() else "全屏模式 · 按 ESC 或双击退出")
         else:
             if self.has_face:
-                status_parts.append("Face" if is_english() else "人像已锁定")
+                status_parts.append("Face" if is_english() else "人像")
             if self.has_text:
-                status_parts.append("OCR" if is_english() else "文本已捕获")
+                status_parts.append("OCR" if is_english() else "板书")
         status_str = " · ".join(status_parts)
 
         pill_font = QFont("Microsoft YaHei UI")
