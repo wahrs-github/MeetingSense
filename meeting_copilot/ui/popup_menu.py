@@ -9,6 +9,7 @@ Shared Flagship UI Popups for MeetingSense (Architectural Gallery Light)
 """
 
 import math
+import re
 from typing import Callable, List, Optional, Tuple
 from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QSize, QTimer
 from PySide6.QtGui import (
@@ -155,6 +156,11 @@ _LUCIDE_PATHS = {
 _ICON_CACHE: dict = {}
 
 
+def _escape_qt_ampersand(text: str) -> str:
+    """Escapes single '&' to '&&' for Qt button labels without double-escaping existing '&&'."""
+    return re.sub(r"(?<!&)&(?!&)", "&&", str(text))
+
+
 def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
     """Renders razor-sharp Lucide 24x24 SVG icons at exact native screen DPR (zero bitmap blur)."""
     scr = QGuiApplication.primaryScreen()
@@ -253,7 +259,7 @@ class FlagshipPopupMenu(QWidget):
         enabled: bool = True,
         checked: Optional[bool] = None,
     ) -> QPushButton:
-        btn = QPushButton(label, self._card)
+        btn = QPushButton(_escape_qt_ampersand(label), self._card)
         btn.setFixedHeight(34)
         btn.setEnabled(enabled)
         btn.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
@@ -371,7 +377,19 @@ class FlagshipAlertDialog(QDialog):
         tone: "info" | "warning" | "danger"
         """
         super().__init__(parent)
-        self.selected_key: str = buttons[-1][0] if buttons else "cancel"
+        # Safe dismiss key if the user presses Esc or closes the dialog without clicking a button
+        dismiss_key = "cancel"
+        for k, _lbl, var in buttons:
+            if var == "secondary":
+                dismiss_key = k
+                break
+        else:
+            for k, _lbl, _var in buttons:
+                if k in ("cancel", "no", "close", "wait"):
+                    dismiss_key = k
+                    break
+        self._dismiss_key: str = dismiss_key
+        self.selected_key: str = dismiss_key
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.FramelessWindowHint
@@ -385,7 +403,8 @@ class FlagshipAlertDialog(QDialog):
 
         card = QFrame(self)
         card.setObjectName("flagship_alert_card")
-        card.setFixedWidth(400)
+        card.setMinimumWidth(440)
+        card.setMaximumWidth(520)
         card.setStyleSheet(
             f"QFrame#flagship_alert_card{{background:#FFFFFF; border:1px solid {_LC.line_strong}; border-radius:14px;}}"
         )
@@ -435,9 +454,13 @@ class FlagshipAlertDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addStretch()
+        default_btn: Optional[QPushButton] = None
+        safe_fallback_btn: Optional[QPushButton] = None
         for key, label, variant in buttons:
-            b = QPushButton(label, card)
+            b = QPushButton(_escape_qt_ampersand(label), card)
             b.setFixedHeight(34)
+            b.setAutoDefault(False)
+            b.setDefault(False)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             if variant == "primary":
                 b.setStyleSheet(
@@ -445,6 +468,8 @@ class FlagshipAlertDialog(QDialog):
                     f" padding:0 16px; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;}}"
                     f"QPushButton:hover{{background:{_LC.accent_hover};}}"
                 )
+                if default_btn is None:
+                    default_btn = b
             elif variant == "danger":
                 b.setStyleSheet(
                     f"QPushButton{{background:{_LC.rec_tint}; color:{G.rec}; border:1px solid #FECACA; border-radius:8px;"
@@ -457,8 +482,15 @@ class FlagshipAlertDialog(QDialog):
                     f" padding:0 14px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
                     f"QPushButton:hover{{background:{_LC.bg_hover};}}"
                 )
+                if safe_fallback_btn is None:
+                    safe_fallback_btn = b
             b.clicked.connect(lambda _=False, k=key: self._choose(k))
             btn_row.addWidget(b)
+        chosen_default = default_btn or safe_fallback_btn
+        if chosen_default is not None:
+            chosen_default.setAutoDefault(True)
+            chosen_default.setDefault(True)
+            chosen_default.setFocus()
         lay.addLayout(btn_row)
 
         outer.addWidget(card)
@@ -467,6 +499,10 @@ class FlagshipAlertDialog(QDialog):
     def _choose(self, key: str) -> None:
         self.selected_key = key
         self.accept()
+
+    def reject(self) -> None:
+        self.selected_key = self._dismiss_key
+        super().reject()
 
     def showEvent(self, ev):
         super().showEvent(ev)

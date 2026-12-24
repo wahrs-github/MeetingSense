@@ -234,7 +234,7 @@ class MeetingCopilotApp:
         menu.add_item(
             "Show / Hide Live Captions" if en else "显示 / 隐藏实时字幕",
             "captions",
-            self.live_subtitles.reopen_by_user,
+            self.live_subtitles.toggle_by_user,
         )
         cur_ct = bool(self.live_subtitles.click_through)
         menu.add_item(

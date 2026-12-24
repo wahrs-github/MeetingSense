@@ -627,7 +627,7 @@ class StartRecordingDialog(QDialog):
             | Qt.WindowType.Dialog
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(504, 628)
+        self.setFixedSize(520, 628)
 
         self._drag_pos = QPoint()
         self.settings = load_settings()
@@ -732,7 +732,7 @@ class StartRecordingDialog(QDialog):
         mic_row = QHBoxLayout()
         mic_row.setSpacing(10)
         self.mic_lbl = QLabel(tr("lbl_input_dev").rstrip(":："))
-        self.mic_lbl.setFixedWidth(72)
+        self.mic_lbl.setFixedWidth(84)
         self.mic_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;")
         mic_row.addWidget(self.mic_lbl)
 
@@ -767,7 +767,7 @@ class StartRecordingDialog(QDialog):
         meter_row.setContentsMargins(0, 0, 0, 0)
         meter_row.setSpacing(10)
         self.meter_lbl = QLabel(tr("lbl_mic_level").rstrip(":："))
-        self.meter_lbl.setFixedWidth(72)
+        self.meter_lbl.setFixedWidth(84)
         self.meter_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px;")
         meter_row.addWidget(self.meter_lbl)
         self.vu_meter = _LiveVolumeMeter(self)
@@ -785,7 +785,7 @@ class StartRecordingDialog(QDialog):
         cam_row = QHBoxLayout()
         cam_row.setSpacing(10)
         self.cam_lbl = QLabel(tr("lbl_cam_view").rstrip(":："))
-        self.cam_lbl.setFixedWidth(72)
+        self.cam_lbl.setFixedWidth(84)
         self.cam_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;")
         cam_row.addWidget(self.cam_lbl)
 
@@ -830,10 +830,10 @@ class StartRecordingDialog(QDialog):
         )
         opts_grid = QGridLayout(opts_card)
         opts_grid.setContentsMargins(14, 11, 14, 11)
-        opts_grid.setHorizontalSpacing(16)
+        opts_grid.setHorizontalSpacing(12)
         opts_grid.setVerticalSpacing(9)
-        opts_grid.setColumnStretch(0, 1)
-        opts_grid.setColumnStretch(1, 1)
+        opts_grid.setColumnStretch(0, 11)
+        opts_grid.setColumnStretch(1, 10)
 
         self.cb_system_audio = QCheckBox(tr("chk_sys_audio"))
         self.cb_system_audio.setChecked(self.settings.get("enable_system_audio", True))
@@ -858,7 +858,7 @@ class StartRecordingDialog(QDialog):
         opts_grid.addWidget(self.cb_ocr_slides, 1, 0)
 
         # Remember choice (4th item completes the balanced 2x2 grid — zero left-rail misalignment!)
-        rem_short = "Remember & auto-start" if get_language() == "en" else "记住选择，下次直接开始"
+        rem_short = "Remember && auto-start" if get_language() == "en" else "记住选择，下次直接开始"
         self.cb_remember = QCheckBox(rem_short)
         self.cb_remember.setToolTip(tr("chk_remember"))
         self.cb_remember.setChecked(self.settings.get("remember_choice", False))
@@ -923,7 +923,7 @@ class StartRecordingDialog(QDialog):
         self.cb_system_audio.setText(tr("chk_sys_audio"))
         self.cb_screen_capture.setText(tr("chk_screen_capture"))
         self.cb_ocr_slides.setText(tr("chk_auto_ocr"))
-        self.cb_remember.setText("Remember & auto-start" if get_language() == "en" else "记住选择，下次直接开始")
+        self.cb_remember.setText("Remember && auto-start" if get_language() == "en" else "记住选择，下次直接开始")
         self.cb_remember.setToolTip(tr("chk_remember"))
         self.btn_cancel.setText(tr("cancel"))
         self.btn_start.setText(tr("btn_save_settings") if self._settings_only else tr("btn_start_rec"))

@@ -1171,8 +1171,8 @@ def _call_local_llama_chat(
     with llama_request_guard():
         with _urlopen_local(req, timeout=timeout) as resp:
             res = json.loads(resp.read().decode("utf-8"))
-            md = str(res["choices"][0]["message"]["content"]).strip()
-            return re.sub(r"<think>.*?</think>", "", md, flags=re.DOTALL).strip()
+            md = str(res["choices"][0]["message"].get("content") or "").strip()
+            return _strip_streaming_think(md).strip()
 
 
 def _stream_local_llama_chat(
@@ -2437,8 +2437,8 @@ def ask_meeting_local_llm(
         with llama_request_guard():
             with _urlopen_local(req, timeout=120.0) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        content = str(data["choices"][0]["message"]["content"]).strip()
-        content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
+        content = str(data["choices"][0]["message"].get("content") or "").strip()
+        content = _strip_streaming_think(content).strip()
         if not content:
             return False, "No response generated." if is_en else "本地模型未返回有效内容。"
         return True, content

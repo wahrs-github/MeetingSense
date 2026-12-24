@@ -407,7 +407,8 @@ def _label(text: str, size: int, color: str = C_TEXT, weight: int = 400, wrap: b
 
 
 def _pill_button(text: str, primary: bool = False, danger: bool = False) -> QPushButton:
-    b = QPushButton(text)
+    safe_txt = re.sub(r"(?<!&)&(?!&)", "&&", str(text))
+    b = QPushButton(safe_txt)
     b.setCursor(Qt.CursorShape.PointingHandCursor)
     b.setFixedHeight(32)
     variant = "danger" if danger else ("primary" if primary else "secondary")
@@ -580,28 +581,36 @@ class _MetricsRibbon(QFrame):
 class _AutoHeightBrowser(QTextBrowser):
     """QTextBrowser that naturally expands its height to match document content, eliminating secondary inner scrollbars."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, min_height: int = 240, max_height: Optional[int] = None):
         super().__init__(parent)
+        self._min_h = max(24, int(min_height))
+        self._max_h = int(max_height) if max_height is not None else None
         self.setOpenExternalLinks(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if self._max_h is not None else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.document().documentLayout().documentSizeChanged.connect(self._sync_height)
 
-    def sizeHint(self) -> QSize:
+    def _clamped_height(self) -> int:
         doc_h = int(self.document().size().height()) + 28
-        return QSize(self.width() if self.width() > 0 else 420, max(doc_h, 240))
+        h = max(doc_h, self._min_h)
+        if self._max_h is not None:
+            h = min(h, self._max_h)
+        return h
+
+    def sizeHint(self) -> QSize:
+        return QSize(self.width() if self.width() > 0 else 420, self._clamped_height())
 
     def minimumSizeHint(self) -> QSize:
-        doc_h = int(self.document().size().height()) + 28
-        return QSize(180, max(doc_h, 240))
+        return QSize(180, self._clamped_height())
 
     def _sync_height(self):
         if self.isHidden():
             return
-        doc_h = int(self.document().size().height()) + 28
-        target_h = max(doc_h, 240)
+        target_h = self._clamped_height()
         self.setFixedHeight(target_h)
         self.updateGeometry()
         pw = self.parentWidget()
@@ -2708,6 +2717,7 @@ class HistoryDialog(QDialog):
         self._minutes_stage_sig.connect(self.on_minutes_stage_changed)
         self._ask_ai_done.connect(self._on_ask_ai_done)
         self._ask_ai_state: Dict[str, Dict] = {}
+        self._ask_ai_cache: Dict[str, Dict] = {}
         self._import_progress_dlg: Optional[QProgressDialog] = None
 
         self._build_ui()
@@ -3408,6 +3418,8 @@ class HistoryDialog(QDialog):
                     self.audio_player.stop_playback()
                     self._current = None
                 if sid:
+                    self._ask_ai_state.pop(sid, None)
+                    self._ask_ai_cache.pop(sid, None)
                     remove_history_items({sid})
                     self.history_items = load_history()
                 elif 0 <= idx < len(self.history_items):
@@ -3901,6 +3913,8 @@ class HistoryDialog(QDialog):
                 btn_view_fast.clicked.connect(_show_fast_v)
                 btn_view_full.clicked.connect(_show_full_v)
 
+            min_md_ref = [min_content or ""]
+
             def _enter_edit():
                 self._minutes_editing = True
                 tb.hide()
@@ -3912,6 +3926,7 @@ class HistoryDialog(QDialog):
             def _cancel_edit():
                 self._minutes_editing = False
                 ed_wrap.hide()
+                doc_card.setMinimumHeight(0)
                 tb.show()
                 tb._sync_height()
                 btn_edit_min.setEnabled(True)
@@ -3920,8 +3935,10 @@ class HistoryDialog(QDialog):
                 new_md_text = min_editor.toPlainText().strip()
                 if self._save_edited_minutes_markdown(data, new_md_text):
                     self._minutes_editing = False
+                    min_md_ref[0] = new_md_text
                     tb.setHtml(_md_to_html(new_md_text))
                     ed_wrap.hide()
+                    doc_card.setMinimumHeight(0)
                     tb.show()
                     tb._sync_height()
                     btn_edit_min.setEnabled(True)
@@ -3934,11 +3951,19 @@ class HistoryDialog(QDialog):
                 lay.addWidget(self._build_minutes_stage_bar(cur_stage, en))
             lay.addWidget(doc_card, 1)
             if has_valid and not is_streaming_now:
-                lay.addWidget(self._build_ask_meeting_card(data, groups, slides, min_content or "", en))
+                lay.addWidget(self._build_ask_meeting_card(data, groups, slides, min_md_ref, en))
             lay.setContentsMargins(0, 12, 5, 2)
             return inner
         else:
             # Short / single-utterance session: Present an elegant "Key Highlights" card instead of desert blankness
+            sid_cur = str(data.get("session_id") or "")
+            sdir_cur = str(data.get("session_dir") or "")
+            inflight_key = sid_cur or (str(Path(sdir_cur).resolve()) if sdir_cur else "")
+            en_sc = is_english()
+            is_generating = bool(has_valid and inflight_key and inflight_key in self._auto_gen_inflight)
+            if is_generating:
+                lay.addWidget(self._build_minutes_stage_bar("loading_llm", en_sc))
+
             short_card = QFrame()
             short_card.setObjectName("short_card")
             short_card.setStyleSheet(
@@ -3951,11 +3976,6 @@ class HistoryDialog(QDialog):
 
             tag_row = QHBoxLayout()
             tag_row.setSpacing(8)
-            sid_cur = str(data.get("session_id") or "")
-            sdir_cur = str(data.get("session_dir") or "")
-            inflight_key = sid_cur or (str(Path(sdir_cur).resolve()) if sdir_cur else "")
-            en_sc = is_english()
-            is_generating = bool(has_valid and inflight_key and inflight_key in self._auto_gen_inflight)
             t_tag = _label(
                 ("✦ Generating AI Minutes" if is_generating else "✦ Quick Overview")
                 if en_sc else
@@ -3970,8 +3990,6 @@ class HistoryDialog(QDialog):
                 t_tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
             )
             tag_row.addWidget(t_tag)
-            if is_generating:
-                scl.addWidget(self._build_minutes_stage_bar("loading_llm", en_sc))
             desc_txt = (
                 ("Generating structured AI minutes in background; will refresh automatically" if is_generating else "Concise session synced cleanly")
                 if en_sc else
@@ -4799,11 +4817,24 @@ class HistoryDialog(QDialog):
             update_history_item(sid, lambda d, p=new_pinned: {**d, "pinned": p})
         else:
             self._save_history()
-        if self._current is target_data or (sid and self._current and sid == str(self._current.get("session_id") or "")):
+        cur_sid = str(self._current.get("session_id") or "") if self._current else ""
+        is_cur = (self._current is target_data) or (bool(sid) and sid == cur_sid)
+        if is_cur and self._current is not None:
             self._current["pinned"] = new_pinned
-        self._load_list(focus_session_id=sid or None)
-        if self._current is target_data:
-            self._show_meeting(self._current)
+        keep_focus = cur_sid or sid or None
+        self._load_list(focus_session_id=keep_focus)
+        if is_cur and hasattr(self, "btn_pin_meeting"):
+            self.btn_pin_meeting.setIcon(self._make_hdr_icon("pin", C.accent if new_pinned else C_SUB))
+            self.btn_pin_meeting.setStyleSheet(
+                f"QPushButton{{background:{C.accent_tint if new_pinned else 'transparent'};"
+                f" border:1px solid {C.accent if new_pinned else 'transparent'}; border-radius:{R.sm}px;}}"
+                f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.line_subtle};}}"
+            )
+            self.btn_pin_meeting.setToolTip(
+                ("Unpin Meeting" if new_pinned else "Pin to Top")
+                if en else
+                ("取消置顶" if new_pinned else "置顶会议")
+            )
         self._show_toast(
             ("Pinned to top" if new_pinned else "Unpinned") if en else ("已置顶会议" if new_pinned else "已取消置顶")
         )
@@ -5143,9 +5174,9 @@ class HistoryDialog(QDialog):
         hl.addStretch()
         return bar
 
-    def _build_ask_meeting_card(self, data: Dict, groups: List[Dict], slides: List[Dict], min_md: str, en: bool) -> QFrame:
+    def _build_ask_meeting_card(self, data: Dict, groups: List[Dict], slides: List[Dict], min_md, en: bool) -> QFrame:
         """Sleek local-LLM Ask Meeting Q&A card grounded in the current session."""
-        sid = str(data.get("session_id") or "")
+        sid = str(data.get("session_id") or data.get("session_dir") or id(data))
         card = QFrame()
         card.setObjectName("ask_meeting_card")
         card.setStyleSheet(
@@ -5169,6 +5200,7 @@ class HistoryDialog(QDialog):
             f"QLineEdit{{background:{C.bg_sunken}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
             f" border-radius:8px; padding:0 12px; font-family:{FONT}; font-size:12.5px;}}"
             f"QLineEdit:focus{{border-color:{C.accent}; background:{C.bg_surface};}}"
+            f"QLineEdit:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
         )
         btn_ask = _pill_button("Ask" if en else "提问", primary=True)
         btn_ask.setFixedHeight(32)
@@ -5196,6 +5228,7 @@ class HistoryDialog(QDialog):
             f"QPushButton{{background:{C.bg_sunken}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
             f" border-radius:12px; padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
             f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
+            f"QPushButton:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
         )
 
         # Answer container (hidden until first question)
@@ -5209,29 +5242,69 @@ class HistoryDialog(QDialog):
         al.setSpacing(6)
 
         ans_hdr = QHBoxLayout()
+        ans_hdr.setSpacing(6)
         lbl_ans_tag = _label("✦ Local AI Answer" if en else "✦ 本地 AI 回答", 11.5, C.accent, 600)
-        btn_copy_ans = _pill_button("Copy" if en else "复制回答", primary=False)
+        btn_copy_ans = QPushButton("Copy" if en else "复制回答")
         btn_copy_ans.setFixedHeight(24)
+        btn_copy_ans.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_copy_ans.setStyleSheet(
+            f"QPushButton{{background:{C.bg_surface}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
+            f" border-radius:6px; padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_strong};}}"
+        )
+        btn_copy_ans.hide()
+        btn_close_ans = QPushButton("×")
+        btn_close_ans.setFixedSize(24, 24)
+        btn_close_ans.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close_ans.setToolTip("Collapse answer" if en else "收起回答")
+        btn_close_ans.setStyleSheet(
+            f"QPushButton{{background:transparent; color:{C.ink_tertiary}; border:none; border-radius:6px;"
+            f" font-family:{FONT}; font-size:14px; font-weight:600;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary};}}"
+        )
+
+        def _dismiss_answer():
+            ans_wrap.hide()
+            cached = self._ask_ai_cache.get(sid)
+            if cached is not None:
+                cached["dismissed"] = True
+
+        btn_close_ans.clicked.connect(_dismiss_answer)
         ans_hdr.addWidget(lbl_ans_tag)
         ans_hdr.addStretch()
         ans_hdr.addWidget(btn_copy_ans)
+        ans_hdr.addWidget(btn_close_ans)
         al.addLayout(ans_hdr)
 
-        ans_browser = _AutoHeightBrowser()
-        ans_browser.setMaximumHeight(260)
-        ans_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        ans_browser = _AutoHeightBrowser(min_height=44, max_height=210)
+        ans_browser.setStyleSheet(
+            "QTextBrowser{background:transparent; border:none;}"
+            "QScrollBar:vertical{width:5px; background:transparent; margin:2px 0;}"
+            "QScrollBar::handle:vertical{background:rgba(148,163,184,0.45); border-radius:2.5px; min-height:24px;}"
+            "QScrollBar::handle:vertical:hover{background:rgba(100,116,139,0.75);}"
+            "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
+            "QScrollBar::add-page, QScrollBar::sub-page{background:transparent;}"
+        )
         al.addWidget(ans_browser)
         ans_wrap.hide()
 
+        chip_btns: List[QPushButton] = []
         state_rec = {
             "inp": inp,
             "btn_ask": btn_ask,
+            "chip_btns": chip_btns,
             "ans_wrap": ans_wrap,
             "ans_browser": ans_browser,
             "btn_copy": btn_copy_ans,
             "last_md": "",
         }
         self._ask_ai_state[sid] = state_rec
+
+        def _cleanup_ref(_obj=None, _sid=sid, _rec=state_rec):
+            if self._ask_ai_state.get(_sid) is _rec:
+                self._ask_ai_state.pop(_sid, None)
+
+        card.destroyed.connect(_cleanup_ref)
 
         def _copy_answer():
             txt = str(state_rec.get("last_md") or "").strip()
@@ -5242,15 +5315,28 @@ class HistoryDialog(QDialog):
         btn_copy_ans.clicked.connect(_copy_answer)
 
         def _submit_question(q_text: Optional[str] = None):
+            cached = self._ask_ai_cache.get(sid)
+            if not btn_ask.isEnabled() or (cached and cached.get("pending")):
+                return
             q = (q_text if q_text is not None else inp.text()).strip()
             if not q:
                 return
+            self._ask_ai_cache[sid] = {
+                "pending": True,
+                "question": q,
+                "ok": False,
+                "answer_md": "",
+                "dismissed": False,
+            }
             inp.setText(q)
             btn_ask.setEnabled(False)
             inp.setEnabled(False)
+            for cb in chip_btns:
+                cb.setEnabled(False)
+            btn_copy_ans.hide()
             ans_wrap.show()
             ans_browser.setHtml(
-                f"<p style='color:{C.ink_tertiary}; font-size:12.5px;'>"
+                f"<p style='color:{C.ink_tertiary}; font-size:12.5px; margin:2px 0;'>"
                 + ("Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...")
                 + "</p>"
             )
@@ -5258,6 +5344,7 @@ class HistoryDialog(QDialog):
 
             title_s = derive_meeting_title(data)
             lang_s = get_language()
+            cur_min_md = min_md[0] if isinstance(min_md, list) else str(min_md or "")
 
             def _bg_ask():
                 try:
@@ -5267,7 +5354,7 @@ class HistoryDialog(QDialog):
                         title=title_s,
                         transcripts=groups,
                         slides=slides,
-                        minutes_md=min_md,
+                        minutes_md=cur_min_md,
                         language=lang_s,
                     )
                 except Exception as exc:
@@ -5283,37 +5370,82 @@ class HistoryDialog(QDialog):
         inp.returnPressed.connect(lambda: _submit_question())
 
         for chip_lbl, chip_q in prompts:
-            c_btn = QPushButton(chip_lbl)
+            c_btn = QPushButton(re.sub(r"(?<!&)&(?!&)", "&&", chip_lbl))
             c_btn.setFixedHeight(24)
             c_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             c_btn.setStyleSheet(chip_css)
             c_btn.clicked.connect(lambda _=False, q=chip_q: _submit_question(q))
+            chip_btns.append(c_btn)
             chip_row.addWidget(c_btn)
         chip_row.addStretch()
         cl.addLayout(chip_row)
         cl.addWidget(ans_wrap)
+
+        # Restore in-flight or completed Q&A state if user switched meetings and returned
+        prev = self._ask_ai_cache.get(sid)
+        if prev:
+            prev_q = str(prev.get("question") or "")
+            if prev_q:
+                inp.setText(prev_q)
+            if prev.get("pending"):
+                btn_ask.setEnabled(False)
+                inp.setEnabled(False)
+                for cb in chip_btns:
+                    cb.setEnabled(False)
+                btn_copy_ans.hide()
+                ans_wrap.show()
+                ans_browser.setHtml(
+                    f"<p style='color:{C.ink_tertiary}; font-size:12.5px; margin:2px 0;'>"
+                    + ("Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...")
+                    + "</p>"
+                )
+                ans_browser._sync_height()
+            elif prev.get("answer_md") and not prev.get("dismissed"):
+                ans_wrap.show()
+                if prev.get("ok"):
+                    state_rec["last_md"] = str(prev["answer_md"])
+                    btn_copy_ans.show()
+                    ans_browser.setHtml(_md_to_html(state_rec["last_md"]))
+                else:
+                    state_rec["last_md"] = ""
+                    btn_copy_ans.hide()
+                    ans_browser.setHtml(
+                        f"<p style='color:{C.rec}; font-size:12.5px; margin:2px 0;'>{_html.escape(str(prev['answer_md']))}</p>"
+                    )
+                ans_browser._sync_height()
+
         return card
 
     @Slot(str, bool, str)
     def _on_ask_ai_done(self, session_id: str, ok: bool, answer_md: str):
+        cached = self._ask_ai_cache.setdefault(session_id, {})
+        cached["pending"] = False
+        cached["ok"] = bool(ok)
+        cached["answer_md"] = str(answer_md)
+        cached["dismissed"] = False
+
         rec = self._ask_ai_state.get(session_id)
         if not rec:
             return
         try:
             rec["btn_ask"].setEnabled(True)
             rec["inp"].setEnabled(True)
+            for cb in rec.get("chip_btns") or []:
+                cb.setEnabled(True)
             rec["ans_wrap"].show()
             if ok:
                 rec["last_md"] = answer_md
+                rec["btn_copy"].show()
                 rec["ans_browser"].setHtml(_md_to_html(answer_md))
             else:
                 rec["last_md"] = ""
+                rec["btn_copy"].hide()
                 rec["ans_browser"].setHtml(
-                    f"<p style='color:{G.rec}; font-size:12.5px;'>{html.escape(answer_md)}</p>"
+                    f"<p style='color:{C.rec}; font-size:12.5px; margin:2px 0;'>{_html.escape(answer_md)}</p>"
                 )
             rec["ans_browser"]._sync_height()
         except RuntimeError:
-            pass
+            self._ask_ai_state.pop(session_id, None)
 
     def _rebuild_minutes_tab_inplace(self):
         """Rebuilds only tab 0 (minutes page) without touching audio playback or active tab."""
@@ -6163,7 +6295,7 @@ class HistoryDialog(QDialog):
             btn_empty_mic.clicked.connect(self._prompt_record_speaker_mic)
             cta_row.addWidget(btn_empty_mic)
 
-            btn_empty_add = QPushButton("Import Audio & Photo" if en_sp else "手动导入音频与照片")
+            btn_empty_add = QPushButton("Import Audio && Photo" if en_sp else "手动导入音频与照片")
             btn_empty_add.setFixedHeight(36)
             btn_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_empty_add.setStyleSheet(
