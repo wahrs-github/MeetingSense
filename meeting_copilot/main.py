@@ -137,6 +137,7 @@ class MeetingCopilotApp:
         self._current_avatar: str = None
         self._last_committed_utt_id: int = 0
         self._finalize_thread: threading.Thread = None
+        self._finalize_core_busy: bool = False
         self._shutting_down: bool = False
         self._quit_after_finalize: bool = False
         self._force_quit_requested: bool = False
@@ -562,7 +563,7 @@ class MeetingCopilotApp:
     ):
         if self.floating_ball.state != "idle" or self._shutting_down:
             return
-        if self._finalize_thread is not None and self._finalize_thread.is_alive():
+        if self._finalize_core_busy:
             self.tray.showMessage(
                 "MeetingSense",
                 "Previous meeting is still finalizing, please wait a few seconds."
@@ -1048,6 +1049,7 @@ class MeetingCopilotApp:
         self.video_recorder = None
 
         # Finalize in background thread so UI never freezes
+        self._finalize_core_busy = True
         self._finalize_thread = threading.Thread(target=self._finalize_worker, args=(snap,), daemon=True)
         self._finalize_thread.start()
 
@@ -1269,6 +1271,7 @@ class MeetingCopilotApp:
             emitted_open = False
             if not self._quit_after_finalize:
                 try:
+                    self._finalize_core_busy = False
                     self.bus.finalize_completed.emit(session_id)
                     emitted_open = True
                 except Exception:
@@ -1390,6 +1393,7 @@ class MeetingCopilotApp:
             import traceback
             print(f"[Meeting Copilot] Finalize worker failed: {e}\n{traceback.format_exc()}")
         finally:
+            self._finalize_core_busy = False
             # Only delete active_session.json / live_context.json if they still belong to THIS session
             for stale_file in (DATA_DIR / "active_session.json", DATA_DIR / "live_context.json"):
                 try:
@@ -1620,6 +1624,7 @@ class MeetingCopilotApp:
             "vision_analyzer": None,
             "video_recorder": None,
         }
+        self._finalize_core_busy = True
         self._finalize_thread = threading.Thread(target=self._finalize_worker, args=(snap,), daemon=True)
         self._finalize_thread.start()
 
@@ -1771,7 +1776,7 @@ def main():
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "MeetingSense.Copilot.Desktop.1.0"
+                "MeetingSense"
             )
         except Exception:
             pass

@@ -89,7 +89,7 @@ if sys.platform == "win32":
         if hwnd:
             ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            "MeetingSense.Copilot.Desktop.1.0"
+            "MeetingSense"
         )
     except Exception:
         pass
