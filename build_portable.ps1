@@ -37,8 +37,8 @@ Write-Host "[1/4] Copying meeting_copilot code, ffmpeg, llama-server, and small 
 $mcSrc = Join-Path $SrcRoot "meeting_copilot"
 $mcDst = Join-Path $OutDir "meeting_copilot"
 & robocopy $mcSrc $mcDst /E /MT:8 /NFL /NDL /NJH /NJS /NC /NS `
-    /XD "__pycache__" "data" "ov_cache" "sherpa-onnx-paraformer-zh-small-2024-03-09" `
-    /XF "*.gguf" "*.pyc" "*.log" "*.bak" | Out-Null
+    /XD "__pycache__" "data" "ov_cache" "whisper" "sherpa-onnx-paraformer-zh-small-2024-03-09" `
+    /XF "*.gguf" "*.pyc" "*.log" "*.bak" "*.tar.bz2" | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "robocopy meeting_copilot failed with code $LASTEXITCODE" }
 
 # 3. Link active Qwen4-35B-A3B shards (0 extra space on NTFS; real full files when copied to USB/SSD)
