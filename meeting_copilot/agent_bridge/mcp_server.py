@@ -47,7 +47,10 @@ def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
         return {"status": "stopping", "message": "已发送会议停止信号，后台正在整理纪要与PDF。"}
 
     elif tool_name == "get_meeting_context":
-        last_minutes = float(arguments.get("last_minutes", 3.0) or 3.0)
+        try:
+            last_minutes = float(arguments.get("last_minutes", 3.0) or 3.0)
+        except (TypeError, ValueError):
+            last_minutes = 3.0
         live_file = DATA_DIR / "live_context.json"
         if not live_file.exists():
             return {"status": "idle", "message": "当前未在录制会议或无实时上下文。"}
@@ -85,7 +88,12 @@ def handle_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any
     elif tool_name == "save_minutes":
         from meeting_copilot.agent_bridge.antigravity_bridge import save_ai_minutes
         from meeting_copilot.config import RECORDINGS_DIR
-        sid = str(arguments.get("session_id", "")).strip()
+        sid = str(arguments.get("session_id", "") or "").strip()
+        if not sid:
+            history = load_history()
+            if not history:
+                return {"error": "暂无已完成的会议记录。"}
+            sid = str(history[0].get("session_id") or "").strip()
         if not sid or any(tok in sid for tok in ("/", "\\", "..")) or not _is_contained_path(RECORDINGS_DIR / sid):
             return {"error": "无效的会议 ID 或路径越界。"}
         path = save_ai_minutes(sid, str(arguments.get("markdown", "")))

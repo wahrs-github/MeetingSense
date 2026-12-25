@@ -76,6 +76,8 @@ class WorkerSignalBridge(QObject):
     slide_captured = Signal(dict)                       # slide entry dict
     slide_ocr_updated = Signal(dict)                    # deferred OCR completion dict
     finalize_completed = Signal(str)                    # emitted with session_id when post-processing finishes
+    session_background_updated = Signal(str)            # emitted when deferred MP4/PDF/translations finish
+    tray_message_requested = Signal(str, str)           # (title, message) thread-safe tray toast
     minutes_stream_chunk = Signal(str, str, str)        # (session_id, stage, accumulated_md)
     minutes_stage_changed = Signal(str, str, str)       # (session_id, stage, template_id)
 
@@ -100,6 +102,8 @@ class MeetingCopilotApp:
         self.bus.slide_captured.connect(self._gui_on_slide_captured)
         self.bus.slide_ocr_updated.connect(self._gui_on_slide_ocr_updated)
         self.bus.finalize_completed.connect(self._gui_on_finalize_completed)
+        self.bus.session_background_updated.connect(self._gui_on_session_background_updated)
+        self.bus.tray_message_requested.connect(self._gui_on_tray_message)
         self.bus.minutes_stream_chunk.connect(self._gui_on_minutes_stream_chunk)
         self.bus.minutes_stage_changed.connect(self._gui_on_minutes_stage_changed)
         self._live_minutes_stream_state: Dict[str, Dict[str, str]] = {}
@@ -137,7 +141,9 @@ class MeetingCopilotApp:
         self._current_avatar: str = None
         self._last_committed_utt_id: int = 0
         self._finalize_thread: threading.Thread = None
+        self._finalize_threads: List[threading.Thread] = []
         self._finalize_core_busy: bool = False
+        self._finalize_core_owner: Optional[str] = None
         self._shutting_down: bool = False
         self._quit_after_finalize: bool = False
         self._force_quit_requested: bool = False
@@ -1041,6 +1047,7 @@ class MeetingCopilotApp:
             "session_dir": self.session_dir,
             "started_at": self.started_at,
             "start_timestamp": self.start_timestamp,
+            "language": str(self.settings.get("language") or "zh").strip().lower(),
             "paused_total_sec": float(self._session_paused_total),
             "bookmarks": list(self._session_bookmarks),
             "current_avatar": self._current_avatar,
@@ -1056,7 +1063,10 @@ class MeetingCopilotApp:
 
         # Finalize in background thread so UI never freezes
         self._finalize_core_busy = True
+        self._finalize_core_owner = snap.get("session_id")
+        self._finalize_threads = [t for t in self._finalize_threads if t.is_alive()]
         self._finalize_thread = threading.Thread(target=self._finalize_worker, args=(snap,), daemon=True)
+        self._finalize_threads.append(self._finalize_thread)
         self._finalize_thread.start()
 
     def _finalize_worker(self, snap: dict):
@@ -1092,7 +1102,7 @@ class MeetingCopilotApp:
                 duration_sec = max(1, int(round(max(1.0, (time.time() - start_ts) - paused_total))))
             mins = duration_sec // 60
             secs = duration_sec % 60
-            session_lang_pre = str(self.settings.get("language") or "zh").strip().lower()
+            session_lang_pre = str(snap.get("language") or self.settings.get("language") or "zh").strip().lower()
             if session_lang_pre.startswith("en"):
                 duration_str = f"{mins}m {secs}s" if mins > 0 else f"{secs}s"
             else:
@@ -1141,7 +1151,7 @@ class MeetingCopilotApp:
 
             # Full-Session High-Fidelity Refinement Pass:
             # Scans raw_audio.wav with natural sentence boundaries + timestamp-aligned face timeline + mic/sys source tracks
-            session_lang = str(self.settings.get("language") or "zh").strip().lower()
+            session_lang = str(snap.get("language") or self.settings.get("language") or "zh").strip().lower()
             raw_mic_wav = session_dir / "raw_audio_mic.wav"
             raw_sys_wav = session_dir / "raw_audio_sys.wav"
             offline_refined_ok = False
@@ -1261,7 +1271,9 @@ class MeetingCopilotApp:
             emitted_open = False
             if not self._quit_after_finalize:
                 try:
-                    self._finalize_core_busy = False
+                    if self._finalize_core_owner == session_id:
+                        self._finalize_core_busy = False
+                        self._finalize_core_owner = None
                     self.bus.finalize_completed.emit(session_id)
                     emitted_open = True
                 except Exception:
@@ -1395,11 +1407,18 @@ class MeetingCopilotApp:
             else:
                 final_entry.setdefault("template_id", default_tpl)
                 add_history_entry(final_entry)
+            if emitted_open and not self._shutting_down:
+                try:
+                    self.bus.session_background_updated.emit(session_id)
+                except Exception:
+                    pass
         except Exception as e:
             import traceback
             print(f"[Meeting Copilot] Finalize worker failed: {e}\n{traceback.format_exc()}")
         finally:
-            self._finalize_core_busy = False
+            if self._finalize_core_owner == session_id:
+                self._finalize_core_busy = False
+                self._finalize_core_owner = None
             # Only delete active_session.json / live_context.json if they still belong to THIS session
             for stale_file in (DATA_DIR / "active_session.json", DATA_DIR / "live_context.json"):
                 try:
@@ -1455,6 +1474,18 @@ class MeetingCopilotApp:
             return
         self.on_history_requested(focus_session_id=session_id or self.session_id)
 
+    def _gui_on_session_background_updated(self, session_id: str):
+        if self.history_dialog is not None and not self.history_dialog.isHidden():
+            if hasattr(self.history_dialog, "refresh_session_from_disk"):
+                self.history_dialog.refresh_session_from_disk(session_id)
+
+    def _gui_on_tray_message(self, title: str, message: str):
+        if getattr(self, "tray", None):
+            try:
+                self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 3000)
+            except Exception:
+                pass
+
     def _on_manual_unload_llm(self):
         def _bg_unload():
             from meeting_copilot.agent_bridge.antigravity_bridge import unload_local_llama_server
@@ -1467,10 +1498,7 @@ class MeetingCopilotApp:
                 else:
                     msg = "No idle local LLM running (or currently generating)." if en else "当前无空闲本地大模型（或正在生成纪要中）。"
                 try:
-                    QTimer.singleShot(
-                        0,
-                        lambda m=msg: self.tray.showMessage(title, m, QSystemTrayIcon.MessageIcon.Information, 3000),
-                    )
+                    self.bus.tray_message_requested.emit(title, msg)
                 except Exception:
                     pass
 
@@ -1510,7 +1538,7 @@ class MeetingCopilotApp:
                 return
             return
 
-        if st == "finalizing" or (self._finalize_thread is not None and self._finalize_thread.is_alive()):
+        if st == "finalizing" or any(t.is_alive() for t in self._finalize_threads):
             choice = show_flagship_alert(
                 title="Finalizing Meeting" if en else "正在生成会议纪要",
                 message=(
@@ -1631,7 +1659,10 @@ class MeetingCopilotApp:
             "video_recorder": None,
         }
         self._finalize_core_busy = True
+        self._finalize_core_owner = snap.get("session_id")
+        self._finalize_threads = [t for t in self._finalize_threads if t.is_alive()]
         self._finalize_thread = threading.Thread(target=self._finalize_worker, args=(snap,), daemon=True)
+        self._finalize_threads.append(self._finalize_thread)
         self._finalize_thread.start()
 
     def shutdown(self):
@@ -1661,9 +1692,13 @@ class MeetingCopilotApp:
                     pass
                 setattr(self, comp_name, None)
 
-        if self._finalize_thread is not None and self._finalize_thread.is_alive():
+        active_fin = [t for t in self._finalize_threads if t.is_alive()]
+        if active_fin:
             join_sec = 3.0 if self._force_quit_requested else 30.0
-            self._finalize_thread.join(timeout=join_sec)
+            deadline = time.monotonic() + join_sec
+            for t in active_fin:
+                rem = max(0.2, deadline - time.monotonic())
+                t.join(timeout=rem)
 
         try:
             if self.history_dialog is not None:

@@ -831,7 +831,14 @@ def ensure_local_llama_server(wait: bool = False, max_wait_sec: float = 75.0) ->
             log_file = None
             try:
                 DATA_DIR.mkdir(parents=True, exist_ok=True)
-                log_file = open(DATA_DIR / "llama_server.log", "a", encoding="utf-8", errors="replace")
+                log_path = DATA_DIR / "llama_server.log"
+                if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+                    bak_path = DATA_DIR / "llama_server.log.1"
+                    try:
+                        os.replace(str(log_path), str(bak_path))
+                    except Exception:
+                        pass
+                log_file = open(log_path, "a", encoding="utf-8", errors="replace")
             except Exception:
                 log_file = None
             try:

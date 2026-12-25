@@ -13,6 +13,7 @@ MeetingSense 会议纪要与回放中心（macOS Sequoia / 飞书妙记 / Apple 
 """
 
 import html as _html
+import json
 import math
 import os
 import re
@@ -620,10 +621,6 @@ class _AutoHeightBrowser(QTextBrowser):
         if self._max_h is not None:
             h = min(h, self._max_h)
         return h
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._sync_height()
 
     def sizeHint(self) -> QSize:
         w = self.width() if self.width() > 0 else 280
@@ -1494,10 +1491,16 @@ class WinSlideLightbox(QDialog):
             btn_cp.setIconSize(QSize(17, 13))
             btn_cp.setFixedHeight(30)
 
+            def _safe_restore_copy():
+                try:
+                    btn_cp.setText(copy_default)
+                except RuntimeError:
+                    pass
+
             def _do_copy_ocr():
                 QApplication.clipboard().setText(ocr_text)
                 btn_cp.setText("Copied" if en else "已复制")
-                QTimer.singleShot(1400, lambda: btn_cp.setText(copy_default))
+                QTimer.singleShot(1400, _safe_restore_copy)
 
             btn_cp.clicked.connect(_do_copy_ocr)
             ol.addWidget(btn_cp, 0, Qt.AlignmentFlag.AlignTop)
@@ -2142,6 +2145,7 @@ class _VideoPlaybackDialog(QDialog):
         if self._player is not None:
             try:
                 self._player.stop()
+                self._player.setSource(QUrl())
             except Exception:
                 pass
         super().closeEvent(event)
@@ -4679,65 +4683,73 @@ class HistoryDialog(QDialog):
             return
 
         cur_id = str(data.get("session_id") or "")
+        inflight_tr = self.__dict__.setdefault("_backfill_tr_inflight", set())
+        tr_key = cur_id or str(id(data))
+        if tr_key in inflight_tr:
+            return
+        inflight_tr.add(tr_key)
 
         def _worker():
             filled: Dict[int, str] = {}
-            for idx, txt, ctx in missing_indices:
-                try:
-                    tr_val = translate_for_target(txt, target_lang=target_lang, prev_context=ctx)
-                    if tr_val:
-                        transcripts[idx]["translation"] = tr_val
-                        filled[idx] = tr_val
-                        seg_st = float(transcripts[idx].get("start", 0.0) or 0.0)
-                        try:
-                            self._backfill_tr_ready.emit(cur_id, seg_st)
-                        except RuntimeError:
-                            return
-                except Exception:
-                    pass
+            try:
+                for idx, txt, ctx in missing_indices:
+                    try:
+                        tr_val = translate_for_target(txt, target_lang=target_lang, prev_context=ctx)
+                        if tr_val:
+                            transcripts[idx]["translation"] = tr_val
+                            filled[idx] = tr_val
+                            seg_st = float(transcripts[idx].get("start", 0.0) or 0.0)
+                            try:
+                                self._backfill_tr_ready.emit(cur_id, seg_st)
+                            except RuntimeError:
+                                return
+                    except Exception:
+                        pass
 
-            if filled:
-                try:
-                    def _merge_translations(entry: Dict) -> Dict:
-                        cur_t = list(entry.get("transcripts") or [])
-                        for i, zh_val in filled.items():
-                            if 0 <= i < len(cur_t):
-                                seg_copy = dict(cur_t[i])
-                                if not str(seg_copy.get("translation") or "").strip():
-                                    seg_copy["translation"] = zh_val
-                                cur_t[i] = seg_copy
-                        return {**entry, "transcripts": cur_t}
+                if filled:
+                    try:
+                        def _merge_translations(entry: Dict) -> Dict:
+                            cur_t = list(entry.get("transcripts") or [])
+                            for i, zh_val in filled.items():
+                                if 0 <= i < len(cur_t):
+                                    seg_copy = dict(cur_t[i])
+                                    if not str(seg_copy.get("translation") or "").strip():
+                                        seg_copy["translation"] = zh_val
+                                    cur_t[i] = seg_copy
+                            return {**entry, "transcripts": cur_t}
 
-                    if cur_id:
-                        update_history_item(cur_id, _merge_translations)
-                    else:
-                        from meeting_copilot.config import save_history, load_history
-                        hist = load_history()
-                        for h_item in hist:
-                            if h_item.get("session_id") == data.get("session_id"):
-                                h_item["transcripts"] = _merge_translations(h_item)["transcripts"]
-                                break
-                        save_history(hist)
+                        if cur_id:
+                            update_history_item(cur_id, _merge_translations)
+                        else:
+                            from meeting_copilot.config import save_history, load_history
+                            hist = load_history()
+                            for h_item in hist:
+                                if h_item.get("session_id") == data.get("session_id"):
+                                    h_item["transcripts"] = _merge_translations(h_item)["transcripts"]
+                                    break
+                            save_history(hist)
 
-                    s_dir = data.get("session_dir")
-                    if s_dir and Path(s_dir).exists():
-                        from meeting_copilot.agent_bridge.antigravity_bridge import build_meeting_markdown
-                        from meeting_copilot.config import _atomic_write_text
-                        md_path = Path(s_dir) / "meeting_minutes.md"
-                        if md_path.exists():
-                            new_md = build_meeting_markdown(
-                                session_id=cur_id,
-                                title=str(data.get("title", "会议纪要")),
-                                started_at=str(data.get("date", "")),
-                                ended_at=str(data.get("date", "")),
-                                duration_str=str(data.get("duration", "")),
-                                transcripts=transcripts,
-                                slides=data.get("slides") or [],
-                                slides_pdf_path=str(data.get("slides_pdf_path") or ""),
-                            )
-                            _atomic_write_text(md_path, new_md)
-                except Exception as e:
-                    print(f"[HistoryDialog] Backfill persistence error: {e}")
+                        s_dir = data.get("session_dir")
+                        if s_dir and Path(s_dir).exists():
+                            from meeting_copilot.agent_bridge.antigravity_bridge import build_meeting_markdown
+                            from meeting_copilot.config import _atomic_write_text
+                            md_path = Path(s_dir) / "meeting_minutes.md"
+                            if md_path.exists():
+                                new_md = build_meeting_markdown(
+                                    session_id=cur_id,
+                                    title=str(data.get("title", "会议纪要")),
+                                    started_at=str(data.get("date", "")),
+                                    ended_at=str(data.get("date", "")),
+                                    duration_str=str(data.get("duration", "")),
+                                    transcripts=transcripts,
+                                    slides=data.get("slides") or [],
+                                    slides_pdf_path=str(data.get("slides_pdf_path") or ""),
+                                )
+                                _atomic_write_text(md_path, new_md)
+                    except Exception as e:
+                        print(f"[HistoryDialog] Backfill persistence error: {e}")
+            finally:
+                inflight_tr.discard(tr_key)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -5894,19 +5906,22 @@ class HistoryDialog(QDialog):
         def _bg():
             sugg: List[Dict[str, str]] = []
             try:
-                from meeting_copilot.agent_bridge.antigravity_bridge import suggest_meeting_questions_local_llm
-                sugg = suggest_meeting_questions_local_llm(title_s, str(md or ""), groups, language=lang_key)
-            except Exception:
-                sugg = []
-            if sugg:
                 try:
-                    update_history_item(sid, lambda d, s=sugg: {**d, "qa_suggestions": s, "qa_suggestions_lang": lang_key})
+                    from meeting_copilot.agent_bridge.antigravity_bridge import suggest_meeting_questions_local_llm
+                    sugg = suggest_meeting_questions_local_llm(title_s, str(md or ""), groups, language=lang_key)
                 except Exception:
+                    sugg = []
+                if sugg:
+                    try:
+                        update_history_item(sid, lambda d, s=sugg: {**d, "qa_suggestions": s, "qa_suggestions_lang": lang_key})
+                    except Exception:
+                        pass
+                try:
+                    self._ask_sugg_ready.emit(sid, json.dumps(sugg, ensure_ascii=False), lang_key)
+                except RuntimeError:
                     pass
-            try:
-                self._ask_sugg_ready.emit(sid, json.dumps(sugg, ensure_ascii=False), lang_key)
-            except RuntimeError:
-                pass
+            finally:
+                inflight.discard(sid)
 
         threading.Thread(target=_bg, daemon=True, name="AskSuggestLLM").start()
 
@@ -6485,7 +6500,7 @@ class HistoryDialog(QDialog):
 
     @Slot(str, bool, str)
     def _on_ask_ai_done(self, session_id: str, ok: bool, answer_md: str):
-        self._ask_ai_pending.pop(session_id, None)
+        pending_q = self._ask_ai_pending.pop(session_id, None)
         self._ask_ai_stream_buf.pop(session_id, None)
         target_data = None
         if self._current and str(self._current.get("session_id") or self._current.get("session_dir") or "") == session_id:
@@ -6499,14 +6514,57 @@ class HistoryDialog(QDialog):
         if ok:
             self._ask_ai_errors.pop(session_id, None)
             hist = self._get_session_qa_history(target_data)
-            now_hm = datetime.now().strftime("%H:%M")
-            hist.append({"role": "assistant", "content": str(answer_md), "ts": now_hm})
-            self._persist_session_qa_history(session_id, hist)
+            # Only append assistant reply if matching user turn still exists (guard against mid-flight clear)
+            if hist and hist[-1].get("role") == "user":
+                now_hm = datetime.now().strftime("%H:%M")
+                hist.append({"role": "assistant", "content": str(answer_md), "ts": now_hm})
+                self._persist_session_qa_history(session_id, hist)
         else:
             self._ask_ai_errors[session_id] = str(answer_md)
+            # Roll back unanswered trailing user turn so retries never leave consecutive user turns
+            hist = self._get_session_qa_history(target_data)
+            if hist and hist[-1].get("role") == "user" and (not pending_q or hist[-1].get("content") == pending_q):
+                hist.pop()
+                self._persist_session_qa_history(session_id, hist)
 
         if self._current and str(self._current.get("session_id") or self._current.get("session_dir") or "") == session_id:
             self._refresh_ask_drawer()
+
+    def refresh_session_from_disk(self, session_id: str):
+        """Refreshes background-updated media (MP4/PDF) & deferred translations for an open meeting in-place."""
+        if not session_id:
+            return
+        fresh_list = load_history()
+        fresh_item = next((d for d in fresh_list if str(d.get("session_id") or "") == session_id), None)
+        if not fresh_item:
+            return
+        for idx, it in enumerate(self.history_items):
+            if str(it.get("session_id") or "") == session_id:
+                self.history_items[idx] = fresh_item
+                break
+        if not self._current or str(self._current.get("session_id") or "") != session_id:
+            return
+        self._current.update({
+            k: fresh_item[k]
+            for k in ("final_video_path", "slides_pdf_path", "transcripts", "minutes_md_path")
+            if k in fresh_item
+        })
+        if hasattr(self, "audio_player"):
+            self.audio_player.set_video_available(bool(self._resolve_session_video(self._current)))
+        if hasattr(self, "btn_pdf"):
+            pdf = self._current.get("slides_pdf_path")
+            slides = self._current.get("slides") or []
+            self.btn_pdf.setEnabled(bool(pdf and Path(str(pdf)).exists()) or bool(slides))
+        # Refresh transcript cards in-place if new translations arrived
+        groups = clean_transcripts(self._current.get("transcripts") or [])
+        self._groups = groups
+        for card in self._transcript_cards:
+            for g in groups:
+                if abs(float(g.get("start", -1.0) or -1.0) - card.start_sec) < 0.25:
+                    tr_txt = str(g.get("translation") or "").strip()
+                    if tr_txt and hasattr(card, "set_translation"):
+                        card.set_translation(tr_txt)
+                    break
 
     def _append_ask_answer_to_minutes(self, question: str, answer_md: str):
         if not self._current or not answer_md.strip():
@@ -6723,6 +6781,18 @@ class HistoryDialog(QDialog):
         if sdir.exists():
             lang_cur = get_language()
 
+            def _safe_emit_stream(acc: str):
+                try:
+                    self._minutes_stream_sig.emit(sid, "full", acc)
+                except RuntimeError:
+                    cancel_ev.set()
+
+            def _safe_emit_stage(st_val: str):
+                try:
+                    self._minutes_stage_sig.emit(sid, st_val, tpl_id)
+                except RuntimeError:
+                    pass
+
             def _run_gen():
                 try:
                     res = auto_generate_and_save_minutes(
@@ -6735,15 +6805,15 @@ class HistoryDialog(QDialog):
                         slides_pdf_path=pdf,
                         language=lang_cur,
                         template_id=tpl_id,
-                        on_delta=lambda acc: self._minutes_stream_sig.emit(sid, "full", acc),
+                        on_delta=_safe_emit_stream,
                         cancel_event=cancel_ev,
                     )
                     if not cancel_ev.is_set():
-                        self._minutes_stage_sig.emit(sid, "full_ready" if res else "error", tpl_id)
+                        _safe_emit_stage("full_ready" if res else "error")
                 except Exception as e:
                     print(f"[HistoryDialog] Template streaming regen error: {e}")
                     if not cancel_ev.is_set():
-                        self._minutes_stage_sig.emit(sid, "error", tpl_id)
+                        _safe_emit_stage("error")
 
             threading.Thread(target=_run_gen, daemon=True).start()
 
@@ -6837,9 +6907,15 @@ class HistoryDialog(QDialog):
                     output_path=out_p,
                     language=lang_cur,
                 )
-                self._bg_toast_requested.emit(f"{tr('hist_export_docx_ok')}：{out_p.name}")
+                try:
+                    self._bg_toast_requested.emit(f"{tr('hist_export_docx_ok')}：{out_p.name}")
+                except RuntimeError:
+                    pass
             except Exception as e:
-                self._bg_toast_requested.emit(f"{tr('hist_export_docx_fail')}: {str(e)[:40]}")
+                try:
+                    self._bg_toast_requested.emit(f"{tr('hist_export_docx_fail')}: {str(e)[:40]}")
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_bg_export, daemon=True).start()
 
@@ -7728,7 +7804,10 @@ class HistoryDialog(QDialog):
                 add_history_entry(init_item)
                 history_saved = True
 
-                self._bg_import_progress.emit(82, "Generating AI meeting minutes..." if is_en_lang else "正在生成智能会议纪要...")
+                try:
+                    self._bg_import_progress.emit(82, "Generating AI meeting minutes..." if is_en_lang else "正在生成智能会议纪要...")
+                except RuntimeError:
+                    pass
 
                 # 4. Generate AI minutes in the exact active UI language
                 try:
@@ -7745,17 +7824,23 @@ class HistoryDialog(QDialog):
                 except Exception:
                     pass
 
-                self._bg_import_progress.emit(100, "")
-                self._bg_import_completed.emit(sid)
+                try:
+                    self._bg_import_progress.emit(100, "")
+                    self._bg_import_completed.emit(sid)
+                except RuntimeError:
+                    pass
             except Exception as e:
                 import traceback
                 traceback.print_exc()
                 if not history_saved and is_path_within_recordings(sdir):
                     shutil.rmtree(sdir, ignore_errors=True)
-                self._bg_import_progress.emit(-1, "")
-                self._bg_toast_requested.emit(
-                    f"Import failed: {str(e)[:40]}" if is_en_lang else f"导入失败: {str(e)[:30]}"
-                )
+                try:
+                    self._bg_import_progress.emit(-1, "")
+                    self._bg_toast_requested.emit(
+                        f"Import failed: {str(e)[:40]}" if is_en_lang else f"导入失败: {str(e)[:30]}"
+                    )
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_bg_import, daemon=True, name="MediaImport").start()
 

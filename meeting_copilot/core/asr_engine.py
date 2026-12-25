@@ -520,10 +520,8 @@ def translate_en_to_zh_hq(
 
 def translate_en_to_zh(text: str, prev_context: str = "", cancel_event: Optional[threading.Event] = None) -> str:
     """Translate English speech into natural Simplified Chinese using contextual Qwen3.6 + fast multi-engine fallback."""
-    tr = translate_en_to_zh_hq(text, prev_context=prev_context, cancel_event=cancel_event)
-    if not tr:
-        tr = translate_en_to_zh_fast(text, cancel_event=cancel_event, budget_sec=4.5)
-    return tr
+    # translate_en_to_zh_hq already falls back to translate_en_to_zh_fast once if local LLM is unavailable
+    return translate_en_to_zh_hq(text, prev_context=prev_context, cancel_event=cancel_event)
 
 
 # ------------------------------------------------------------------
@@ -817,10 +815,8 @@ def translate_zh_to_en_hq(
 
 def translate_zh_to_en(text: str, prev_context: str = "", cancel_event: Optional[threading.Event] = None) -> str:
     """Translate Chinese speech into natural English using contextual Qwen3.6 + fast fallback."""
-    tr = translate_zh_to_en_hq(text, prev_context=prev_context, cancel_event=cancel_event)
-    if not tr:
-        tr = translate_zh_to_en_fast(text, cancel_event=cancel_event, budget_sec=4.5)
-    return tr
+    # translate_zh_to_en_hq already falls back to translate_zh_to_en_fast once if local LLM is unavailable
+    return translate_zh_to_en_hq(text, prev_context=prev_context, cancel_event=cancel_event)
 
 
 def needs_auto_translation(text: str, target_lang: str = "zh") -> bool:
@@ -3120,9 +3116,20 @@ def batch_translate_segments(
                         if isinstance(parsed, list):
                             arr = parsed
                     except Exception:
-                        m = re.search(r"\[[\s\S]*\]", content)
-                        if m:
-                            arr = json.loads(m.group(0))
+                        dec = json.JSONDecoder()
+                        pos = 0
+                        while True:
+                            idx_lb = content.find("[", pos)
+                            if idx_lb < 0:
+                                break
+                            try:
+                                cand, _ = dec.raw_decode(content[idx_lb:])
+                                if isinstance(cand, list) and any(isinstance(x, dict) for x in cand):
+                                    arr = cand
+                                    break
+                            except Exception:
+                                pass
+                            pos = idx_lb + 1
                     if isinstance(arr, list):
                         for item in arr:
                             if not isinstance(item, dict):
