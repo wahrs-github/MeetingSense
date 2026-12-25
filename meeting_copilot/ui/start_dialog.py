@@ -862,12 +862,12 @@ class StartRecordingDialog(QDialog):
         self.cb_ocr_slides.setStyleSheet(chk_style)
         opts_grid.addWidget(self.cb_ocr_slides, 1, 0)
 
-        rec_vid_lbl = "Save meeting video" if get_language() == "en" else "保存会议录像"
+        rec_vid_lbl = "Record video" if get_language() == "en" else "开启录像"
         self.cb_record_video = QCheckBox(rec_vid_lbl)
         self.cb_record_video.setToolTip(
-            "Save camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
+            "Record camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
             if get_language() == "en" else
-            "开启摄像头时同步保存录像文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
+            "开启摄像头时同步录制视频文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
         )
         self.cb_record_video.setChecked(bool(self.settings.get("enable_video_recording", False)))
         self.cb_record_video.setEnabled(self.card_cam.isChecked())
@@ -941,11 +941,11 @@ class StartRecordingDialog(QDialog):
         self.cb_screen_capture.setText(tr("chk_screen_capture"))
         self.cb_ocr_slides.setText(tr("chk_auto_ocr"))
         if hasattr(self, "cb_record_video"):
-            self.cb_record_video.setText("Save meeting video" if get_language() == "en" else "保存会议录像")
+            self.cb_record_video.setText("Record video" if get_language() == "en" else "开启录像")
             self.cb_record_video.setToolTip(
-                "Save camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
+                "Record camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
                 if get_language() == "en" else
-                "开启摄像头时同步保存录像文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
+                "开启摄像头时同步录制视频文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
             )
         self.cb_remember.setText("Remember && auto-start" if get_language() == "en" else "记住选择，下次直接开始")
         self.cb_remember.setToolTip(tr("chk_remember"))
