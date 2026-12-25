@@ -2347,10 +2347,13 @@ def ask_meeting_local_llm(
     slides: List[Dict[str, object]],
     minutes_md: str = "",
     language: str = "zh",
+    chat_history: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[bool, str]:
     """
     Answers a user follow-up question strictly grounded in the current meeting's
     minutes, timestamped transcripts, and slide OCR using the local 16K llama-server.
+    Supports multi-turn `chat_history` ([{"role": "user"|"assistant", "content": "..."}])
+    and places static meeting context in the system prompt for llama.cpp KV prefix caching.
     Zero cloud calls; protected by llama_request_guard().
     """
     q = str(question or "").strip()
@@ -2392,36 +2395,37 @@ def ask_meeting_local_llm(
             "Answer the user's question strictly based on the provided meeting minutes, transcripts, and slide OCR. "
             "Cite speaker names and [MM:SS] timestamps when helpful. "
             "If the meeting did not cover the asked detail, state that clearly instead of guessing. "
-            "Use concise, well-structured Markdown."
-        )
-        user_prompt = (
+            "Use concise, well-structured Markdown.\n\n"
             f"Meeting Title: {title}\n\n"
             f"=== Summary ===\n{min_block or '(none)'}\n\n"
             f"=== Transcript ===\n{transcript_block or '(none)'}\n\n"
-            f"=== Slide OCR ===\n{ocr_block or '(none)'}\n\n"
-            f"User Question: {q}"
+            f"=== Slide OCR ===\n{ocr_block or '(none)'}"
         )
     else:
         sys_prompt = (
             "你是 MeetingSense 本地会议助手。请严格依据下方提供的会议纪要、逐字稿与板书 OCR 回答用户追问。"
             "尽量引用具体发言人和 [MM:SS] 时间锚点；如果会议中未提及相关信息，请如实说明，严禁编造。"
-            "回答使用清晰、简洁的 Markdown 排版。"
-        )
-        user_prompt = (
+            "回答使用清晰、简洁的 Markdown 排版。\n\n"
             f"会议标题：{title}\n\n"
             f"=== 会议纪要 ===\n{min_block or '（无）'}\n\n"
             f"=== 逐字稿 ===\n{transcript_block or '（无）'}\n\n"
-            f"=== 板书 OCR ===\n{ocr_block or '（无）'}\n\n"
-            f"用户追问：{q}"
+            f"=== 板书 OCR ===\n{ocr_block or '（无）'}"
         )
+
+    messages: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+    if chat_history:
+        # Keep up to last 6 messages (3 Q&A turns) within token budget
+        for turn in list(chat_history)[-6:]:
+            role = str(turn.get("role") or "").strip()
+            content_t = str(turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content_t:
+                messages.append({"role": role, "content": content_t[:1200]})
+    messages.append({"role": "user", "content": q})
 
     import json
     import urllib.request
     payload = json.dumps({
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        "messages": messages,
         "temperature": 0.2,
         "max_tokens": 900,
         "cache_prompt": True,

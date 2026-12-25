@@ -219,7 +219,7 @@ def _inline_md(s: str) -> str:
     # Clickable time anchors like [01:23]: blue pill with leading play triangle
     s = _re.sub(
         r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]",
-        f"<span style='background:{C.accent_tint}; color:{C.accent}; font-family:Segoe UI,Consolas,monospace; font-size:11.5px; font-weight:600;'>&nbsp;▶ \\1&nbsp;</span>",
+        f"<a href='seek://\\1' style='text-decoration:none; background:{C.accent_tint}; color:{C.accent}; font-family:Segoe UI,Consolas,monospace; font-size:11.5px; font-weight:600;'>&nbsp;▶ \\1&nbsp;</a>",
         s,
     )
     # Highlight structured semantic tags like 【焦点与背景】【议题结论】
@@ -601,7 +601,8 @@ class _AutoHeightBrowser(QTextBrowser):
         super().__init__(parent)
         self._min_h = max(24, int(min_height))
         self._max_h = int(max_height) if max_height is not None else None
-        self.setOpenExternalLinks(True)
+        self.setOpenLinks(False)
+        self.setOpenExternalLinks(False)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded if self._max_h is not None else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -611,19 +612,27 @@ class _AutoHeightBrowser(QTextBrowser):
         self.document().documentLayout().documentSizeChanged.connect(self._sync_height)
 
     def _clamped_height(self) -> int:
-        doc_h = int(self.document().size().height()) + 28
+        vp_w = self.viewport().width() if self.viewport() else 0
+        if vp_w > 40:
+            self.document().setTextWidth(float(vp_w))
+        doc_h = int(self.document().size().height()) + 20
         h = max(doc_h, self._min_h)
         if self._max_h is not None:
             h = min(h, self._max_h)
         return h
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_height()
+
     def sizeHint(self) -> QSize:
-        return QSize(self.width() if self.width() > 0 else 420, self._clamped_height())
+        w = self.width() if self.width() > 0 else 280
+        return QSize(w, self._clamped_height())
 
     def minimumSizeHint(self) -> QSize:
         if self._max_h is not None:
-            return QSize(180, min(self._clamped_height(), self._min_h))
-        return QSize(180, self._clamped_height())
+            return QSize(160, min(self._clamped_height(), self._min_h))
+        return QSize(160, self._clamped_height())
 
     def _sync_height(self):
         if self.isHidden():
@@ -3150,6 +3159,10 @@ class HistoryDialog(QDialog):
         self._ask_ai_done.connect(self._on_ask_ai_done)
         self._ask_ai_state: Dict[str, Dict] = {}
         self._ask_ai_cache: Dict[str, Dict] = {}
+        self._ask_ai_pending: Dict[str, str] = {}
+        self._ask_ai_errors: Dict[str, str] = {}
+        self._ask_drawer_open: bool = False
+        self._pre_drawer_width: Optional[int] = None
         self._import_progress_dlg: Optional[WinProgressDialog] = None
 
         self._build_ui()
@@ -3499,6 +3512,24 @@ class HistoryDialog(QDialog):
         self.btn_copy.clicked.connect(self._copy_minutes)
         btn_bar.addWidget(self.btn_copy)
 
+        self.btn_ask_drawer = _pill_button("Ask AI" if is_english() else "AI 追问")
+        self.btn_ask_drawer.setCheckable(True)
+        self.btn_ask_drawer.setFixedHeight(30)
+        self.btn_ask_drawer.setIcon(make_menu_icon("sparkles", C.accent, size=13, pad_right=4))
+        self.btn_ask_drawer.setIconSize(QSize(17, 13))
+        self.btn_ask_drawer.setToolTip(
+            "Open local AI Q&A drawer beside the meeting" if is_english() else "展开右侧本地 AI 追问抽屉（可对照纪要/逐字稿连续追问）"
+        )
+        self.btn_ask_drawer.setStyleSheet(
+            f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:{R.sm}px;"
+            f" font-family:{FONT}; font-size:12px; font-weight:600; padding:0 12px;}}"
+            f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.35);}}"
+            f"QPushButton:checked{{background:{C.accent_tint}; color:{C.accent}; border:1px solid rgba(37,99,235,0.40);}}"
+            f"QPushButton:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
+        )
+        self.btn_ask_drawer.clicked.connect(lambda checked: self._toggle_ask_drawer(bool(checked)))
+        btn_bar.addWidget(self.btn_ask_drawer)
+
         head.addLayout(btn_bar)
 
         cl.addLayout(head)
@@ -3588,11 +3619,29 @@ class HistoryDialog(QDialog):
         el.addWidget(self.lbl_empty_desc)
         el.addStretch()
 
+        content.setMinimumWidth(460)
+        self._ask_drawer_div = QFrame()
+        self._ask_drawer_div.setFixedWidth(1)
+        self._ask_drawer_div.setStyleSheet(f"background:{C.line_subtle}; border:none;")
+        self._ask_drawer_div.hide()
+
+        self._ask_drawer = self._build_ask_drawer()
+        self._ask_drawer.hide()
+
+        meeting_split_wrap = QWidget()
+        meeting_split_wrap.setAutoFillBackground(False)
+        msl = QHBoxLayout(meeting_split_wrap)
+        msl.setContentsMargins(0, 0, 0, 0)
+        msl.setSpacing(0)
+        msl.addWidget(content, 1)
+        msl.addWidget(self._ask_drawer_div)
+        msl.addWidget(self._ask_drawer)
+
         self.global_speakers_page = self._build_global_speakers_page()
         self.content_stack = QStackedWidget()
-        self.content_stack.addWidget(content)                    # 0: Meeting details
-        self.content_stack.addWidget(self.empty_page)                 # 1: No meetings empty state
-        self.content_stack.addWidget(self.global_speakers_page)       # 2: Global Team Voiceprint Library
+        self.content_stack.addWidget(meeting_split_wrap)         # 0: Meeting details + collapsible right AI drawer
+        self.content_stack.addWidget(self.empty_page)            # 1: No meetings empty state
+        self.content_stack.addWidget(self.global_speakers_page)  # 2: Global Team Voiceprint Library
         rsl.addWidget(self.content_stack, 1)
         root.addWidget(right_shell, 1)
         apply_crisp_font_strategy(self)
@@ -3825,6 +3874,8 @@ class HistoryDialog(QDialog):
                 if sid:
                     self._ask_ai_state.pop(sid, None)
                     self._ask_ai_cache.pop(sid, None)
+                    self._ask_ai_pending.pop(sid, None)
+                    self._ask_ai_errors.pop(sid, None)
                     remove_history_items({sid})
                     self.history_items = load_history()
                 elif 0 <= idx < len(self.history_items):
@@ -3926,6 +3977,8 @@ class HistoryDialog(QDialog):
         has_minutes = bool(has_valid_content and min_content)
         self.btn_export.setEnabled(has_minutes)
         self.btn_copy.setEnabled(has_minutes)
+        if hasattr(self, "btn_ask_drawer"):
+            self.btn_ask_drawer.setEnabled(bool(has_valid_content))
 
         if hasattr(self, "btn_pdf"):
             pdf = data.get("slides_pdf_path")
@@ -4000,6 +4053,7 @@ class HistoryDialog(QDialog):
 
         p = self._ai_file(data)
         self._ai_mtime = p.stat().st_mtime if p and p.exists() else 0.0
+        self._refresh_ask_drawer()
 
     # ----- 纪要
     def _build_minutes_page(self, data: Dict, groups: List[Dict], slides: List[Dict]) -> QWidget:
@@ -4261,6 +4315,7 @@ class HistoryDialog(QDialog):
                 )
             )
             tb = _AutoHeightBrowser()
+            tb.anchorClicked.connect(self._on_rich_anchor_clicked)
             f = QFont("Microsoft YaHei UI")
             f.setPixelSize(14)
             tb.document().setDefaultFont(f)
@@ -4383,8 +4438,6 @@ class HistoryDialog(QDialog):
             if cur_stage in ("streaming_fast", "fast_ready", "streaming_full"):
                 lay.addWidget(self._build_minutes_stage_bar(cur_stage, en))
             lay.addWidget(doc_card, 1)
-            if has_valid and not is_streaming_now:
-                lay.addWidget(self._build_ask_meeting_card(data, groups, slides, min_md_ref, en))
             lay.setContentsMargins(0, 12, 5, 2)
             return inner
         else:
@@ -5661,285 +5714,579 @@ class HistoryDialog(QDialog):
         hl.addStretch()
         return bar
 
-    def _build_ask_meeting_card(self, data: Dict, groups: List[Dict], slides: List[Dict], min_md, en: bool) -> QFrame:
-        """Sleek local-LLM Ask Meeting Q&A card grounded in the current session."""
-        sid = str(data.get("session_id") or data.get("session_dir") or id(data))
-        card = QFrame()
-        card.setObjectName("ask_meeting_card")
-        card.setStyleSheet(
-            f"QFrame#ask_meeting_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
-        )
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 12, 16, 12)
-        cl.setSpacing(8)
+    def _on_rich_anchor_clicked(self, url: QUrl):
+        """Handles clickable [MM:SS] seek:// anchors and external http(s) links."""
+        scheme = (url.scheme() or "").lower()
+        if scheme == "seek":
+            raw_ts = (url.host() or "") + (url.path() or "")
+            raw_ts = raw_ts.strip("/")
+            parts = [p for p in raw_ts.split(":") if p.isdigit()]
+            try:
+                if len(parts) == 2:
+                    sec = int(parts[0]) * 60 + int(parts[1])
+                elif len(parts) == 3:
+                    sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+                else:
+                    return
+                if hasattr(self, "audio_player"):
+                    self.audio_player.seek_to(float(sec))
+                    self.audio_player.play_from(float(sec))
+            except Exception:
+                pass
+            return
+        if scheme in ("http", "https", "mailto"):
+            QDesktopServices.openUrl(url)
 
-        # Row 1: Input + Ask button
-        in_row = QHBoxLayout()
-        in_row.setSpacing(8)
-        inp = QLineEdit()
-        inp.setFixedHeight(32)
-        inp.setPlaceholderText(
-            "Ask local AI about this meeting (100% offline)..."
-            if en else
-            "向本地 AI 追问本场会议内容（纯本地 16K 推理，不联网）..."
-        )
-        inp.setStyleSheet(
-            f"QLineEdit{{background:{C.bg_sunken}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
-            f" border-radius:8px; padding:0 12px; font-family:{FONT}; font-size:12.5px;}}"
-            f"QLineEdit:focus{{border-color:{C.accent}; background:{C.bg_surface};}}"
-            f"QLineEdit:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
-        )
-        btn_ask = _pill_button("Ask" if en else "提问", primary=True)
-        btn_ask.setFixedHeight(32)
-        in_row.addWidget(inp, 1)
-        in_row.addWidget(btn_ask)
-        cl.addLayout(in_row)
-
-        # Row 2: 3 quick-prompt chips
-        chip_row = QHBoxLayout()
-        chip_row.setSpacing(6)
-        prompts = (
-            [
+    def _ask_quick_prompts(self, en: bool) -> List[Tuple[str, str]]:
+        if en:
+            return [
                 ("Action items & owners", "List every action item, owner, and deadline discussed in this meeting."),
                 ("Risks & open questions", "Summarize key risks, disagreements, and unresolved open questions."),
                 ("Draft follow-up email", "Draft a concise, professional follow-up email summarizing this meeting's outcomes and next steps."),
             ]
-            if en else
-            [
-                ("提炼待办与负责人", "请按「事项 / 负责人 / 截止时间」列出本场会议所有待办事项，并标注时间锚点。"),
-                ("总结分歧与风险", "请提炼本场会议中存在争议、风险或尚未敲定的遗留问题。"),
-                ("生成对外跟进邮件", "请基于本场会议结论，起草一封简洁专业的会后跟进邮件。"),
-            ]
-        )
-        chip_css = (
-            f"QPushButton{{background:#F8FAFC; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
-            f" border-radius:13px; padding:0 11px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
-            f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
-            f"QPushButton:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
-        )
+        return [
+            ("提炼待办与负责人", "请按「事项 / 负责人 / 截止时间」列出本场会议所有待办事项，并标注时间锚点。"),
+            ("总结分歧与风险", "请提炼本场会议中存在争议、风险或尚未敲定的遗留问题。"),
+            ("生成对外跟进邮件", "请基于本场会议结论，起草一封简洁专业的会后跟进邮件。"),
+        ]
 
-        # Answer container (hidden until first question)
-        ans_wrap = QFrame()
-        ans_wrap.setObjectName("ask_ans_wrap")
-        ans_wrap.setStyleSheet(
-            f"QFrame#ask_ans_wrap{{background:#F8FAFC; border:1px solid {C.line_subtle}; border-radius:8px;}}"
-        )
-        al = QVBoxLayout(ans_wrap)
-        al.setContentsMargins(12, 10, 12, 10)
-        al.setSpacing(6)
+    def _build_ask_drawer(self) -> QFrame:
+        """Feishu/Notion-style right-side collapsible local AI Q&A drawer."""
+        en = is_english()
+        drawer = QFrame()
+        drawer.setObjectName("ask_ai_drawer")
+        drawer.setFixedWidth(356)
+        drawer.setStyleSheet(f"QFrame#ask_ai_drawer{{background:{C.bg_surface}; border:none;}}")
 
-        ans_hdr = QHBoxLayout()
-        ans_hdr.setSpacing(6)
-        ans_ic = QLabel()
-        ans_ic.setFixedSize(14, 14)
-        ans_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ans_ic.setPixmap(make_menu_pixmap("sparkles", C.accent, size=13))
-        ans_ic.setStyleSheet("background:transparent; border:none;")
-        ans_hdr.addWidget(ans_ic)
-        lbl_ans_tag = _label("Local AI Answer" if en else "本地 AI 回答", 11.5, C.accent, 600)
-        btn_copy_ans = QPushButton("Copy" if en else "复制回答")
-        btn_copy_ans.setFixedHeight(24)
-        btn_copy_ans.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_copy_ans.setStyleSheet(
-            f"QPushButton{{background:{C.bg_surface}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
-            f" border-radius:6px; padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
-            f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_strong};}}"
+        dl = QVBoxLayout(drawer)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+
+        # ---- Header
+        hdr = QFrame()
+        hdr.setFixedHeight(48)
+        hdr.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:none; border-bottom:1px solid {C.line_subtle};}}")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(16, 0, 10, 0)
+        hl.setSpacing(7)
+
+        ic = QLabel()
+        ic.setFixedSize(16, 16)
+        ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ic.setPixmap(make_menu_pixmap("sparkles", C.accent, size=14))
+        ic.setStyleSheet("background:transparent; border:none;")
+        hl.addWidget(ic)
+
+        self._ask_hdr_title = _label("Ask AI" if en else "AI 追问", 13.5, C_TEXT, 700, wrap=False)
+        hl.addWidget(self._ask_hdr_title)
+
+        self._ask_hdr_badge = _label("Local 16K" if en else "纯本地 16K", 10.5, C.accent, 600, wrap=False)
+        self._ask_hdr_badge.setFixedHeight(20)
+        self._ask_hdr_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ask_hdr_badge.setStyleSheet(
+            f"background:{C.accent_tint}; color:{C.accent}; border-radius:5px; padding:0 7px;"
+            f" font-family:{FONT}; font-size:10.5px; font-weight:600;"
         )
-        btn_copy_ans.hide()
-        btn_close_ans = QPushButton("")
-        btn_close_ans.setFixedSize(24, 24)
-        btn_close_ans.setIcon(make_menu_icon("x", C.ink_tertiary, size=12))
-        btn_close_ans.setIconSize(QSize(12, 12))
-        btn_close_ans.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_close_ans.setToolTip("Collapse answer" if en else "收起回答")
-        btn_close_ans.setStyleSheet(
+        hl.addWidget(self._ask_hdr_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        hl.addStretch()
+
+        _icon_btn_css = (
             "QPushButton{background:transparent; border:none; border-radius:6px;}"
             f"QPushButton:hover{{background:{C.bg_hover};}}"
+            "QPushButton:disabled{opacity:0.4;}"
         )
+        self._btn_ask_clear = QPushButton("")
+        self._btn_ask_clear.setFixedSize(28, 28)
+        self._btn_ask_clear.setIcon(make_menu_icon("trash", C.ink_tertiary, size=14))
+        self._btn_ask_clear.setIconSize(QSize(14, 14))
+        self._btn_ask_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ask_clear.setToolTip("Clear Q&A history for this meeting" if en else "清空本场追问记录")
+        self._btn_ask_clear.setStyleSheet(_icon_btn_css)
+        self._btn_ask_clear.clicked.connect(self._clear_ask_drawer_history)
+        hl.addWidget(self._btn_ask_clear)
 
-        def _dismiss_answer():
-            ans_wrap.hide()
-            cached = self._ask_ai_cache.get(sid)
-            if cached is not None:
-                cached["dismissed"] = True
+        self._btn_ask_close = QPushButton("")
+        self._btn_ask_close.setFixedSize(28, 28)
+        self._btn_ask_close.setIcon(make_menu_icon("x", C.ink_secondary, size=14))
+        self._btn_ask_close.setIconSize(QSize(14, 14))
+        self._btn_ask_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ask_close.setToolTip("Close panel" if en else "收起追问面板")
+        self._btn_ask_close.setStyleSheet(_icon_btn_css)
+        self._btn_ask_close.clicked.connect(lambda: self._toggle_ask_drawer(False))
+        hl.addWidget(self._btn_ask_close)
+        dl.addWidget(hdr)
 
-        btn_close_ans.clicked.connect(_dismiss_answer)
-        ans_hdr.addWidget(lbl_ans_tag)
-        ans_hdr.addStretch()
-        ans_hdr.addWidget(btn_copy_ans)
-        ans_hdr.addWidget(btn_close_ans)
-        al.addLayout(ans_hdr)
-
-        ans_browser = _AutoHeightBrowser(min_height=42, max_height=156)
-        ans_browser.setStyleSheet(
-            "QTextBrowser{background:transparent; border:none;}"
-            "QScrollBar:vertical{width:5px; background:transparent; margin:2px 0;}"
+        # ---- Scrollable conversation stream
+        self._ask_scroll = QScrollArea()
+        self._ask_scroll.setWidgetResizable(True)
+        self._ask_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._ask_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._ask_scroll.setStyleSheet(
+            f"QScrollArea{{background:{C.bg_canvas}; border:none;}}"
+            "QScrollBar:vertical{width:5px; background:transparent; margin:4px 2px;}"
             "QScrollBar::handle:vertical{background:rgba(148,163,184,0.45); border-radius:2.5px; min-height:24px;}"
             "QScrollBar::handle:vertical:hover{background:rgba(100,116,139,0.75);}"
             "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
-            "QScrollBar::add-page, QScrollBar::sub-page{background:transparent;}"
         )
-        al.addWidget(ans_browser)
-        ans_wrap.hide()
+        self._ask_stream_host = QWidget()
+        self._ask_stream_host.setMaximumWidth(352)
+        self._ask_stream_host.setStyleSheet(f"background:{C.bg_canvas};")
+        self._ask_messages_layout = QVBoxLayout(self._ask_stream_host)
+        self._ask_messages_layout.setContentsMargins(14, 14, 14, 14)
+        self._ask_messages_layout.setSpacing(12)
+        self._ask_messages_layout.addStretch()
+        self._ask_scroll.setWidget(self._ask_stream_host)
+        dl.addWidget(self._ask_scroll, 1)
 
-        chip_btns: List[QPushButton] = []
-        state_rec = {
-            "inp": inp,
-            "btn_ask": btn_ask,
-            "chip_btns": chip_btns,
-            "ans_wrap": ans_wrap,
-            "ans_browser": ans_browser,
-            "btn_copy": btn_copy_ans,
-            "last_md": "",
-        }
-        self._ask_ai_state[sid] = state_rec
+        # ---- Fixed Footer Input Bar
+        foot = QFrame()
+        foot.setStyleSheet(f"QFrame{{background:{C.bg_surface}; border:none; border-top:1px solid {C.line_subtle};}}")
+        fl = QHBoxLayout(foot)
+        fl.setContentsMargins(12, 10, 12, 12)
+        fl.setSpacing(8)
 
-        def _cleanup_ref(_obj=None, _sid=sid, _rec=state_rec):
-            if self._ask_ai_state.get(_sid) is _rec:
-                self._ask_ai_state.pop(_sid, None)
+        self._ask_input = QLineEdit()
+        self._ask_input.setFixedHeight(34)
+        self._ask_input.setPlaceholderText(
+            "Ask a follow-up, press Enter..." if en else "追问本场会议内容，回车发送..."
+        )
+        self._ask_input.setStyleSheet(
+            f"QLineEdit{{background:{C.bg_sunken}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
+            f" border-radius:8px; padding:0 11px; font-family:{FONT}; font-size:12.5px;}}"
+            f"QLineEdit:focus{{border-color:{C.accent}; background:{C.bg_surface};}}"
+            f"QLineEdit:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
+        )
+        self._ask_input.returnPressed.connect(lambda: self._submit_ask_drawer_question())
 
-        card.destroyed.connect(_cleanup_ref)
+        self._btn_ask_send = _pill_button("Send" if en else "发送", primary=True)
+        self._btn_ask_send.setFixedHeight(34)
+        self._btn_ask_send.clicked.connect(lambda: self._submit_ask_drawer_question())
 
-        def _copy_answer():
-            txt = str(state_rec.get("last_md") or "").strip()
-            if txt:
-                QApplication.clipboard().setText(txt)
-                self._show_toast("Answer copied" if en else "已复制 AI 回答")
+        fl.addWidget(self._ask_input, 1)
+        fl.addWidget(self._btn_ask_send)
+        dl.addWidget(foot)
+        return drawer
 
-        btn_copy_ans.clicked.connect(_copy_answer)
-
-        def _submit_question(q_text: Optional[str] = None):
-            cached = self._ask_ai_cache.get(sid)
-            if not btn_ask.isEnabled() or (cached and cached.get("pending")):
-                return
-            q = (q_text if q_text is not None else inp.text()).strip()
-            if not q:
-                return
-            self._ask_ai_cache[sid] = {
-                "pending": True,
-                "question": q,
-                "ok": False,
-                "answer_md": "",
-                "dismissed": False,
-            }
-            inp.setText(q)
-            btn_ask.setEnabled(False)
-            inp.setEnabled(False)
-            for cb in chip_btns:
-                cb.setEnabled(False)
-            btn_copy_ans.hide()
-            ans_wrap.show()
-            ans_browser.setHtml(
-                f"<p style='color:{C.ink_tertiary}; font-size:12.5px; margin:2px 0;'>"
-                + ("Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...")
-                + "</p>"
+    def _refresh_ask_drawer_labels(self):
+        en = is_english()
+        if hasattr(self, "_ask_hdr_title"):
+            self._ask_hdr_title.setText("Ask AI" if en else "AI 追问")
+        if hasattr(self, "_ask_hdr_badge"):
+            self._ask_hdr_badge.setText("Local 16K" if en else "纯本地 16K")
+        if hasattr(self, "_btn_ask_clear"):
+            self._btn_ask_clear.setToolTip("Clear Q&A history for this meeting" if en else "清空本场追问记录")
+        if hasattr(self, "_btn_ask_close"):
+            self._btn_ask_close.setToolTip("Close panel" if en else "收起追问面板")
+        if hasattr(self, "_ask_input"):
+            self._ask_input.setPlaceholderText(
+                "Ask a follow-up, press Enter..." if en else "追问本场会议内容，回车发送..."
             )
-            ans_browser._sync_height()
+        if hasattr(self, "_btn_ask_send"):
+            self._btn_ask_send.setText("Send" if en else "发送")
 
-            title_s = derive_meeting_title(data)
-            lang_s = get_language()
-            cur_min_md = min_md[0] if isinstance(min_md, list) else str(min_md or "")
+    def _toggle_ask_drawer(self, force: Optional[bool] = None):
+        target = (not self._ask_drawer_open) if force is None else bool(force)
+        if target == self._ask_drawer_open:
+            if hasattr(self, "btn_ask_drawer"):
+                self.btn_ask_drawer.setChecked(target)
+            return
+        self._ask_drawer_open = target
+        if hasattr(self, "btn_ask_drawer"):
+            self.btn_ask_drawer.setChecked(target)
+        if hasattr(self, "_ask_drawer_div"):
+            self._ask_drawer_div.setVisible(target)
+        if hasattr(self, "_ask_drawer"):
+            self._ask_drawer.setVisible(target)
 
-            def _bg_ask():
-                try:
-                    from meeting_copilot.agent_bridge.antigravity_bridge import ask_meeting_local_llm
-                    ok, ans = ask_meeting_local_llm(
-                        question=q,
-                        title=title_s,
-                        transcripts=groups,
-                        slides=slides,
-                        minutes_md=cur_min_md,
-                        language=lang_s,
-                    )
-                except Exception as exc:
-                    ok, ans = False, (f"Local AI request failed: {exc}" if lang_s == "en" else f"本地 AI 追问失败：{exc}")
-                try:
-                    self._ask_ai_done.emit(sid, bool(ok), str(ans))
-                except RuntimeError:
-                    pass
-
-            threading.Thread(target=_bg_ask, daemon=True, name="AskMeetingLLM").start()
-
-        btn_ask.clicked.connect(lambda: _submit_question())
-        inp.returnPressed.connect(lambda: _submit_question())
-
-        for chip_lbl, chip_q in prompts:
-            c_btn = QPushButton(re.sub(r"(?<!&)&(?!&)", "&&", chip_lbl))
-            c_btn.setFixedHeight(26)
-            c_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            c_btn.setStyleSheet(chip_css)
-            c_btn.clicked.connect(lambda _=False, q=chip_q: _submit_question(q))
-            chip_btns.append(c_btn)
-            chip_row.addWidget(c_btn)
-        chip_row.addStretch()
-        cl.addLayout(chip_row)
-        cl.addWidget(ans_wrap)
-
-        # Restore in-flight or completed Q&A state if user switched meetings and returned
-        prev = self._ask_ai_cache.get(sid)
-        if prev:
-            prev_q = str(prev.get("question") or "")
-            if prev_q:
-                inp.setText(prev_q)
-            if prev.get("pending"):
-                btn_ask.setEnabled(False)
-                inp.setEnabled(False)
-                for cb in chip_btns:
-                    cb.setEnabled(False)
-                btn_copy_ans.hide()
-                ans_wrap.show()
-                ans_browser.setHtml(
-                    f"<p style='color:{C.ink_tertiary}; font-size:12.5px; margin:2px 0;'>"
-                    + ("Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...")
-                    + "</p>"
-                )
-                ans_browser._sync_height()
-            elif prev.get("answer_md") and not prev.get("dismissed"):
-                ans_wrap.show()
-                if prev.get("ok"):
-                    state_rec["last_md"] = str(prev["answer_md"])
-                    btn_copy_ans.show()
-                    ans_browser.setHtml(_md_to_html(state_rec["last_md"]))
+        # Gently widen window when opening drawer if not maximized and currently narrow
+        if not self.isMaximized():
+            scr = QApplication.primaryScreen()
+            avail = scr.availableGeometry() if scr else None
+            drawer_w = 357
+            if target:
+                if self.width() < 1260:
+                    self._pre_drawer_width = self.width()
+                    new_w = self.width() + drawer_w
+                    if avail:
+                        new_w = min(new_w, avail.width() - 32)
+                    self.resize(new_w, self.height())
+                    if avail and (self.x() + self.width() > avail.right() - 8):
+                        self.move(max(avail.left() + 8, avail.right() - self.width() - 8), self.y())
                 else:
-                    state_rec["last_md"] = ""
-                    btn_copy_ans.hide()
-                    ans_browser.setHtml(
-                        f"<p style='color:{C.rec}; font-size:12.5px; margin:2px 0;'>{_html.escape(str(prev['answer_md']))}</p>"
-                    )
-                ans_browser._sync_height()
+                    self._pre_drawer_width = None
+            elif self._pre_drawer_width is not None:
+                restore_w = max(self.minimumWidth(), self._pre_drawer_width)
+                self._pre_drawer_width = None
+                self.resize(restore_w, self.height())
 
-        return card
+        if target:
+            self._refresh_ask_drawer()
+            QTimer.singleShot(40, lambda: self._ask_input.setFocus() if hasattr(self, "_ask_input") else None)
+        QTimer.singleShot(0, self._sync_fade_overlays)
+
+    def _get_session_qa_history(self, data: Optional[Dict]) -> List[Dict[str, str]]:
+        if not data:
+            return []
+        raw = data.get("qa_history")
+        if not isinstance(raw, list):
+            return []
+        cleaned: List[Dict[str, str]] = []
+        for item in raw:
+            if isinstance(item, dict) and item.get("role") in ("user", "assistant") and str(item.get("content") or "").strip():
+                cleaned.append({
+                    "role": str(item["role"]),
+                    "content": str(item["content"]),
+                    "ts": str(item.get("ts") or ""),
+                })
+        return cleaned
+
+    def _persist_session_qa_history(self, session_id: str, qa_list: List[Dict[str, str]]):
+        copied = [dict(x) for x in qa_list]
+        if self._current and str(self._current.get("session_id") or "") == session_id:
+            self._current["qa_history"] = copied
+        for item in self.history_items:
+            if str(item.get("session_id") or "") == session_id:
+                item["qa_history"] = copied
+                break
+        if session_id:
+            try:
+                update_history_item(session_id, lambda d, qh=copied: {**d, "qa_history": qh})
+            except Exception as e:
+                print(f"[HistoryDialog] Persist qa_history error: {e}")
+
+    def _refresh_ask_drawer(self):
+        if not hasattr(self, "_ask_messages_layout"):
+            return
+        en = is_english()
+        data = self._current
+        sid = str(data.get("session_id") or data.get("session_dir") or "") if data else ""
+        qa_list = self._get_session_qa_history(data)
+        pending_q = self._ask_ai_pending.get(sid, "")
+        err_msg = self._ask_ai_errors.get(sid, "")
+        is_pending = bool(pending_q)
+
+        # Clear existing items
+        lay = self._ask_messages_layout
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        if hasattr(self, "_btn_ask_clear"):
+            self._btn_ask_clear.setEnabled(bool(qa_list) and not is_pending)
+        if hasattr(self, "_ask_input"):
+            self._ask_input.setEnabled(bool(data) and not is_pending)
+        if hasattr(self, "_btn_ask_send"):
+            self._btn_ask_send.setEnabled(bool(data) and not is_pending)
+
+        if not qa_list and not is_pending and not err_msg:
+            # Clean empty-state welcome + stacked quick prompt cards
+            lay.addSpacing(18)
+            badge = QLabel()
+            badge.setFixedSize(40, 40)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setPixmap(make_menu_pixmap("sparkles", C.accent, size=20))
+            badge.setStyleSheet(f"background:{C.accent_tint}; border-radius:20px; border:none;")
+            b_row = QHBoxLayout()
+            b_row.addStretch()
+            b_row.addWidget(badge)
+            b_row.addStretch()
+            empty_wrap = QWidget()
+            empty_wrap.setStyleSheet("background:transparent;")
+            ewl = QVBoxLayout(empty_wrap)
+            ewl.setContentsMargins(6, 4, 6, 4)
+            ewl.setSpacing(8)
+            ewl.addLayout(b_row)
+
+            t_lbl = _label("Ask anything about this meeting" if en else "围绕本场会议随时追问", 14, C_TEXT, 600)
+            t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            t_lbl.setMaximumWidth(308)
+            s_lbl = _label(
+                "Grounded in minutes, transcript & slides (100% local). Multi-turn history is saved automatically."
+                if en else
+                "结合纪要、逐字稿与板书纯本地 16K 推理，\n支持多轮追问并自动保存到本场记录。",
+                12,
+                C_SUB,
+            )
+            s_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            s_lbl.setMaximumWidth(308)
+            ewl.addWidget(t_lbl)
+            ewl.addWidget(s_lbl)
+            ewl.addSpacing(10)
+
+            prompt_css = (
+                f"QPushButton{{background:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
+                f" border-radius:9px; padding:9px 12px; text-align:left; font-family:{FONT}; font-size:12.5px; font-weight:500;}}"
+                f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
+            )
+            for chip_lbl, chip_q in self._ask_quick_prompts(en):
+                pb = QPushButton(re.sub(r"(?<!&)&(?!&)", "&&", chip_lbl))
+                pb.setCursor(Qt.CursorShape.PointingHandCursor)
+                pb.setIcon(make_menu_icon("sparkles", C.accent, size=13, pad_right=4))
+                pb.setIconSize(QSize(17, 13))
+                pb.setStyleSheet(prompt_css)
+                pb.clicked.connect(lambda _=False, q=chip_q: self._submit_ask_drawer_question(q))
+                ewl.addWidget(pb)
+            lay.addWidget(empty_wrap)
+            lay.addStretch()
+            return
+
+        last_user_q = ""
+        for idx, msg in enumerate(qa_list):
+            role = msg.get("role", "")
+            content_m = msg.get("content", "")
+            ts_m = msg.get("ts", "")
+            if role == "user":
+                last_user_q = content_m
+                row_w = QWidget()
+                row_w.setStyleSheet("background:transparent;")
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(24, 0, 0, 0)
+                rl.setSpacing(0)
+                rl.addStretch()
+
+                bub = QFrame()
+                bub.setMaximumWidth(276)
+                bub.setStyleSheet(
+                    f"QFrame{{background:{C.accent_tint}; border:1px solid rgba(37,99,235,0.16);"
+                    f" border-top-left-radius:12px; border-top-right-radius:12px;"
+                    f" border-bottom-left-radius:12px; border-bottom-right-radius:3px;}}"
+                )
+                bl = QVBoxLayout(bub)
+                bl.setContentsMargins(11, 8, 11, 8)
+                bl.setSpacing(3)
+                ql = QLabel(content_m)
+                ql.setWordWrap(True)
+                ql.setMaximumWidth(252)
+                ql.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                ql.setStyleSheet(f"color:{C_TEXT}; font-family:{FONT}; font-size:12.5px; background:transparent; border:none;")
+                bl.addWidget(ql)
+                if ts_m:
+                    tl = QLabel(ts_m)
+                    tl.setAlignment(Qt.AlignmentFlag.AlignRight)
+                    tl.setStyleSheet(f"color:{C.ink_tertiary}; font-family:{FONT}; font-size:10px; background:transparent; border:none;")
+                    bl.addWidget(tl)
+                rl.addWidget(bub)
+                lay.addWidget(row_w)
+            elif role == "assistant":
+                card = QFrame()
+                card.setObjectName(f"ask_ai_msg_{idx}")
+                card.setMaximumWidth(322)
+                card.setStyleSheet(
+                    f"QFrame#ask_ai_msg_{idx}{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:10px;}}"
+                )
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(12, 10, 12, 8)
+                cl.setSpacing(6)
+
+                browser = _AutoHeightBrowser(min_height=28)
+                browser.setMaximumWidth(296)
+                browser.anchorClicked.connect(self._on_rich_anchor_clicked)
+                bf = QFont("Microsoft YaHei UI")
+                bf.setPixelSize(12.5)
+                browser.document().setDefaultFont(bf)
+                browser.document().setDocumentMargin(1)
+                browser.document().setTextWidth(292.0)
+                browser.setStyleSheet(
+                    f"QTextBrowser{{background:transparent; color:{C_TEXT}; border:none; padding:0;"
+                    f" selection-background-color:{C.accent_tint};}}"
+                )
+                browser.setHtml(_md_to_html(content_m))
+                browser._sync_height()
+                cl.addWidget(browser)
+
+                act_row = QHBoxLayout()
+                act_row.setContentsMargins(0, 2, 0, 0)
+                act_row.setSpacing(6)
+                if ts_m:
+                    t_lbl = QLabel(ts_m)
+                    t_lbl.setStyleSheet(f"color:{C.ink_tertiary}; font-family:{FONT}; font-size:10.5px; background:transparent; border:none;")
+                    act_row.addWidget(t_lbl)
+                act_row.addStretch()
+
+                mini_btn_css = (
+                    f"QPushButton{{background:transparent; color:{C.ink_secondary}; border:1px solid transparent;"
+                    f" border-radius:5px; padding:2px 7px; font-family:{FONT}; font-size:11px; font-weight:500;}}"
+                    f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_subtle};}}"
+                )
+                b_copy = QPushButton("Copy" if en else "复制")
+                b_copy.setFixedHeight(22)
+                b_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_copy.setIcon(make_menu_icon("copy", C.ink_secondary, size=11, pad_right=2))
+                b_copy.setIconSize(QSize(13, 11))
+                b_copy.setStyleSheet(mini_btn_css)
+                b_copy.clicked.connect(lambda _=False, txt=content_m: (
+                    QApplication.clipboard().setText(txt),
+                    self._show_toast("Answer copied" if en else "已复制 AI 回答"),
+                ))
+                act_row.addWidget(b_copy)
+
+                b_append = QPushButton("Append to Minutes" if en else "追加到纪要")
+                b_append.setFixedHeight(22)
+                b_append.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_append.setIcon(make_menu_icon("file_text", C.accent, size=11, pad_right=2))
+                b_append.setIconSize(QSize(13, 11))
+                b_append.setStyleSheet(
+                    f"QPushButton{{background:transparent; color:{C.accent}; border:1px solid transparent;"
+                    f" border-radius:5px; padding:2px 7px; font-family:{FONT}; font-size:11px; font-weight:500;}}"
+                    f"QPushButton:hover{{background:{C.accent_tint}; border-color:rgba(37,99,235,0.22);}}"
+                )
+                b_append.clicked.connect(
+                    lambda _=False, q_ref=last_user_q, a_ref=content_m: self._append_ask_answer_to_minutes(q_ref, a_ref)
+                )
+                act_row.addWidget(b_append)
+                cl.addLayout(act_row)
+                lay.addWidget(card)
+
+        if is_pending:
+            think_card = QFrame()
+            think_card.setStyleSheet(
+                f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:10px;}}"
+            )
+            tl = QHBoxLayout(think_card)
+            tl.setContentsMargins(12, 10, 12, 10)
+            tl.setSpacing(8)
+            sp = QLabel()
+            sp.setFixedSize(14, 14)
+            sp.setPixmap(make_menu_pixmap("sparkles", C.accent, size=13))
+            sp.setStyleSheet("background:transparent; border:none;")
+            tl.addWidget(sp)
+            t_msg = _label(
+                "Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...",
+                12,
+                C.ink_secondary,
+                500,
+            )
+            tl.addWidget(t_msg, 1)
+            lay.addWidget(think_card)
+        elif err_msg:
+            err_card = QFrame()
+            err_card.setStyleSheet(
+                f"QFrame{{background:#FEF2F2; border:1px solid #FECACA; border-radius:10px;}}"
+            )
+            el = QVBoxLayout(err_card)
+            el.setContentsMargins(12, 9, 12, 9)
+            el.addWidget(_label(err_msg, 12, C.rec, 500))
+            lay.addWidget(err_card)
+
+        lay.addStretch()
+        QTimer.singleShot(30, self._scroll_ask_drawer_bottom)
+
+    def _scroll_ask_drawer_bottom(self):
+        if hasattr(self, "_ask_scroll"):
+            vb = self._ask_scroll.verticalScrollBar()
+            vb.setValue(vb.maximum())
+
+    def _submit_ask_drawer_question(self, q_text: Optional[str] = None):
+        if not self._current:
+            return
+        data = self._current
+        sid = str(data.get("session_id") or data.get("session_dir") or "")
+        if not sid or sid in self._ask_ai_pending:
+            return
+        q = (q_text if q_text is not None else self._ask_input.text()).strip()
+        if not q:
+            return
+
+        # Clear input immediately for natural chat feel
+        self._ask_input.clear()
+        self._ask_ai_errors.pop(sid, None)
+
+        prior_history = self._get_session_qa_history(data)
+        now_hm = datetime.now().strftime("%H:%M")
+        updated_history = list(prior_history) + [{"role": "user", "content": q, "ts": now_hm}]
+        self._persist_session_qa_history(sid, updated_history)
+        self._ask_ai_pending[sid] = q
+        self._refresh_ask_drawer()
+
+        title_s = derive_meeting_title(data)
+        lang_s = get_language()
+        groups = list(self._groups or clean_transcripts(data.get("transcripts") or []))
+        slides = list(data.get("slides") or [])
+        min_content, _ = load_meeting_minutes_content(data, auto_generate=False)
+
+        def _bg_ask():
+            try:
+                from meeting_copilot.agent_bridge.antigravity_bridge import ask_meeting_local_llm
+                ok, ans = ask_meeting_local_llm(
+                    question=q,
+                    title=title_s,
+                    transcripts=groups,
+                    slides=slides,
+                    minutes_md=str(min_content or ""),
+                    language=lang_s,
+                    chat_history=prior_history,
+                )
+            except Exception as exc:
+                ok, ans = False, (f"Local AI request failed: {exc}" if lang_s == "en" else f"本地 AI 追问失败：{exc}")
+            try:
+                self._ask_ai_done.emit(sid, bool(ok), str(ans))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_bg_ask, daemon=True, name="AskMeetingLLM").start()
 
     @Slot(str, bool, str)
     def _on_ask_ai_done(self, session_id: str, ok: bool, answer_md: str):
-        cached = self._ask_ai_cache.setdefault(session_id, {})
-        cached["pending"] = False
-        cached["ok"] = bool(ok)
-        cached["answer_md"] = str(answer_md)
-        cached["dismissed"] = False
+        self._ask_ai_pending.pop(session_id, None)
+        target_data = None
+        if self._current and str(self._current.get("session_id") or self._current.get("session_dir") or "") == session_id:
+            target_data = self._current
+        else:
+            for it in self.history_items:
+                if str(it.get("session_id") or it.get("session_dir") or "") == session_id:
+                    target_data = it
+                    break
 
-        rec = self._ask_ai_state.get(session_id)
-        if not rec:
+        if ok:
+            self._ask_ai_errors.pop(session_id, None)
+            hist = self._get_session_qa_history(target_data)
+            now_hm = datetime.now().strftime("%H:%M")
+            hist.append({"role": "assistant", "content": str(answer_md), "ts": now_hm})
+            self._persist_session_qa_history(session_id, hist)
+        else:
+            self._ask_ai_errors[session_id] = str(answer_md)
+
+        if self._current and str(self._current.get("session_id") or self._current.get("session_dir") or "") == session_id:
+            self._refresh_ask_drawer()
+
+    def _append_ask_answer_to_minutes(self, question: str, answer_md: str):
+        if not self._current or not answer_md.strip():
             return
-        try:
-            rec["btn_ask"].setEnabled(True)
-            rec["inp"].setEnabled(True)
-            for cb in rec.get("chip_btns") or []:
-                cb.setEnabled(True)
-            rec["ans_wrap"].show()
-            if ok:
-                rec["last_md"] = answer_md
-                rec["btn_copy"].show()
-                rec["ans_browser"].setHtml(_md_to_html(answer_md))
-            else:
-                rec["last_md"] = ""
-                rec["btn_copy"].hide()
-                rec["ans_browser"].setHtml(
-                    f"<p style='color:{C.rec}; font-size:12.5px; margin:2px 0;'>{_html.escape(answer_md)}</p>"
-                )
-            rec["ans_browser"]._sync_height()
-        except RuntimeError:
-            self._ask_ai_state.pop(session_id, None)
+        en = is_english()
+        cur_md, _ = load_meeting_minutes_content(self._current, auto_generate=False)
+        base_md = (cur_md or "").rstrip()
+        q_clean = (question or "").strip()
+        heading = f"## {'AI Follow-up Note' if en else 'AI 追问补充'}"
+        q_line = f"**Q:** {q_clean}\n\n" if q_clean else ""
+        addition = f"\n\n---\n\n{heading}\n\n{q_line}{answer_md.strip()}\n"
+        new_md = (base_md + addition) if base_md else addition.lstrip()
+        if self._save_edited_minutes_markdown(self._current, new_md):
+            self._rebuild_minutes_tab_inplace()
+            self._show_toast("Appended to minutes" if en else "已追加到会议纪要")
+        else:
+            self._show_toast("Failed to append to minutes" if en else "追加到纪要失败")
+
+    def _clear_ask_drawer_history(self):
+        if not self._current:
+            return
+        sid = str(self._current.get("session_id") or self._current.get("session_dir") or "")
+        if not sid or sid in self._ask_ai_pending:
+            return
+        en = is_english()
+        confirmed, _ = self._confirm(
+            "Clear Q&A History" if en else "清空追问记录",
+            "Clear all saved AI Q&A messages for this meeting?" if en else "确定清空本场会议已保存的所有 AI 追问记录吗？",
+        )
+        if not confirmed:
+            return
+        self._ask_ai_errors.pop(sid, None)
+        self._persist_session_qa_history(sid, [])
+        self._refresh_ask_drawer()
+        self._show_toast("Q&A history cleared" if en else "已清空本场追问记录")
 
     def _rebuild_minutes_tab_inplace(self):
         """Rebuilds only tab 0 (minutes page) without touching audio playback or active tab."""
@@ -6647,6 +6994,13 @@ class HistoryDialog(QDialog):
         self.btn_lang_switch.setToolTip(tr("lang_toggle_tip"))
         self.btn_export.setText(tr("hist_export").replace("▾", "").replace("⌄", "").replace(" v", "").strip())
         self.btn_copy.setText(tr("hist_copy_min"))
+        if hasattr(self, "btn_ask_drawer"):
+            self.btn_ask_drawer.setText("Ask AI" if is_english() else "AI 追问")
+            self.btn_ask_drawer.setToolTip(
+                "Open local AI Q&A drawer beside the meeting" if is_english() else "展开右侧本地 AI 追问抽屉（可对照纪要/逐字稿连续追问）"
+            )
+            self._refresh_ask_drawer_labels()
+            self._refresh_ask_drawer()
         if hasattr(self, "lbl_speakers_title"):
             self.lbl_speakers_title.setText(tr("hist_speakers_title"))
             self.lbl_speakers_sub.setText(tr("hist_speakers_sub"))
