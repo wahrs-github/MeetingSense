@@ -419,7 +419,7 @@ def translate_en_to_zh_hq(
         should_try_llama = False
         if _LLAMA_STATUS["is_alive"] > 0:
             should_try_llama = True
-        elif (now - _LLAMA_STATUS["last_check"]) > 8.0:
+        elif (now - _LLAMA_STATUS["last_check"]) > 2.0:
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
@@ -429,6 +429,18 @@ def translate_en_to_zh_hq(
                         should_try_llama = True
             except Exception:
                 _LLAMA_STATUS["is_alive"] = 0.0
+                if _is_offline_only_mode() and (now - float(_LLAMA_STATUS.get("last_wakeup", 0.0))) > 20.0:
+                    _LLAMA_STATUS["last_wakeup"] = now
+                    try:
+                        from meeting_copilot.agent_bridge.antigravity_bridge import ensure_local_llama_server
+                        threading.Thread(
+                            target=ensure_local_llama_server,
+                            kwargs={"wait": False},
+                            daemon=True,
+                            name="WakeLocalLlamaTr",
+                        ).start()
+                    except Exception:
+                        pass
 
         if should_try_llama and not (cancel_event is not None and cancel_event.is_set()):
             try:
@@ -705,7 +717,7 @@ def translate_zh_to_en_hq(
         should_try_llama = False
         if _LLAMA_STATUS["is_alive"] > 0:
             should_try_llama = True
-        elif (now - _LLAMA_STATUS["last_check"]) > 8.0:
+        elif (now - _LLAMA_STATUS["last_check"]) > 2.0:
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
@@ -715,6 +727,18 @@ def translate_zh_to_en_hq(
                         should_try_llama = True
             except Exception:
                 _LLAMA_STATUS["is_alive"] = 0.0
+                if _is_offline_only_mode() and (now - float(_LLAMA_STATUS.get("last_wakeup", 0.0))) > 20.0:
+                    _LLAMA_STATUS["last_wakeup"] = now
+                    try:
+                        from meeting_copilot.agent_bridge.antigravity_bridge import ensure_local_llama_server
+                        threading.Thread(
+                            target=ensure_local_llama_server,
+                            kwargs={"wait": False},
+                            daemon=True,
+                            name="WakeLocalLlamaTr",
+                        ).start()
+                    except Exception:
+                        pass
 
         if should_try_llama and not (cancel_event is not None and cancel_event.is_set()):
             try:
@@ -1585,6 +1609,9 @@ class StreamingASREngine:
         tr_out = ""
         try:
             tr_out = translate_for_target_fast(src_text, target_lang=target_lang, cancel_event=self._stop_event)
+            # In pure offline mode (or when online fast APIs fail), use local llama-server directly
+            if not tr_out:
+                tr_out = translate_for_target_hq(src_text, target_lang=target_lang, cancel_event=self._stop_event)
         except Exception:
             tr_out = ""
 
