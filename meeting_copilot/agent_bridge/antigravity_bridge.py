@@ -236,25 +236,41 @@ def _slide_headline(ocr_text: str) -> str:
     return ""
 
 
+def _clean_meeting_title(raw: str, max_len: int = 64) -> str:
+    """Trims a meeting title cleanly without slicing an English word in half."""
+    s = str(raw or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    # If ASCII word continues past max_len, back up to the last space
+    if s[max_len - 1].isascii() and s[max_len - 1].isalnum() and s[max_len].isascii() and s[max_len].isalnum():
+        sp = cut.rfind(" ")
+        if sp >= max_len // 2:
+            cut = cut[:sp]
+    return cut.rstrip(" ,;:-—–")
+
+
 def derive_meeting_title(item_data: Dict[str, object]) -> str:
-    """Best-effort human title: custom_title > item title > AI minutes H1 > first Chinese slide headline > '会议 HH:MM'."""
+    """Best-effort human title: custom_title > item title > AI minutes H1 > localized 'Meeting HH:MM'."""
     ct = str(item_data.get("custom_title", "") or "").strip()
     if ct:
-        return ct[:50]
+        return _clean_meeting_title(ct, 64)
     t = str(item_data.get("title", "")).strip()
     if t and not t.startswith("会议纪要 ") and "智能纪要" not in t:
-        return t[:40]
+        return _clean_meeting_title(t, 64)
     ai = load_ai_minutes(item_data)
     if ai:
         for line in ai.splitlines():
             if line.startswith("# "):
-                return line[2:].strip()[:40]
-    for sl in item_data.get("slides") or []:
-        h = _slide_headline(str(sl.get("ocr_text", "")))
-        # Require Chinese characters so OCR typo English like 'Cyvtot' is rejected
-        if h and any("\u4e00" <= ch <= "\u9fff" for ch in h):
-            return h
+                return _clean_meeting_title(line[2:].strip(), 64)
     date = str(item_data.get("date", ""))
+    try:
+        from meeting_copilot.i18n import is_english
+        en = is_english()
+    except Exception:
+        en = False
+    if en:
+        return f"Meeting {date[11:16]}" if len(date) >= 16 else "Untitled Meeting"
     return f"会议 {date[11:16]}" if len(date) >= 16 else "未命名会议"
 
 

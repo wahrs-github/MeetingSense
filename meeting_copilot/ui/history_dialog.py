@@ -3046,6 +3046,10 @@ class _MeetingListItemWidget(QWidget):
         m.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         lay.addWidget(m)
 
+    def set_title(self, title: str):
+        self._raw_title = title
+        self._update_elide()
+
     def _update_elide(self):
         # Measure actual badge width so title always elides cleanly with '...' and >=8px gap
         badge_w = (self._badge.sizeHint().width() + 10) if self._badge is not None else 0
@@ -5390,13 +5394,16 @@ class HistoryDialog(QDialog):
             if not str(data.get("custom_title") or "").strip():
                 for line in new_md.splitlines():
                     if line.startswith("# "):
-                        t_h1 = line[2:].strip()[:40]
+                        from meeting_copilot.agent_bridge.antigravity_bridge import _clean_meeting_title
+                        t_h1 = _clean_meeting_title(line[2:].strip(), 64)
                         if t_h1:
                             data["title"] = t_h1
                             sid = str(data.get("session_id") or "")
                             if sid:
                                 update_history_item(sid, lambda d, t=t_h1: {**d, "title": t})
+                                self._sync_sidebar_item_title(sid, t_h1)
                             self.lbl_title.setText(t_h1)
+                            self.lbl_title.setToolTip(t_h1)
                         break
             return True
         except Exception as e:
@@ -5564,9 +5571,10 @@ class HistoryDialog(QDialog):
             sid = str(self._current.get("session_id") or "")
             new_title = None
             if ai_md and not str(self._current.get("custom_title") or "").strip():
+                from meeting_copilot.agent_bridge.antigravity_bridge import _clean_meeting_title
                 for line in ai_md.splitlines():
                     if line.startswith("# "):
-                        new_title = line[2:].strip()[:40]
+                        new_title = _clean_meeting_title(line[2:].strip(), 64)
                         self._current["title"] = new_title
                         if sid:
                             update_history_item(sid, lambda d, t=new_title: {**d, "title": t})
@@ -5574,11 +5582,13 @@ class HistoryDialog(QDialog):
                             self._save_history()
                         break
 
-            # Update title, current sidebar widget badge, and minutes page IN-PLACE
+            # Update title, current sidebar widget, and minutes page IN-PLACE
             # without destroying or stopping active audio playback.
             title_str = derive_meeting_title(self._current)
             self.lbl_title.setText(title_str)
             self.lbl_title.setToolTip(title_str)
+            if sid:
+                self._sync_sidebar_item_title(sid, title_str)
 
             groups = clean_transcripts(self._current.get("transcripts") or [])
             slides = self._current.get("slides") or []
@@ -6550,6 +6560,24 @@ class HistoryDialog(QDialog):
         self.stack.setCurrentIndex(cur_idx)
         self._refresh_meta_label(self._current)
 
+    def _sync_sidebar_item_title(self, session_id: str, new_title: str):
+        """Synchronizes a meeting's updated title into both history_items and its left sidebar row."""
+        if not session_id or not new_title:
+            return
+        for h_item in self.history_items:
+            if str(h_item.get("session_id") or "") == session_id:
+                if not str(h_item.get("custom_title") or "").strip():
+                    h_item["title"] = new_title
+                break
+        if hasattr(self, "list_widget"):
+            for i in range(self.list_widget.count()):
+                it = self.list_widget.item(i)
+                if it and str(it.data(Qt.ItemDataRole.UserRole) or "") == session_id:
+                    w = self.list_widget.itemWidget(it)
+                    if isinstance(w, _MeetingListItemWidget):
+                        w.set_title(new_title)
+                    break
+
     @Slot(str, str, str)
     def on_minutes_stream_chunk(self, session_id: str, stage: str, accumulated_md: str):
         """Live typewriter update inside the minutes document card while Stage 1 or template regen streams."""
@@ -6564,11 +6592,13 @@ class HistoryDialog(QDialog):
         if not str(self._current.get("custom_title") or "").strip():
             lines = accumulated_md.splitlines()
             if len(lines) >= 2 and lines[0].startswith("# "):
-                live_t = lines[0][2:].strip()[:40]
+                from meeting_copilot.agent_bridge.antigravity_bridge import _clean_meeting_title
+                live_t = _clean_meeting_title(lines[0][2:].strip(), 64)
                 if live_t and live_t != self.lbl_title.text():
                     self._current["title"] = live_t
                     self.lbl_title.setText(live_t)
                     self.lbl_title.setToolTip(live_t)
+                    self._sync_sidebar_item_title(session_id, live_t)
         if self._live_min_browser is not None and self._live_min_session_id == session_id:
             try:
                 self._live_min_browser.setHtml(_md_to_html(accumulated_md + " ▍"))
@@ -6629,6 +6659,20 @@ class HistoryDialog(QDialog):
             if p and p.exists():
                 self._ai_mtime = p.stat().st_mtime
                 self._ai_search_cache.pop(str(p), None)
+                if not str(self._current.get("custom_title") or "").strip():
+                    try:
+                        from meeting_copilot.agent_bridge.antigravity_bridge import _clean_meeting_title
+                        for ln in p.read_text(encoding="utf-8").splitlines():
+                            if ln.startswith("# "):
+                                fin_t = _clean_meeting_title(ln[2:].strip(), 64)
+                                if fin_t:
+                                    self._current["title"] = fin_t
+                                    self.lbl_title.setText(fin_t)
+                                    self.lbl_title.setToolTip(fin_t)
+                                    self._sync_sidebar_item_title(session_id, fin_t)
+                                break
+                    except Exception:
+                        pass
             self._rebuild_minutes_tab_inplace()
             if hasattr(self, "btn_export"):
                 self.btn_export.setEnabled(True)
