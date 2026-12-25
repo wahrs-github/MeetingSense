@@ -3465,25 +3465,7 @@ class HistoryDialog(QDialog):
             f" padding:0;}}"
             f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.line_subtle};}}"
         )
-        self.btn_edit_title = QPushButton("")
-        self.btn_edit_title.setIcon(self._make_hdr_icon("edit", C_SUB))
-        self.btn_edit_title.setIconSize(QSize(15, 15))
-        self.btn_edit_title.setFixedSize(30, 30)
-        self.btn_edit_title.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_edit_title.setToolTip("Edit meeting title" if is_english() else "修改会议标题")
-        self.btn_edit_title.setStyleSheet(_hdr_icon_css)
-        self.btn_edit_title.clicked.connect(self._rename_current_meeting_title)
-        head.addWidget(self.btn_edit_title)
-
-        self.btn_pin_meeting = QPushButton("")
-        self.btn_pin_meeting.setIcon(self._make_hdr_icon("pin", C_SUB))
-        self.btn_pin_meeting.setIconSize(QSize(15, 15))
-        self.btn_pin_meeting.setFixedSize(30, 30)
-        self.btn_pin_meeting.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_pin_meeting.setToolTip("Pin / Unpin meeting" if is_english() else "置顶 / 取消置顶")
-        self.btn_pin_meeting.setStyleSheet(_hdr_icon_css)
-        self.btn_pin_meeting.clicked.connect(lambda: self._toggle_pin_meeting(self._current))
-        head.addWidget(self.btn_pin_meeting)
+        # Title rename & pin live in the sidebar right-click menu (keeps header clean)
 
         btn_bar = QHBoxLayout()
         btn_bar.setSpacing(6)
