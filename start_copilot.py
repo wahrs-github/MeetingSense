@@ -14,6 +14,8 @@ from pathlib import Path
 os.environ.setdefault("OPENVINO_TELEMETRY_OPT_IN", "0")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# Use Qt6 FreeType smooth font rendering on Windows (matches Chromium/DirectWrite stroke weight)
+os.environ.setdefault("QT_QPA_PLATFORM", "windows:fontengine=freetype")
 
 workspace_dir = Path(__file__).resolve().parent
 if str(workspace_dir) not in sys.path:

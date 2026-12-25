@@ -40,34 +40,20 @@ def _escape_qt_ampersand(text: str) -> str:
     return re.sub(r"(?<!&)&(?!&)", "&&", str(text or ""))
 
 
-_RESOLVED_UI_FAMILY: Optional[str] = None
-
-
 def _default_ui_family() -> str:
-    global _RESOLVED_UI_FAMILY
-    if _RESOLVED_UI_FAMILY is not None:
-        return _RESOLVED_UI_FAMILY
-    try:
-        from PySide6.QtGui import QFontDatabase
-        fams = set(QFontDatabase.families())
-        for cand in ("Noto Sans SC", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI"):
-            if cand in fams:
-                _RESOLVED_UI_FAMILY = cand
-                return cand
-    except Exception:
-        pass
-    _RESOLVED_UI_FAMILY = "Microsoft YaHei UI"
-    return _RESOLVED_UI_FAMILY
+    return "Microsoft YaHei UI"
 
 
 def _crisp_font(px: int, bold: bool = False, family: Optional[str] = None) -> QFont:
     """
-    Returns an explicitly anti-aliased QFont preferring Noto Sans SC (with graceful fallback
-    to Microsoft YaHei UI) and NoSubpixelAntialias for silk-smooth Google Material / macOS text.
+    Returns an explicitly anti-aliased QFont using static Microsoft YaHei UI weights
+    (avoiding Qt6 Windows Variable-Font collapse to Thin/Light on NotoSansSC-VF.ttf)
+    with PreferNoHinting + NoSubpixelAntialias for smooth Chromium/macOS-like strokes.
     """
     f = QFont(family or _default_ui_family())
     f.setPixelSize(int(px))
-    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
+    f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     f.setStyleStrategy(
         QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
     )

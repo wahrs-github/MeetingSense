@@ -107,9 +107,9 @@ def speaker_avatar_chars(name: str) -> str:
 
 
 # ------------------------------------------------------------- typography
-FONT_UI = '"Inter", "Noto Sans SC", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
-FONT_DISPLAY = '"Inter", "Noto Sans SC", "SF Pro Display", "Segoe UI Variable Display", "Segoe UI Semibold", "Microsoft YaHei UI", sans-serif'
-FONT_MONO = '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "Consolas", monospace'
+FONT_UI = '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+FONT_DISPLAY = '"Segoe UI Variable Display", "Segoe UI Semibold", "Microsoft YaHei UI", sans-serif'
+FONT_MONO = '"Cascadia Code", "Cascadia Mono", "Consolas", monospace'
 
 
 @dataclass(frozen=True)
