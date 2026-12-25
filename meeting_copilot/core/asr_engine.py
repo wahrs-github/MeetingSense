@@ -2050,7 +2050,7 @@ class StreamingASREngine:
                             peek_win = ps
                         elif peek_src == "mic" and pm_rms >= 0.002:
                             peek_win = pm
-                    norm_e = agc_normalize(peek_win)
+                    # Feed raw clean slice to speaker_matcher (it trims silence before peak normalizing)
                     cur_hint_av = None
                     if peek_src not in ("system", "mixed") and callable(getattr(self, "_avatar_provider", None)):
                         try:
@@ -2063,7 +2063,7 @@ class StreamingASREngine:
                         except Exception:
                             cur_hint_av = None
                     sp, sc = _call_speaker_matcher_peek(
-                        self.speaker_matcher, norm_e, sr=16000, hint_avatar=cur_hint_av, audio_source=peek_src
+                        self.speaker_matcher, peek_win, sr=16000, hint_avatar=cur_hint_av, audio_source=peek_src
                     )
                     is_first_peek = (last_peek_samples == 0)
                     last_peek_samples = voiced_len
@@ -2137,7 +2137,7 @@ class StreamingASREngine:
                     # Cache sentence-head embedding once voiced_len >= 1.45s so mid-buffer speaker turns are
                     # detected directly by head-vs-tail acoustic divergence (never missed by stale head_spk!).
                     if head_emb is None and voiced_len >= int(16000 * 1.45):
-                        head_slice_c = agc_normalize(self._speech_buffer[p_off : p_off + int(16000 * 1.45)])
+                        head_slice_c = self._speech_buffer[p_off : p_off + int(16000 * 1.45)]
                         head_emb = self.speaker_matcher.extract_embedding(head_slice_c, sr=16000)
 
                     # Detect genuine rapid mid-buffer speaker turn (>=3.0s actual voiced speech, aligned to preroll offset)
@@ -2149,10 +2149,10 @@ class StreamingASREngine:
                     ):
                         e_head = head_emb
                         if e_head is None:
-                            head_slice = agc_normalize(self._speech_buffer[p_off : p_off + int(16000 * 1.45)])
+                            head_slice = self._speech_buffer[p_off : p_off + int(16000 * 1.45)]
                             e_head = self.speaker_matcher.extract_embedding(head_slice, sr=16000)
                             head_emb = e_head
-                        tail_slice = agc_normalize(self._speech_buffer[-int(16000 * 1.45):])
+                        tail_slice = self._speech_buffer[-int(16000 * 1.45):]
                         e_tail = self.speaker_matcher.extract_embedding(tail_slice, sr=16000)
                         split_cos_th = 0.46 if (sp != head_spk) else 0.40
                         if e_head is not None and e_tail is not None and float(np.dot(e_head, e_tail)) < split_cos_th:
@@ -2215,7 +2215,7 @@ class StreamingASREngine:
                                 except Exception:
                                     t_hint_av = None
                             new_sp, _ = _call_speaker_matcher_peek(
-                                self.speaker_matcher, agc_normalize(t_audio), sr=16000,
+                                self.speaker_matcher, t_audio, sr=16000,
                                 hint_avatar=t_hint_av, audio_source=t_src,
                             )
                             peeked_spk = new_sp
@@ -2524,8 +2524,9 @@ class StreamingASREngine:
                         return
 
                 # 2. Multi-Speaker Diarization via 3D-Speaker CAM++ (192-dim) — ONLY on verified speech
+                # Pass un-AGC'd clean track so speaker_matcher trims silence before peak normalizing!
                 seg_audio_src = None
-                spk_norm = norm_samples
+                spk_raw = smooth_zero_dropouts(samples, sr=16000)
                 if (self._speech_has_mic or self._speech_has_sys) and len(mic_samples) == len(samples) and len(sys_samples) == len(samples):
                     v_lo = p_off if (len(samples) - p_off) >= int(16000 * 0.25) else 0
                     m_sl = mic_samples[v_lo:]
@@ -2537,11 +2538,12 @@ class StreamingASREngine:
                         mic_noise_floor=self._rt_mic_noise_floor, mic_seg=m_sl, sys_seg=s_sl, sr=16000,
                     )
                     if seg_audio_src == "system" and s_rms >= 0.002:
-                        spk_norm = smooth_zero_dropouts(agc_normalize(sys_samples), sr=16000)
+                        spk_raw = smooth_zero_dropouts(sys_samples, sr=16000)
                     elif seg_audio_src == "mic" and m_rms >= 0.002:
-                        spk_norm = smooth_zero_dropouts(agc_normalize(mic_samples), sr=16000)
+                        spk_raw = smooth_zero_dropouts(mic_samples, sr=16000)
 
                 cur_hint_av = None
+                last_voiced_dur = 0.0
                 if self.speaker_matcher is not None:
                     try:
                         # NEVER apply local camera face hint to remote system-audio or uncertain mixed speech!
@@ -2554,7 +2556,7 @@ class StreamingASREngine:
                             except Exception:
                                 cur_hint_av = None
                         speaker_label, speaker_score = _call_speaker_matcher_match(
-                            self.speaker_matcher, spk_norm, sr=16000,
+                            self.speaker_matcher, spk_raw, sr=16000,
                             hint_avatar=cur_hint_av, audio_source=seg_audio_src,
                         )
                         is_enrolled_lbl = not str(speaker_label).startswith("发言人")
@@ -2564,6 +2566,7 @@ class StreamingASREngine:
                             else self.speaker_matcher.get_avatar(speaker_label)
                         )
                         last_emb = getattr(self.speaker_matcher, "_last_embedding", None)
+                        last_voiced_dur = float(getattr(self.speaker_matcher, "_last_voiced_dur", 0.0) or 0.0)
                     except Exception as e:
                         print(f"[ASR] Speaker diarization error: {e}")
 
@@ -2586,6 +2589,8 @@ class StreamingASREngine:
                     seg_dict["_face_hint"] = cur_hint_av
                 if last_emb is not None:
                     seg_dict["_emb"] = last_emb
+                if last_voiced_dur > 0.0:
+                    seg_dict["_voiced_dur"] = round(last_voiced_dur, 3)
 
                 need_fast_stage = False
                 need_hq_stage = False
@@ -3436,12 +3441,10 @@ def refine_full_session_transcripts(
             spk_score = 1.0
             avatar = None
             last_emb = None
+            last_voiced_dur = 0.0
             seg_audio_src = _classify_audio_source(st, ed)
-            # Extract CAM++ embedding from clean separated track when pure "system" or "mic"
-            if seg_audio_src in ("system", "mic") and (mic_track is not None or sys_track is not None):
-                spk_norm = agc_normalize(_get_clean_chunk(st, ed, seg_audio_src))
-            else:
-                spk_norm = norm
+            # Extract CAM++ embedding from raw un-AGC'd clean track so silence trimming & voiced_dur stay accurate
+            spk_raw = _get_clean_chunk(st, ed, seg_audio_src)
             # NEVER apply local camera face hint or face-veto to remote "system" or uncertain "mixed" speakers!
             if seg_audio_src in ("system", "mixed"):
                 seg_face_hint = None
@@ -3452,7 +3455,7 @@ def refine_full_session_transcripts(
             if speaker_matcher is not None:
                 spk_label, spk_score = _call_speaker_matcher_match(
                     speaker_matcher,
-                    spk_norm,
+                    spk_raw,
                     sr=sr,
                     hint_avatar=seg_face_hint,
                     session_avatars=seg_sess_avs,
@@ -3465,6 +3468,7 @@ def refine_full_session_transcripts(
                     else speaker_matcher.get_avatar(spk_label)
                 )
                 last_emb = getattr(speaker_matcher, "_last_embedding", None)
+                last_voiced_dur = float(getattr(speaker_matcher, "_last_voiced_dur", 0.0) or 0.0)
 
             seg_dict = {
                 "start": round(st, 2),
@@ -3482,6 +3486,8 @@ def refine_full_session_transcripts(
                 seg_dict["_whisper_decoded"] = True
             if last_emb is not None:
                 seg_dict["_emb"] = last_emb
+            if last_voiced_dur > 0.0:
+                seg_dict["_voiced_dur"] = round(last_voiced_dur, 3)
             transcripts.append(seg_dict)
         finally:
             if progress_callback:

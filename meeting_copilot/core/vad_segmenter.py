@@ -234,32 +234,52 @@ def split_segment_on_speaker_change(
     if dur < (eff_win * 2.0 + 0.05):
         return [(st, ed)]
 
-    from meeting_copilot.core.asr_engine import agc_normalize
-
-    # Scan candidate split points every step_sec
-    points: List[Tuple[float, float]] = []
+    # Scan candidate split points every step_sec using RAW un-AGC'd speech
+    # (speaker_matcher trims silence before peak normalization; invalid silent windows stay None so they never create fake valleys!)
+    points: List[Tuple[float, Optional[float]]] = []
     t = st + eff_win
     while t <= ed - eff_win + 0.05:
-        l_chunk = agc_normalize(samples[int((t - eff_win) * sr) : int(t * sr)])
-        r_chunk = agc_normalize(samples[int(t * sr) : int((t + eff_win) * sr)])
+        l_chunk = samples[int((t - eff_win) * sr) : int(t * sr)]
+        r_chunk = samples[int(t * sr) : int((t + eff_win) * sr)]
         el = speaker_matcher.extract_embedding(l_chunk, sr)
         er = speaker_matcher.extract_embedding(r_chunk, sr)
-        sim = float(np.dot(el, er)) if (el is not None and er is not None) else 1.0
+        sim = float(np.dot(el, er)) if (el is not None and er is not None) else None
         points.append((t, sim))
         t += step_sec
 
-    if not points:
+    valid_pts = [(idx, pt, sim) for idx, (pt, sim) in enumerate(points) if sim is not None]
+    if len(valid_pts) < 2:
         return [(st, ed)]
 
-    # Pick local minima below change_threshold, greedy by deepest dip first with min_sub_sec spacing
+    valid_med = float(np.median([s for _, _, s in valid_pts]))
+    far_field_seg = (valid_med < 0.56)
+
+    # Pick genuine local minima: in far-field rooms require a deep relative valley prominence
+    # so single-speaker room reverberation fluctuations don't shatter continuous sentences,
+    # while true A->B speaker turns (deep sharp dips) are still cleanly split.
     candidates: List[Tuple[float, float]] = []
-    for i, (pt, sim) in enumerate(points):
-        if sim >= change_threshold:
+    for k, (idx, pt, sim) in enumerate(valid_pts):
+        if far_field_seg:
+            eff_th = min(0.36, valid_med - 0.08)
+            if sim >= eff_th:
+                continue
+        else:
+            if sim >= change_threshold:
+                continue
+
+        left_ok = (k == 0) or (sim <= valid_pts[k - 1][2] + 0.01)
+        right_ok = (k == len(valid_pts) - 1) or (sim <= valid_pts[k + 1][2] + 0.01)
+        if not (left_ok and right_ok):
             continue
-        left_ok = (i == 0) or (sim <= points[i - 1][1] + 0.01)
-        right_ok = (i == len(points) - 1) or (sim <= points[i + 1][1] + 0.01)
-        if left_ok and right_ok:
-            candidates.append((sim, pt))
+
+        if far_field_seg:
+            lo_k = max(0, k - 5)
+            hi_k = min(len(valid_pts), k + 6)
+            local_peak = max(valid_pts[j][2] for j in range(lo_k, hi_k))
+            if (local_peak - sim) < 0.14:
+                continue
+
+        candidates.append((sim, pt))
 
     if not candidates:
         return [(st, ed)]
@@ -348,7 +368,7 @@ def merge_speaker_aware_chunks(
         else:
             fine_segs.append((st, ed))
 
-    # Step 2: Classify audio_source & compute one embedding per fine segment
+    # Step 2: Classify audio_source & compute one embedding per fine segment (RAW un-AGC'd clean track)
     seg_srcs: List[Optional[str]] = []
     seg_embs: List[Optional[np.ndarray]] = []
     for st, ed in fine_segs:
@@ -359,10 +379,26 @@ def merge_speaker_aware_chunks(
         else:
             ch = samples[max(0, int(st * sr)) : min(len(samples), int(ed * sr))]
         if ch is not None and len(ch) >= int(sr * 0.35):
-            emb = speaker_matcher.extract_embedding(agc_normalize(ch), sr)
+            emb = speaker_matcher.extract_embedding(ch, sr)
         else:
             emb = None
         seg_embs.append(emb)
+
+    # Far-field merge threshold adaptation: only lowers threshold when adjacent compatible chunks
+    # clearly live in a far-field reverberant regime (median < 0.58); near-field stays unchanged.
+    eff_same_th = same_speaker_threshold
+    eff_short_th = 0.58
+    adj_sims: List[float] = []
+    for idx in range(1, len(fine_segs)):
+        if (
+            seg_embs[idx - 1] is not None
+            and seg_embs[idx] is not None
+            and not _sources_conflict(seg_srcs[idx - 1], seg_srcs[idx])
+        ):
+            adj_sims.append(float(np.dot(seg_embs[idx - 1], seg_embs[idx])))
+    if len(adj_sims) >= 4 and float(np.median(adj_sims)) < 0.58:
+        eff_same_th = max(0.48, min(same_speaker_threshold, float(np.percentile(adj_sims, 65))))
+        eff_short_th = max(0.42, eff_same_th - 0.08)
 
     # Step 3 & 4: Speaker-aware merge with forward-affinity check for short fragments
     # Each group: [st, ed, weighted_emb_sum, emb_dur_weight, dominant_src]
@@ -407,10 +443,10 @@ def merge_speaker_aware_chunks(
                             sim_next = float(np.dot(emb, next_emb))
                             if sim_next > sim_prev + 0.06:
                                 prefer_next = True
-                    if not prefer_next and sim_prev >= 0.58:
+                    if not prefer_next and sim_prev >= eff_short_th:
                         can_merge = True
                 else:
-                    if sim_prev >= same_speaker_threshold:
+                    if sim_prev >= eff_same_th:
                         can_merge = True
             elif dur < 1.0:
                 # Very short fragment without reliable embedding: keep with previous ONLY on tiny gap (<=0.35s)

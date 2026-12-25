@@ -1480,6 +1480,8 @@ class SpeakerMatcher:
 
         # Nearest-neighbor intra-speaker cohesion estimator: works even when K=3..6 speakers
         # push within-speaker pair fraction below 15% (where global p85 falls into cross-speaker pairs).
+        med_nn = 0.75
+        is_far_field = False
         if m_core >= 4:
             nn_sims = []
             for a in range(m_core):
@@ -1497,6 +1499,12 @@ class SpeakerMatcher:
                 if med_nn >= 0.84 and (med_nn - p35) >= 0.10:
                     nn_th = min(0.83, max(0.66, 0.55 * med_nn + 0.45 * p35))
                     base_th = max(base_th, nn_th)
+                elif med_nn < 0.64:
+                    # Far-field reverberant room regime (empirically separated from near-field >= 0.77 by >0.13):
+                    # adapt threshold downward smoothly without affecting near-field multi-speaker precision.
+                    is_far_field = True
+                    far_th = 0.72 * med_nn + 0.28 * max(p35, med_nn - 0.16)
+                    base_th = max(0.45, min(0.58, far_th))
 
         if has_multi_faces:
             same_f_sims, diff_f_sims = [], []
@@ -1666,9 +1674,10 @@ class SpeakerMatcher:
                         and (min(intras[i], intras[j]) - csim) >= 0.07
                     )
                     should_merge = False
+                    face_floor = min(0.58, base_th - 0.04) if is_far_field else 0.58
                     if same_face:
-                        # Even with >=2 distinct faces in session, NEVER force-merge below acoustic floor 0.58
-                        if csim >= 0.58 and not cohesion_veto:
+                        # Even with >=2 distinct faces in session, NEVER force-merge below acoustic floor
+                        if csim >= face_floor and not cohesion_veto:
                             other_diff = [
                                 max(float(np.dot(cents[i], cents[k])), float(np.dot(cents[j], cents[k])))
                                 for k in range(len(clusters))
@@ -1688,12 +1697,14 @@ class SpeakerMatcher:
                                 if k not in (i, j) and not self._sources_conflict(dom_srcs[single_idx], dom_srcs[k])
                             ]
                             second_s = max(other_sims) if other_sims else -1.0
-                            # Short 1-segment noisy singletons (<=3.0s voiced, no distinct face) absorb smoothly down to 0.50
-                            req_single = max(0.50, base_th - 0.18) if min_d <= 3.0 else max(0.58, base_th - 0.10)
+                            if is_far_field:
+                                req_single = max(0.39, base_th - 0.10) if min_d <= 3.0 else max(0.45, base_th - 0.04)
+                            else:
+                                req_single = max(0.50, base_th - 0.18) if min_d <= 3.0 else max(0.58, base_th - 0.10)
                             req_margin = 0.04 if min_d <= 3.0 else 0.06
                             if csim >= req_single and (not other_sims or (csim - second_s) >= req_margin):
                                 should_merge = True
-                        elif csim >= max(0.68, base_th + 0.02) and not cohesion_veto:
+                        elif csim >= (max(0.50, base_th + 0.03) if is_far_field else max(0.68, base_th + 0.02)) and not cohesion_veto:
                             should_merge = True
                     cand_priority = csim + (0.15 if same_face else 0.0)
                     if should_merge and cand_priority > best_priority:
@@ -1858,7 +1869,10 @@ class SpeakerMatcher:
                 # Orphan singleton cluster: absorb into another compatible cluster if matching
                 if is_singleton_orphan:
                     tgt_diff_face = bool(has_multi_faces and cf and f_bind.get(str(best_c)) and f_bind.get(str(best_c)) != cf)
-                    orphan_th = max(0.50, base_th - 0.18) if _dur(i) <= 3.0 else max(0.60, base_th - 0.08)
+                    if is_far_field:
+                        orphan_th = max(0.38, base_th - 0.10) if _dur(i) <= 3.0 else max(0.44, base_th - 0.04)
+                    else:
+                        orphan_th = max(0.50, base_th - 0.18) if _dur(i) <= 3.0 else max(0.60, base_th - 0.08)
                     if not tgt_diff_face and best_sc >= orphan_th:
                         _move_seg(i, cur_c, best_c)
                         changed = True
@@ -1870,9 +1884,10 @@ class SpeakerMatcher:
                         continue
                 if cur_c < 0:
                     # Non-core segment (<1.2s voiced): if it has >=0.85s voiced speech and unmistakably
-                    # diverges from every existing cluster (cos < 0.36), keep it as its own cluster
+                    # diverges from every existing cluster, keep it as its own cluster
                     # rather than forcing an opposite-voice turn into an unrelated speaker.
-                    if _dur(i) >= 0.85 and best_v_cent < 0.36:
+                    new_cl_floor = min(0.36, max(0.24, base_th - 0.18)) if is_far_field else 0.36
+                    if _dur(i) >= 0.85 and best_v_cent < new_cl_floor:
                         new_cid = max((c_val for c_val in labels.values() if c_val >= 0), default=-1) + 1
                         _move_seg(i, cur_c, new_cid)
                         changed = True
@@ -2680,6 +2695,13 @@ class SpeakerMatcher:
             self._speaker_avatars = {k: v for k, v in final_avatars.items() if v}
             if new_clusters:
                 self.clusters = new_clusters
+
+        try:
+            n_spks = len({str(t.get("speaker") or "") for t in transcripts})
+            n_avs = len([v for v in final_avatars.values() if v])
+            print(f"[SpeakerMatcher] Consolidated {len(transcripts)} segs -> {n_spks} speakers ({n_avs} with avatars)")
+        except Exception:
+            pass
 
         return transcripts
 

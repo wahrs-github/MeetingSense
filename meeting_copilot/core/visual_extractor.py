@@ -1370,7 +1370,9 @@ class AsyncVisionAnalyzer:
             for f in detected_faces:
                 w, h = float(f[2]), float(f[3])
                 score = float(f[14]) if len(f) >= 15 else 0.8
-                if not (w >= 44 and h >= 44 and 0.65 <= (w / h) <= 1.45 and score >= 0.74):
+                ms = min(w, h)
+                req_sc = 0.74 if ms >= 44.0 else (0.80 if ms >= 34.0 else (0.85 if ms >= 26.0 else 2.0))
+                if not (h > 0.0 and 0.65 <= (w / h) <= 1.45 and score >= req_sc):
                     continue
                 if len(f) >= 14 and float(np.any(f[4:14] != 0.0)):
                     avg_eye_y = (float(f[5]) + float(f[7])) * 0.5
@@ -2296,7 +2298,9 @@ def extract_video_face_timeline(
                 for sf in faces:
                     fw, fh = float(sf[2]), float(sf[3])
                     sc = float(sf[14]) if len(sf) >= 15 else 0.8
-                    if not (fw >= 44 and fh >= 44 and 0.65 <= (fw / fh) <= 1.45 and sc >= 0.74):
+                    ms = min(fw, fh)
+                    req_sc = 0.74 if ms >= 44.0 else (0.80 if ms >= 34.0 else (0.85 if ms >= 26.0 else 2.0))
+                    if not (fh > 0.0 and 0.65 <= (fw / fh) <= 1.45 and sc >= req_sc):
                         continue
                     if len(sf) >= 14 and float(np.any(sf[4:14] != 0.0)):
                         avg_eye_y = (float(sf[5]) + float(sf[7])) * 0.5
