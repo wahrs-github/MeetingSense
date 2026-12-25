@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Shared Flagship UI Popups for MeetingSense (Architectural Gallery Light)
-- FlagshipPopupMenu: Frameless translucent floating menu with soft ambient drop shadow,
-  2x HiDPI monochrome vector icons (zero OS emojis), optional brand/status header,
-  and smart screen-bounds placement.
-- FlagshipAlertDialog: Replaces stock Windows QMessageBox with a cohesive frameless
-  rounded card, vector status badge, and clean pill buttons.
+Shared Flagship UI Popups for MeetingSense (Linear / macOS Sonoma Craft)
+- FlagshipPopupMenu: Frameless translucent floating card with ultra-fine hairline border,
+  tight ambient shadow, crisp Lucide 24x24 SVG icons at native DPR, anti-aliased native
+  Chinese typography (zero Windows ClearType jaggedness on translucent windows),
+  primary CTA pill row, minimal status dot header, and sleek mini toggle switch.
+- FlagshipAlertDialog: Cohesive Architectural Gallery Light replacement for stock QMessageBox.
 """
 
-import math
 import re
 from typing import Callable, List, Optional, Tuple
-from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QSize, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QGuiApplication,
     QIcon,
     QPainter,
@@ -29,11 +29,31 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G, R
+from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G
 from meeting_copilot.ui.win_effects import remove_win11_border
 
 
-# Authentic Lucide 24x24 SVG icon inner paths (MIT licensed, optical stroke-width 1.85)
+def _escape_qt_ampersand(text: str) -> str:
+    """Idempotently escapes single '&' to '&&' so Qt never eats '&' as a mnemonic."""
+    return re.sub(r"(?<!&)&(?!&)", "&&", str(text or ""))
+
+
+def _crisp_font(px: int, bold: bool = False) -> QFont:
+    """
+    Returns an explicitly anti-aliased QFont with NoSubpixelAntialias so text on
+    WA_TranslucentBackground Win11 popups renders silk-smooth with zero GDI jaggedness
+    and zero synthetic faux-bold on Microsoft YaHei UI.
+    """
+    f = QFont("Microsoft YaHei UI")
+    f.setPixelSize(px)
+    f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
+    f.setStyleStrategy(
+        QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+    )
+    return f
+
+
+# Authentic Lucide 24x24 SVG icon inner paths (MIT licensed, refined 1.75 stroke weight)
 _LUCIDE_PATHS = {
     "record": (
         '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>'
@@ -154,26 +174,22 @@ _LUCIDE_PATHS = {
 }
 
 _ICON_CACHE: dict = {}
+_PIXMAP_CACHE: dict = {}
 
 
-def _escape_qt_ampersand(text: str) -> str:
-    """Escapes single '&' to '&&' for Qt button labels without double-escaping existing '&&'."""
-    return re.sub(r"(?<!&)&(?!&)", "&&", str(text))
-
-
-def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
-    """Renders razor-sharp Lucide 24x24 SVG icons at exact native screen DPR (zero bitmap blur)."""
+def make_menu_pixmap(kind: str, color_hex: str, size: int = 15) -> QPixmap:
+    """Renders a razor-sharp Lucide 24x24 SVG QPixmap at exact native screen DPR."""
     scr = QGuiApplication.primaryScreen()
     dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
     cache_key = (kind, color_hex, size, round(dpr, 2))
-    cached = _ICON_CACHE.get(cache_key)
+    cached = _PIXMAP_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     inner = _LUCIDE_PATHS.get(kind, _LUCIDE_PATHS["tools"])
     svg_xml = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
-        f' fill="none" stroke="{color_hex}" stroke-width="1.85"'
+        f' fill="none" stroke="{color_hex}" stroke-width="1.75"'
         f' stroke-linecap="round" stroke-linejoin="round" color="{color_hex}">'
         f'{inner}</svg>'
     ).encode("utf-8")
@@ -188,18 +204,152 @@ def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
     renderer.render(p, QRectF(0.0, 0.0, float(px), float(px)))
     p.end()
     pm.setDevicePixelRatio(dpr)
-    icon = QIcon(pm)
+    _PIXMAP_CACHE[cache_key] = pm
+    return pm
+
+
+def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
+    """Renders razor-sharp Lucide 24x24 SVG QIcon at exact native screen DPR."""
+    scr = QGuiApplication.primaryScreen()
+    dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
+    cache_key = (kind, color_hex, size, round(dpr, 2))
+    cached = _ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    icon = QIcon(make_menu_pixmap(kind, color_hex, size=size))
     _ICON_CACHE[cache_key] = icon
     return icon
 
 
-class FlagshipPopupMenu(QWidget):
+class _MiniTogglePill(QWidget):
+    """Sleek macOS/Linear mini toggle switch (28x16px) for boolean menu items."""
+
+    def __init__(self, checked: bool, parent=None):
+        super().__init__(parent)
+        self._checked = bool(checked)
+        self.setFixedSize(28, 16)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(_LC.accent) if self._checked else QColor("#CBD5E1"))
+        p.drawRoundedRect(QRectF(0.0, 0.0, 28.0, 16.0), 8.0, 8.0)
+        knob_x = 14.0 if self._checked else 2.0
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QRectF(knob_x, 2.0, 12.0, 12.0))
+
+
+class _MenuRowButton(QPushButton):
     """
-    Reusable frameless translucent popup menu with soft ambient shadow,
-    crisp 2x vector icons, optional header badge, and checked-state pill.
+    Custom Linear/Raycast-grade menu row with dedicated icon slot (10px breathing gap),
+    silk-smooth anti-aliased Microsoft YaHei UI text, and optional macOS mini toggle switch.
+    Supports `primary` (solid cobalt CTA pill), `accent` (soft blue highlight),
+    `danger` (refined crimson), and `normal` (clean slate).
     """
 
-    def __init__(self, parent: Optional[QWidget] = None, min_width: int = 228):
+    def __init__(
+        self,
+        label: str,
+        icon_kind: str,
+        variant: str = "normal",
+        enabled: bool = True,
+        checked: Optional[bool] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__("", parent)
+        self._variant = variant
+        self._hovered = False
+        self._label_text = str(label or "")
+        self.setEnabled(enabled)
+        self.setFlat(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.setFixedHeight(36 if variant == "primary" else 32)
+        self.setStyleSheet("QPushButton{background:transparent; border:none; padding:0;}")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(11, 0, 11, 0)
+        lay.setSpacing(10)
+
+        if not enabled:
+            icon_col = "#94A3B8"
+            text_col = "#94A3B8"
+        elif variant == "primary":
+            icon_col = "#FFFFFF"
+            text_col = "#FFFFFF"
+        elif variant == "accent":
+            icon_col = _LC.accent
+            text_col = _LC.accent
+        elif variant == "danger":
+            icon_col = "#E11D48"
+            text_col = "#E11D48"
+        else:
+            icon_col = "#64748B"
+            text_col = "#0F172A"
+
+        self._icon_lbl = QLabel(self)
+        self._icon_lbl.setFixedSize(16, 16)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setPixmap(make_menu_pixmap(icon_kind, icon_col, size=15))
+        self._icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._icon_lbl.setStyleSheet("background:transparent; border:none;")
+        lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._text_lbl = QLabel(self._label_text, self)
+        self._text_lbl.setFont(_crisp_font(13, bold=(variant == "primary")))
+        self._text_lbl.setStyleSheet(f"color:{text_col}; background:transparent; border:none;")
+        self._text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._text_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        if checked is not None:
+            lay.addSpacing(8)
+            lay.addWidget(_MiniTogglePill(checked, self), 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def text(self) -> str:
+        return self._label_text
+
+    def enterEvent(self, ev):
+        if self.isEnabled():
+            self._hovered = True
+            self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        r = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+
+        if self._variant == "primary":
+            bg = QColor("#1D4ED8") if (self._hovered and self.isEnabled()) else QColor("#2563EB")
+            if not self.isEnabled():
+                bg = QColor("#CBD5E1")
+            p.setBrush(bg)
+            p.drawRoundedRect(r, 8.5, 8.5)
+        elif self._hovered and self.isEnabled():
+            if self._variant == "danger":
+                p.setBrush(QColor("#FFF1F2"))
+            elif self._variant == "accent":
+                p.setBrush(QColor("#EFF6FF"))
+            else:
+                p.setBrush(QColor("#F1F5F9"))
+            p.drawRoundedRect(r, 7.5, 7.5)
+
+
+class FlagshipPopupMenu(QWidget):
+    """
+    Reusable Linear/macOS Sonoma-style frameless translucent popup menu.
+    Zero Windows GDI font aliasing, crisp Lucide SVG icons, refined hairline border,
+    and smart anchor placement that never overlaps the trigger orb or clips off-screen.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None, min_width: int = 224):
         super().__init__(parent)
         self.setWindowFlags(
             Qt.WindowType.Popup
@@ -211,43 +361,60 @@ class FlagshipPopupMenu(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 10, 10, 12)
+        outer.setContentsMargins(12, 10, 12, 14)
         outer.setSpacing(0)
 
         self._card = QFrame(self)
         self._card.setObjectName("flagship_popup_card")
         self._card.setMinimumWidth(min_width)
         self._card.setStyleSheet(
-            f"QFrame#flagship_popup_card{{background:#FFFFFF; border:1px solid {_LC.line_strong}; border-radius:12px;}}"
+            "QFrame#flagship_popup_card{"
+            "background:#FFFFFF;"
+            "border:1px solid rgba(15, 23, 42, 0.09);"
+            "border-radius:13px;"
+            "}"
         )
         self._cl = QVBoxLayout(self._card)
-        self._cl.setContentsMargins(6, 7, 6, 7)
+        self._cl.setContentsMargins(7, 8, 7, 7)
         self._cl.setSpacing(2)
         outer.addWidget(self._card)
 
     def add_header(self, title: str, badge_text: str = "", badge_fg: str = "", badge_bg: str = "") -> None:
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(8, 2, 8, 5)
-        hdr.setSpacing(8)
+        hdr.setContentsMargins(9, 2, 9, 6)
+        hdr.setSpacing(6)
+
         lbl = QLabel(title, self._card)
-        lbl.setStyleSheet(
-            f"color:{_LC.ink_primary}; font-family:{FONT_UI}; font-size:12px; font-weight:700; background:transparent;"
-        )
+        lbl.setFont(_crisp_font(12, bold=True))
+        lbl.setStyleSheet("color:#0F172A; background:transparent; border:none;")
         hdr.addWidget(lbl)
         hdr.addStretch()
+
         if badge_text:
-            pill = QLabel(badge_text, self._card)
-            pill.setStyleSheet(
-                f"background:{badge_bg or _LC.accent_tint}; color:{badge_fg or _LC.accent};"
-                f" border-radius:8px; padding:1px 7px; font-family:{FONT_UI}; font-size:10.5px; font-weight:600;"
-            )
-            hdr.addWidget(pill)
+            dot_col = badge_fg or G.success
+            clean_txt = str(badge_text).lstrip("● ").strip()
+
+            status_row = QHBoxLayout()
+            status_row.setContentsMargins(0, 0, 0, 0)
+            status_row.setSpacing(5)
+
+            dot = QLabel(self._card)
+            dot.setFixedSize(7, 7)
+            dot.setStyleSheet(f"background:{dot_col}; border-radius:3px; border:none;")
+            status_row.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            st_lbl = QLabel(clean_txt, self._card)
+            st_lbl.setFont(_crisp_font(11, bold=False))
+            st_lbl.setStyleSheet("color:#64748B; background:transparent; border:none;")
+            status_row.addWidget(st_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            hdr.addLayout(status_row)
+
         self._cl.addLayout(hdr)
 
     def add_separator(self) -> None:
         sep = QFrame(self._card)
         sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background:{_LC.line_subtle}; border:none; margin:3px 6px;")
+        sep.setStyleSheet("background:rgba(15, 23, 42, 0.07); border:none; margin:4px 8px;")
         self._cl.addWidget(sep)
 
     def add_item(
@@ -259,86 +426,59 @@ class FlagshipPopupMenu(QWidget):
         enabled: bool = True,
         checked: Optional[bool] = None,
     ) -> QPushButton:
-        btn = QPushButton(_escape_qt_ampersand(label), self._card)
-        btn.setFixedHeight(34)
-        btn.setEnabled(enabled)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
-
-        if not enabled:
-            icon_col = _LC.ink_disabled
-        elif variant == "primary":
-            icon_col = _LC.accent
-        elif variant == "danger":
-            icon_col = G.rec
-        elif checked is True:
-            icon_col = _LC.accent
-        else:
-            icon_col = "#475569"
-
-        btn.setIcon(make_menu_icon(icon_kind, icon_col, size=15))
-        btn.setIconSize(QSize(15, 15))
-
-        if checked is not None:
-            row_lay = QHBoxLayout(btn)
-            row_lay.setContentsMargins(0, 0, 10, 0)
-            row_lay.addStretch()
-            dot = QLabel("ON" if checked else "OFF", btn)
-            dot.setFixedHeight(18)
-            dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            if checked:
-                dot.setStyleSheet(
-                    f"background:{_LC.accent_tint}; color:{_LC.accent}; border-radius:9px;"
-                    f" padding:0 7px; font-family:{FONT_UI}; font-size:10px; font-weight:700;"
-                )
-            else:
-                dot.setStyleSheet(
-                    f"background:{_LC.bg_sunken}; color:{_LC.ink_tertiary}; border-radius:9px;"
-                    f" padding:0 7px; font-family:{FONT_UI}; font-size:10px; font-weight:600;"
-                )
-            row_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        right_pad = 48 if checked is not None else 12
-        if variant == "danger":
-            css = (
-                f"QPushButton{{background:transparent; color:{G.rec}; border:none; border-radius:7px;"
-                f" text-align:left; padding:0 {right_pad}px 0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
-                f"QPushButton:hover{{background:{_LC.rec_tint}; color:{G.rec};}}"
-                f"QPushButton:disabled{{color:{_LC.ink_disabled};}}"
-            )
-        elif variant == "primary":
-            css = (
-                f"QPushButton{{background:transparent; color:{_LC.accent}; border:none; border-radius:7px;"
-                f" text-align:left; padding:0 {right_pad}px 0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;}}"
-                f"QPushButton:hover{{background:{_LC.accent_tint}; color:{_LC.accent_hover};}}"
-                f"QPushButton:disabled{{color:{_LC.ink_disabled};}}"
-            )
-        else:
-            css = (
-                f"QPushButton{{background:transparent; color:{_LC.ink_primary}; border:none; border-radius:7px;"
-                f" text-align:left; padding:0 {right_pad}px 0 10px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
-                f"QPushButton:hover{{background:{_LC.bg_sunken}; color:{_LC.ink_primary};}}"
-                f"QPushButton:disabled{{color:{_LC.ink_disabled};}}"
-            )
-        btn.setStyleSheet(css)
-
+        row = _MenuRowButton(
+            label=label,
+            icon_kind=icon_kind,
+            variant=variant,
+            enabled=enabled,
+            checked=checked,
+            parent=self._card,
+        )
         if callback is not None:
             def _run():
                 self.close()
                 QTimer.singleShot(0, callback)
-            btn.clicked.connect(_run)
+            row.clicked.connect(_run)
+        if variant == "primary":
+            wrap = QHBoxLayout()
+            wrap.setContentsMargins(2, 2, 2, 2)
+            wrap.addWidget(row)
+            self._cl.addLayout(wrap)
+        else:
+            self._cl.addWidget(row)
+        return row
 
-        self._cl.addWidget(btn)
-        return btn
-
-    def popup_at(self, global_pos: QPoint, anchor_above: bool = False) -> None:
+    def popup_at(
+        self,
+        global_pos: QPoint,
+        anchor_above: bool = False,
+        avoid_rect: Optional[QRect] = None,
+    ) -> None:
         self.adjustSize()
         scr = QGuiApplication.screenAt(global_pos) or QGuiApplication.primaryScreen()
         geom = scr.availableGeometry() if scr else QRect(0, 0, 1920, 1080)
-        x = global_pos.x() - 10
-        y = (global_pos.y() - self.height() + 10) if anchor_above else (global_pos.y() - 6)
-        mx = min(max(geom.x() + 6, x), geom.x() + geom.width() - self.width() - 6)
-        my = min(max(geom.y() + 6, y), geom.y() + geom.height() - self.height() - 6)
+
+        if avoid_rect is not None and avoid_rect.isValid():
+            # Place cleanly beside the floating orb/capsule without covering it!
+            gap = 2
+            card_w = self.width()
+            card_h = self.height()
+            # Prefer opening to the left if trigger is on the right half of screen
+            if avoid_rect.center().x() >= geom.center().x():
+                x = avoid_rect.left() - card_w + 10 - gap
+                if x < geom.x() + 4:
+                    x = avoid_rect.right() - 10 + gap
+            else:
+                x = avoid_rect.right() - 10 + gap
+                if x + card_w > geom.x() + geom.width() - 4:
+                    x = avoid_rect.left() - card_w + 10 - gap
+            y = avoid_rect.top() - 8
+        else:
+            x = global_pos.x() - 12
+            y = (global_pos.y() - self.height() + 10) if anchor_above else (global_pos.y() - 6)
+
+        mx = min(max(geom.x() + 4, x), geom.x() + geom.width() - self.width() - 4)
+        my = min(max(geom.y() + 4, y), geom.y() + geom.height() - self.height() - 4)
         self.move(mx, my)
         self.show()
         self.raise_()
@@ -351,12 +491,12 @@ class FlagshipPopupMenu(QWidget):
     def paintEvent(self, ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        card_r = QRectF(10.0, 10.0, self.width() - 20.0, self.height() - 22.0)
+        card_r = QRectF(12.0, 10.0, self.width() - 24.0, self.height() - 24.0)
         p.setPen(Qt.PenStyle.NoPen)
-        for inset, dy, alpha in [(8, 4, 5), (5, 3, 9), (3, 2, 13), (1, 1, 16)]:
+        for inset, dy, alpha in [(9, 5, 4), (6, 3, 7), (3, 2, 10), (1, 1, 13)]:
             sh = card_r.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
             p.setBrush(QColor(15, 23, 42, alpha))
-            p.drawRoundedRect(sh, 12.0 + inset * 0.5, 12.0 + inset * 0.5)
+            p.drawRoundedRect(sh, 13.0 + inset * 0.45, 13.0 + inset * 0.45)
 
 
 class FlagshipAlertDialog(QDialog):
@@ -377,19 +517,15 @@ class FlagshipAlertDialog(QDialog):
         tone: "info" | "warning" | "danger"
         """
         super().__init__(parent)
-        # Safe dismiss key if the user presses Esc or closes the dialog without clicking a button
-        dismiss_key = "cancel"
-        for k, _lbl, var in buttons:
-            if var == "secondary":
-                dismiss_key = k
+        self._cancel_key: str = "cancel"
+        for k, _, v in buttons:
+            if k in ("cancel", "no", "wait") or v == "secondary":
+                self._cancel_key = k
                 break
         else:
-            for k, _lbl, _var in buttons:
-                if k in ("cancel", "no", "close", "wait"):
-                    dismiss_key = k
-                    break
-        self._dismiss_key: str = dismiss_key
-        self.selected_key: str = dismiss_key
+            if buttons:
+                self._cancel_key = buttons[0][0]
+        self.selected_key: str = self._cancel_key
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.FramelessWindowHint
@@ -406,13 +542,12 @@ class FlagshipAlertDialog(QDialog):
         card.setMinimumWidth(440)
         card.setMaximumWidth(520)
         card.setStyleSheet(
-            f"QFrame#flagship_alert_card{{background:#FFFFFF; border:1px solid {_LC.line_strong}; border-radius:14px;}}"
+            "QFrame#flagship_alert_card{background:#FFFFFF; border:1px solid rgba(15, 23, 42, 0.10); border-radius:14px;}"
         )
         lay = QVBoxLayout(card)
         lay.setContentsMargins(22, 20, 22, 18)
         lay.setSpacing(14)
 
-        # Top row: tone badge + title/message
         top = QHBoxLayout()
         top.setSpacing(14)
         top.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -427,70 +562,63 @@ class FlagshipAlertDialog(QDialog):
         else:
             bg_c, fg_c, sym = _LC.accent_tint, _LC.accent, "i"
         badge.setText(sym)
-        badge.setStyleSheet(
-            f"background:{bg_c}; color:{fg_c}; border-radius:18px;"
-            f" font-family:{FONT_UI}; font-size:16px; font-weight:800;"
-        )
+        badge.setFont(_crisp_font(16, bold=True))
+        badge.setStyleSheet(f"background:{bg_c}; color:{fg_c}; border-radius:18px;")
         top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
         txt_col.setSpacing(6)
         lbl_t = QLabel(title, card)
         lbl_t.setWordWrap(True)
-        lbl_t.setStyleSheet(
-            f"color:{_LC.ink_primary}; font-family:{FONT_UI}; font-size:15px; font-weight:700; background:transparent;"
-        )
+        lbl_t.setFont(_crisp_font(15, bold=True))
+        lbl_t.setStyleSheet(f"color:{_LC.ink_primary}; background:transparent;")
         lbl_m = QLabel(message, card)
         lbl_m.setWordWrap(True)
-        lbl_m.setStyleSheet(
-            f"color:{_LC.ink_secondary}; font-family:{FONT_UI}; font-size:12.5px; line-height:1.5; background:transparent;"
-        )
+        lbl_m.setFont(_crisp_font(13, bold=False))
+        lbl_m.setStyleSheet(f"color:{_LC.ink_secondary}; background:transparent;")
         txt_col.addWidget(lbl_t)
         txt_col.addWidget(lbl_m)
         top.addLayout(txt_col, 1)
         lay.addLayout(top)
 
-        # Action buttons row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         btn_row.addStretch()
         default_btn: Optional[QPushButton] = None
-        safe_fallback_btn: Optional[QPushButton] = None
+        fallback_safe_btn: Optional[QPushButton] = None
         for key, label, variant in buttons:
             b = QPushButton(_escape_qt_ampersand(label), card)
             b.setFixedHeight(34)
             b.setAutoDefault(False)
             b.setDefault(False)
+            b.setFont(_crisp_font(12, bold=(variant in ("primary", "danger"))))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             if variant == "primary":
                 b.setStyleSheet(
-                    f"QPushButton{{background:{_LC.accent}; color:#FFFFFF; border:none; border-radius:8px;"
-                    f" padding:0 16px; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;}}"
+                    f"QPushButton{{background:{_LC.accent}; color:#FFFFFF; border:none; border-radius:8px; padding:0 16px;}}"
                     f"QPushButton:hover{{background:{_LC.accent_hover};}}"
                 )
                 if default_btn is None:
                     default_btn = b
             elif variant == "danger":
                 b.setStyleSheet(
-                    f"QPushButton{{background:{_LC.rec_tint}; color:{G.rec}; border:1px solid #FECACA; border-radius:8px;"
-                    f" padding:0 14px; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;}}"
+                    f"QPushButton{{background:{_LC.rec_tint}; color:{G.rec}; border:1px solid #FECACA; border-radius:8px; padding:0 14px;}}"
                     f"QPushButton:hover{{background:{G.rec}; color:#FFFFFF; border-color:{G.rec};}}"
                 )
             else:
                 b.setStyleSheet(
-                    f"QPushButton{{background:{_LC.bg_sunken}; color:{_LC.ink_primary}; border:1px solid {_LC.line_subtle}; border-radius:8px;"
-                    f" padding:0 14px; font-family:{FONT_UI}; font-size:12.5px; font-weight:500;}}"
+                    f"QPushButton{{background:{_LC.bg_sunken}; color:{_LC.ink_primary}; border:1px solid {_LC.line_subtle}; border-radius:8px; padding:0 14px;}}"
                     f"QPushButton:hover{{background:{_LC.bg_hover};}}"
                 )
-                if safe_fallback_btn is None:
-                    safe_fallback_btn = b
+                if fallback_safe_btn is None:
+                    fallback_safe_btn = b
             b.clicked.connect(lambda _=False, k=key: self._choose(k))
             btn_row.addWidget(b)
-        chosen_default = default_btn or safe_fallback_btn
-        if chosen_default is not None:
-            chosen_default.setAutoDefault(True)
-            chosen_default.setDefault(True)
-            chosen_default.setFocus()
+        safe_default = default_btn or fallback_safe_btn
+        if safe_default is not None:
+            safe_default.setAutoDefault(True)
+            safe_default.setDefault(True)
+            safe_default.setFocus()
         lay.addLayout(btn_row)
 
         outer.addWidget(card)
@@ -501,7 +629,7 @@ class FlagshipAlertDialog(QDialog):
         self.accept()
 
     def reject(self) -> None:
-        self.selected_key = self._dismiss_key
+        self.selected_key = self._cancel_key
         super().reject()
 
     def showEvent(self, ev):
@@ -513,7 +641,7 @@ class FlagshipAlertDialog(QDialog):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         card_r = QRectF(14.0, 14.0, self.width() - 28.0, self.height() - 30.0)
         p.setPen(Qt.PenStyle.NoPen)
-        for inset, dy, alpha in [(10, 5, 6), (6, 3, 10), (3, 2, 14), (1, 1, 18)]:
+        for inset, dy, alpha in [(10, 5, 5), (6, 3, 9), (3, 2, 13), (1, 1, 17)]:
             sh = card_r.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
             p.setBrush(QColor(15, 23, 42, alpha))
             p.drawRoundedRect(sh, 14.0 + inset * 0.5, 14.0 + inset * 0.5)

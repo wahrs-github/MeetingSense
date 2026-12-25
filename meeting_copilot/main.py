@@ -212,10 +212,10 @@ class MeetingCopilotApp:
         else:
             menu.add_header("MeetingSense", "Ready" if en else "已就绪", G.success, C.success_tint)
 
-        menu.add_separator()
         if is_idle:
             menu.add_item(tr("ball_menu_start"), "record", self.on_start_requested, variant="primary")
         elif st in ("recording", "paused"):
+            menu.add_separator()
             menu.add_item(
                 "Stop & Generate Summary" if en else "停止录制并生成纪要",
                 "stop",
@@ -257,12 +257,13 @@ class MeetingCopilotApp:
             llm_running = bool(is_local_llama_running())
         except Exception:
             llm_running = False
-        menu.add_item(
-            "Release LLM Memory" if en else "释放大模型内存",
-            "memory",
-            self._on_manual_unload_llm,
-            enabled=llm_running,
-        )
+        if llm_running:
+            menu.add_item(
+                "Release LLM Memory" if en else "释放大模型内存",
+                "memory",
+                self._on_manual_unload_llm,
+                variant="accent",
+            )
 
         menu.add_separator()
         menu.add_item(tr("tray_quit"), "quit", self.request_quit, variant="danger")

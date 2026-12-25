@@ -652,10 +652,10 @@ class DesktopFloatingBall(QWidget):
         else:
             popup.add_header("MeetingSense", "Ready" if en else "已就绪", G.success, _LC.success_tint)
 
-        popup.add_separator()
         if self.state == "idle":
             popup.add_item(tr("ball_menu_start"), "record", self.start_requested.emit, variant="primary")
         elif self.state in ("recording", "paused"):
+            popup.add_separator()
             sub_label = (
                 ("Hide Live Captions" if self.subtitles_visible else "Show Live Captions")
                 if en else
@@ -683,7 +683,7 @@ class DesktopFloatingBall(QWidget):
         popup.add_item(tr("ball_menu_quit"), "quit", self.quit_requested.emit, variant="danger")
 
         self._active_context_menu = popup
-        popup.popup_at(pos)
+        popup.popup_at(pos, avoid_rect=self.frameGeometry())
 
     def closeEvent(self, event):
         if not self._allow_close and self.state != "idle":

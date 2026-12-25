@@ -5649,7 +5649,7 @@ class HistoryDialog(QDialog):
 
         menu = FlagshipPopupMenu(self, min_width=242)
         menu.add_item(tr("hist_export_md"), "file_md", self._export_markdown)
-        menu.add_item(tr("hist_export_docx"), "file_doc", self._export_docx, variant="primary")
+        menu.add_item(tr("hist_export_docx"), "file_doc", self._export_docx, variant="accent")
         menu.add_item(tr("hist_export_html"), "file_html", self._export_html)
         menu.add_item(tr("hist_export_txt"), "file_txt", self._export_txt)
         menu.add_item(tr("hist_export_pdf"), "file_pdf", self._export_pdf)
