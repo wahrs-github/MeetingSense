@@ -6,7 +6,7 @@ following the Quiet Studio + Apple Blue design tokens.
 """
 
 from typing import Callable, Optional
-from PySide6.QtCore import Qt, QPoint, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QPushButton
 from meeting_copilot.ui.design_tokens import C, R
@@ -99,18 +99,18 @@ class WinCaptionButton(QPushButton):
         cx, cy = self.width() / 2.0, self.height() / 2.0
 
         if self.kind == "min":
-            p.drawLine(QPoint(int(cx - 5), int(cy + 2)), QPoint(int(cx + 5), int(cy + 2)))
+            p.drawLine(QPointF(cx - 5.0, cy), QPointF(cx + 5.0, cy))
         elif self.kind == "max":
             if self._is_max_fn and self._is_max_fn():
-                # Restore: overlapping two rectangles
-                p.drawRect(QRectF(cx - 4.5, cy - 2.5, 7.0, 7.0))
-                p.drawLine(QPoint(int(cx - 2), int(cy - 3)), QPoint(int(cx - 2), int(cy - 5)))
-                p.drawLine(QPoint(int(cx - 2), int(cy - 5)), QPoint(int(cx + 5), int(cy - 5)))
-                p.drawLine(QPoint(int(cx + 5), int(cy - 5)), QPoint(int(cx + 5), int(cy + 2)))
-                p.drawLine(QPoint(int(cx + 3), int(cy + 2)), QPoint(int(cx + 5), int(cy + 2)))
+                # Restore: overlapping two rounded squares centered at (cx, cy)
+                p.drawRoundedRect(QRectF(cx - 4.5, cy - 2.5, 7.0, 7.0), 1.0, 1.0)
+                p.drawLine(QPointF(cx - 2.5, cy - 2.5), QPointF(cx - 2.5, cy - 4.5))
+                p.drawLine(QPointF(cx - 2.5, cy - 4.5), QPointF(cx + 4.5, cy - 4.5))
+                p.drawLine(QPointF(cx + 4.5, cy - 4.5), QPointF(cx + 4.5, cy + 2.5))
+                p.drawLine(QPointF(cx + 2.5, cy + 2.5), QPointF(cx + 4.5, cy + 2.5))
             else:
-                p.drawRoundedRect(QRectF(cx - 4.5, cy - 4.5, 9.0, 9.0), 1.0, 1.0)
+                p.drawRoundedRect(QRectF(cx - 4.5, cy - 4.5, 9.0, 9.0), 1.2, 1.2)
         elif self.kind == "close":
-            arm = 4.2
-            p.drawLine(QPoint(int(cx - arm), int(cy - arm)), QPoint(int(cx + arm), int(cy + arm)))
-            p.drawLine(QPoint(int(cx + arm), int(cy - arm)), QPoint(int(cx - arm), int(cy + arm)))
+            arm = 4.3
+            p.drawLine(QPointF(cx - arm, cy - arm), QPointF(cx + arm, cy + arm))
+            p.drawLine(QPointF(cx + arm, cy - arm), QPointF(cx - arm, cy + arm))

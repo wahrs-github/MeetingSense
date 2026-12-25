@@ -28,13 +28,87 @@ from PySide6.QtWidgets import (
 from meeting_copilot.ui.win_effects import remove_win11_border
 from meeting_copilot.i18n import get_language, is_english, set_language, tr
 from meeting_copilot.ui.design_tokens import C as _LC, FONT_UI, G, R, T
+from meeting_copilot.ui.popup_menu import crisp_font, draw_crisp_text, make_menu_pixmap
 
 C_ACCENT = _LC.accent
 
-_GLASS_FILL = QColor(255, 255, 255, 250)
-_GLASS_LINE = QColor(203, 213, 225, 230)
+_GLASS_FILL = QColor(255, 255, 255, 255)
+_GLASS_LINE = QColor(15, 23, 42, 24)
 _CHIP = QColor(241, 245, 249, 255)
 _CHIP_HOVER = QColor(226, 232, 240, 255)
+
+
+class _SilenceWarningPill(QWidget):
+    """Frameless translucent amber warning pill with Lucide alert icon and zero square corner bleed."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._text = ""
+        self._font = crisp_font(12, bold=False)
+
+    def setText(self, text: str):
+        self._text = str(text or "").lstrip("⚠ ").strip()
+        self.adjustSize()
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def adjustSize(self):
+        from PySide6.QtGui import QFontMetrics
+        fm = QFontMetrics(self._font)
+        tw = fm.horizontalAdvance(self._text)
+        # 8px shadow pad each side + 12px inner pad + 14px icon + 7px gap + text + 14px right pad
+        w = max(140, 16 + 12 + 14 + 7 + tw + 14)
+        h = 46  # 30px pill + 16px shadow pad
+        self.setFixedSize(int(w), int(h))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        remove_win11_border(self)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        p.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        card = QRectF(8.0, 6.0, self.width() - 16.0, self.height() - 16.0)
+        rad = card.height() / 2.0
+
+        p.setPen(Qt.PenStyle.NoPen)
+        for inset, dy, alpha in [(5.0, 3.0, 5), (3.0, 2.0, 8), (1.0, 1.0, 12)]:
+            sh = card.adjusted(-inset, -inset + dy, inset, inset + dy)
+            p.setBrush(QColor(15, 23, 42, alpha))
+            p.drawRoundedRect(sh, rad + inset * 0.4, rad + inset * 0.4)
+
+        p.setBrush(QColor("#FFFBEB"))
+        p.setPen(QPen(QColor(217, 119, 6, 92), 1.0))
+        p.drawRoundedRect(card, rad, rad)
+
+        ic_pm = make_menu_pixmap("alert", "#D97706", size=14)
+        ic_x = card.left() + 12.0
+        ic_y = card.top() + (card.height() - 14.0) / 2.0
+        p.drawPixmap(QPointF(ic_x, ic_y), ic_pm)
+
+        txt_r = QRectF(ic_x + 21.0, card.top(), card.width() - 35.0, card.height())
+        draw_crisp_text(
+            p,
+            txt_r,
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._text,
+            self._font,
+            QColor("#92400E"),
+        )
 
 
 class WelcomeTipPopup(QWidget):
@@ -53,7 +127,7 @@ class WelcomeTipPopup(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(270, 52)
+        self.setFixedSize(288, 70)
 
         self._title = "MeetingSense 已就绪"
         self._subtitle = "点击悬浮球一键开启会议 →"
@@ -91,34 +165,44 @@ class WelcomeTipPopup(QWidget):
         painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
+        rect = QRectF(10.0, 8.0, self.width() - 20.0, self.height() - 18.0)
+
+        # Tight cool ambient shadow matching FlagshipPopupMenu
+        painter.setPen(Qt.PenStyle.NoPen)
+        for inset, dy, alpha in [(7.0, 4.0, 4), (4.5, 2.5, 7), (2.0, 1.5, 11), (0.8, 0.8, 13)]:
+            sh = rect.adjusted(-inset, -inset + dy, inset, inset + dy)
+            painter.setBrush(QColor(15, 23, 42, alpha))
+            painter.drawRoundedRect(sh, 13.0 + inset * 0.4, 13.0 + inset * 0.4)
+
         painter.setBrush(_GLASS_FILL)
         painter.setPen(QPen(_GLASS_LINE, 1.0))
-        rect = QRectF(2, 2, self.width() - 4, self.height() - 4)
-        painter.drawRoundedRect(rect, float(R.md), float(R.md))
+        painter.drawRoundedRect(rect, 13.0, 13.0)
 
-        painter.setBrush(QColor(G.accent))
+        # Refined cobalt status dot with subtle outer halo
+        cx = rect.left() + 18.0
+        cy = rect.center().y()
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(14, 21, 10, 10))
+        painter.setBrush(QColor(37, 99, 235, 34))
+        painter.drawEllipse(QPointF(cx, cy), 8.0, 8.0)
+        painter.setBrush(QColor(G.accent))
+        painter.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
 
-        painter.setPen(QColor(G.text))
-        font = QFont("Microsoft YaHei UI")
-        font.setPixelSize(12)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.drawText(
-            QRectF(32, 9, 225, 16),
+        draw_crisp_text(
+            painter,
+            QRectF(rect.left() + 34.0, rect.top() + 8.0, rect.width() - 44.0, 18.0),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             self._title,
+            crisp_font(12, bold=True),
+            QColor(G.text),
         )
 
-        font.setPixelSize(10)
-        font.setBold(False)
-        painter.setFont(font)
-        painter.setPen(QColor(G.text_dim))
-        painter.drawText(
-            QRectF(32, 27, 230, 16),
+        draw_crisp_text(
+            painter,
+            QRectF(rect.left() + 34.0, rect.top() + 27.0, rect.width() - 44.0, 17.0),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             self._subtitle,
+            crisp_font(11, bold=False),
+            QColor(G.text_dim),
         )
 
 
@@ -144,17 +228,7 @@ class DesktopFloatingBall(QWidget):
         self._silent_sec = 0
         self._silence_warning = False
         self._bookmark_flash_ticks = 0
-        self._silence_pill = QLabel()
-        self._silence_pill.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowTransparentForInput
-        )
-        self._silence_pill.setStyleSheet(
-            f"background:#FFF8E6; color:#B45309; border:1px solid #F59E0B; border-radius:10px;"
-            f" padding:4px 10px; font-family:{FONT_UI}; font-size:11.5px; font-weight:600;"
-        )
+        self._silence_pill = _SilenceWarningPill()
         self._silence_pill.hide()
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -299,7 +373,7 @@ class DesktopFloatingBall(QWidget):
         self._silence_warning = active
         if active and self.state == "recording":
             self._silence_pill.setText(
-                "⚠ No audio — check mic" if is_english() else "⚠ 未检测到声音，请检查麦克风"
+                "No audio detected — check microphone" if is_english() else "未检测到声音，请检查麦克风"
             )
             self._silence_pill.adjustSize()
             self._position_silence_pill()
@@ -536,10 +610,10 @@ class DesktopFloatingBall(QWidget):
                 dur_str = f"{mins:02d}:{secs:02d}"
                 if is_english():
                     spk = getattr(self, "_current_speaker", "") or "Listening"
-                    self.setToolTip(f"MeetingSense Recording\n⏱ {dur_str} · 💬 {spk}\nDrag to move · Right-click for menu")
+                    self.setToolTip(f"MeetingSense Recording\n{dur_str} · {spk}\nDrag to move · Right-click for menu")
                 else:
                     spk = getattr(self, "_current_speaker", "") or "正在聆听"
-                    self.setToolTip(f"MeetingSense 正在录制\n⏱ 历时 {dur_str} · 💬 {spk}\n按住可拖拽 (松开自动吸附边缘) · 右键菜单")
+                    self.setToolTip(f"MeetingSense 正在录制\n历时 {dur_str} · {spk}\n按住可拖拽 · 右键打开快捷菜单")
             if new_zone != self._hover_zone:
                 self._hover_zone = new_zone
                 self.update()
@@ -723,70 +797,79 @@ class DesktopFloatingBall(QWidget):
                 painter.drawEllipse(QPointF(cx, cy), 24.0, 24.0)
 
         elif self.state == "finalizing":
-            pill_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            pill_rect = QRectF(2.5, 1.5, w - 5.0, h - 4.0)
+            rad = pill_rect.height() / 2.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            for inset, dy, alpha in [(1.5, 1.5, 10), (0.6, 0.8, 14)]:
+                sh = pill_rect.adjusted(-inset, -inset + dy, inset, inset + dy)
+                painter.setBrush(QColor(15, 23, 42, alpha))
+                painter.drawRoundedRect(sh, rad + 1.0, rad + 1.0)
+
             painter.setBrush(_GLASS_FILL)
             painter.setPen(QPen(_GLASS_LINE, 1.0))
-            painter.drawRoundedRect(pill_rect, h / 2.0 - 1.0, h / 2.0 - 1.0)
+            painter.drawRoundedRect(pill_rect, rad, rad)
 
             t = time.time() * 6.0
-            spin_x, spin_y = 22.0, h / 2.0
+            spin_x, spin_y = 22.0, pill_rect.center().y()
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(0, 122, 255, 56), 2.0))
-            painter.drawEllipse(QPoint(int(spin_x), int(spin_y)), 7, 7)
-            painter.setPen(QPen(QColor(G.accent), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(QColor("#DBEAFE"), 2.2))
+            painter.drawEllipse(QPointF(spin_x, spin_y), 7.0, 7.0)
+            painter.setPen(QPen(QColor(_LC.accent), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             start_angle = int((t * 180.0) % 360) * 16
-            painter.drawArc(QRectF(spin_x - 7, spin_y - 7, 14, 14), start_angle, 120 * 16)
+            painter.drawArc(QRectF(spin_x - 7.0, spin_y - 7.0, 14.0, 14.0), start_angle, 125 * 16)
 
-            painter.setPen(QColor(G.text))
-            font = QFont("Microsoft YaHei UI")
-            font.setPixelSize(12)
-            font.setBold(True)
-            painter.setFont(font)
-            painter.drawText(
-                QRect(38, 0, w - 46, h),
+            draw_crisp_text(
+                painter,
+                QRectF(38.0, pill_rect.top(), w - 48.0, pill_rect.height()),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                "Summarizing..." if is_english() else "正在智能提炼纪要...",
+                "Summarizing..." if is_english() else "正在整理会议纪要...",
+                crisp_font(12, bold=False),
+                QColor(G.text),
             )
 
         else:
-            # Apple Dynamic Island Capsule (226 x 46)
-            pill_rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            # Linear / Dynamic Island Floating Capsule (262 x 46)
+            pill_rect = QRectF(2.5, 1.5, w - 5.0, h - 4.0)
+            rad = pill_rect.height() / 2.0
 
-            # Soft cool ambient drop shadow around pill
-            painter.setPen(QPen(QColor(15, 23, 42, 18), 1.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(pill_rect.adjusted(-1.0, 0.0, 1.0, 1.5), h / 2.0, h / 2.0)
-
-            # Crisp cool-white surface + 1px hairline
-            painter.setBrush(_GLASS_FILL)
-            painter.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
-            painter.drawRoundedRect(pill_rect, h / 2.0 - 1.0, h / 2.0 - 1.0)
-
-            # 1. Symmetrical Vertical Dual-Column Drag Handle (x = 14.5..20, crisp slate)
+            # Tight non-clipping ambient shadow inside widget bounds
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(100, 116, 139))
-            for col in range(2):
-                hx = 14.5 + col * 4.5
-                for row in range(3):
-                    hy = 16.5 + row * 5.5
-                    painter.drawEllipse(QRectF(hx, hy, 2.2, 2.2))
+            for inset, dy, alpha in [(1.5, 1.5, 10), (0.6, 0.8, 14)]:
+                sh = pill_rect.adjusted(-inset, -inset + dy, inset, inset + dy)
+                painter.setBrush(QColor(15, 23, 42, alpha))
+                painter.drawRoundedRect(sh, rad + 1.0, rad + 1.0)
 
-            # 2. Modern Clean Sans-Serif Timer (x = 28..78, generous breathing room from handle)
+            # Pure white card + ultra-fine hairline border
+            painter.setBrush(_GLASS_FILL)
+            painter.setPen(QPen(_GLASS_LINE, 1.0))
+            painter.drawRoundedRect(pill_rect, rad, rad)
+
+            cy = pill_rect.center().y()
+
+            # 1. Symmetrical Vertical Dual-Column Drag Handle (x = 14..19.5, subtle slate-400)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(148, 163, 184))
+            for col in range(2):
+                hx = 14.5 + col * 4.2
+                for row in range(3):
+                    hy = cy - 6.0 + row * 5.0
+                    painter.drawEllipse(QRectF(hx, hy, 2.0, 2.0))
+
+            # 2. Crisp Anti-Aliased Sans-Serif Timer (x = 27..77)
             mins = self.elapsed_sec // 60
             secs = self.elapsed_sec % 60
             time_str = f"{mins:02d}:{secs:02d}"
 
-            painter.setPen(QColor(G.text))
-            timer_font = QFont("Segoe UI", 12, QFont.Weight.DemiBold)
-            timer_font.setStyleHint(QFont.StyleHint.SansSerif)
-            painter.setFont(timer_font)
-            painter.drawText(
-                QRectF(28.0, 0.0, 50.0, float(h)),
+            draw_crisp_text(
+                painter,
+                QRectF(27.0, pill_rect.top(), 52.0, pill_rect.height()),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 time_str,
+                crisp_font(14, bold=True, family="Segoe UI"),
+                QColor(G.text),
             )
 
-            # 3. Mini Live Audio Equalizer (x = 81..103, restrained brand blue / slate)
+            # 3. Mini Live Audio Equalizer (x = 81..103)
             n_bars = 4
             bar_w = 2.4
             bar_gap = 2.4
@@ -802,7 +885,7 @@ class DesktopFloatingBall(QWidget):
                     bar_h = base_h[i] + self.current_volume * 12.0 * (0.35 + osc * 0.65)
                 bar_h = max(base_h[i], min(18.0, bar_h))
                 bx = base_x + i * (bar_w + bar_gap)
-                by = (h - bar_h) / 2.0
+                by = cy - bar_h / 2.0
 
                 col = QColor(G.warning) if (self.state == "paused" or self._silence_warning) else (
                     QColor(G.accent) if self.current_volume > 0.08 else QColor(148, 163, 184)
@@ -811,76 +894,45 @@ class DesktopFloatingBall(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRoundedRect(QRectF(bx, by, bar_w, bar_h), 1.2, 1.2)
 
-            # 4. Subtitle Toggle Button: Restrained tinted active state (112..140)
+            # 4. Subtitle Toggle Button (112..140) — Crisp Lucide Captions SVG
             if self.subtitles_visible:
                 sub_bg = QColor("#DBEAFE") if self._hover_zone == "sub" else QColor("#EFF6FF")
-                sub_fg = QColor(_LC.accent)
+                sub_fg = _LC.accent
             else:
                 sub_bg = _CHIP_HOVER if self._hover_zone == "sub" else _CHIP
-                sub_fg = QColor(G.text_dim)
+                sub_fg = G.text_dim
             painter.setBrush(sub_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(112.0, 9.0, 28.0, 28.0))
+            painter.drawEllipse(QRectF(112.0, cy - 14.0, 28.0, 28.0))
+            painter.drawPixmap(QPointF(118.5, cy - 7.5), make_menu_pixmap("captions", sub_fg, size=15))
 
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(sub_fg, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawRoundedRect(QRectF(119.0, 17.5, 14.0, 11.0), 2.0, 2.0)
-            painter.drawLine(QPointF(122.0, 21.0), QPointF(130.0, 21.0))
-            painter.drawLine(QPointF(122.0, 24.5), QPointF(127.5, 24.5))
-
-            # 5. Highlight Bookmark Circle (148..176, clean vector star outline matching CC/Pause stroke)
+            # 5. Highlight Bookmark Circle (148..176) — Crisp Lucide Star SVG
             if self._bookmark_flash_ticks > 0:
                 bm_bg = QColor("#FEF3C7")
-                bm_fg = QColor("#D97706")
+                bm_fg = "#D97706"
+                bm_kind = "star_filled"
             else:
                 bm_bg = _CHIP_HOVER if self._hover_zone == "bookmark" else _CHIP
-                bm_fg = QColor("#D97706") if self._hover_zone == "bookmark" else QColor("#334155")
+                bm_fg = "#D97706" if self._hover_zone == "bookmark" else "#475569"
+                bm_kind = "star"
             painter.setBrush(bm_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(148.0, 9.0, 28.0, 28.0))
-            star = QPainterPath()
-            scx, scy = 162.0, 23.0
-            r_out, r_in = 6.2, 2.7
-            for k in range(10):
-                ang = math.radians(-90 + k * 36)
-                rr = r_out if k % 2 == 0 else r_in
-                pt = QPointF(scx + rr * math.cos(ang), scy + rr * math.sin(ang))
-                if k == 0:
-                    star.moveTo(pt)
-                else:
-                    star.lineTo(pt)
-            star.closeSubpath()
-            painter.setPen(QPen(bm_fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.setBrush(bm_fg if self._bookmark_flash_ticks > 0 else Qt.BrushStyle.NoBrush)
-            painter.drawPath(star)
+            painter.drawEllipse(QRectF(148.0, cy - 14.0, 28.0, 28.0))
+            painter.drawPixmap(QPointF(154.5, cy - 7.5), make_menu_pixmap(bm_kind, bm_fg, size=15))
 
-            # 6. Pause/Resume Circle (184..212, neutral slate fill)
+            # 6. Pause/Resume Circle (184..212) — Crisp Lucide Pause/Play SVG
             pause_bg = _CHIP_HOVER if self._hover_zone == "pause" else _CHIP
             painter.setBrush(pause_bg)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(184.0, 9.0, 28.0, 28.0))
+            painter.drawEllipse(QRectF(184.0, cy - 14.0, 28.0, 28.0))
+            p_kind = "play" if self.state == "paused" else "pause"
+            px_off = 191.5 if self.state == "paused" else 191.0
+            painter.drawPixmap(QPointF(px_off, cy - 7.0), make_menu_pixmap(p_kind, "#1E293B", size=14))
 
-            if self.state == "paused":
-                tri = QPainterPath()
-                tri.moveTo(195.0, 18.0)
-                tri.lineTo(204.0, 23.0)
-                tri.lineTo(195.0, 28.0)
-                tri.closeSubpath()
-                painter.setBrush(QColor("#1E293B"))
-                painter.drawPath(tri)
-            else:
-                painter.setBrush(QColor("#1E293B"))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawRoundedRect(QRectF(193.0, 18.0, 3.0, 10.0), 1.2, 1.2)
-                painter.drawRoundedRect(QRectF(200.0, 18.0, 3.0, 10.0), 1.2, 1.2)
-
-            # 7. Stop Circle (220..248, visually balanced 26px crimson pill with 9px square)
-            stop_bg = QColor("#DC2626") if self._hover_zone == "stop" else QColor("#EF4444")
+            # 7. Stop Circle (220..248) — Refined Crimson Stop Pill
+            stop_bg = QColor("#BE123C") if self._hover_zone == "stop" else QColor(G.rec)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(stop_bg)
-            painter.drawEllipse(QRectF(221.0, 10.0, 26.0, 26.0))
-
-            # Inner white square (strictly borderless)
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QRectF(221.0, cy - 13.0, 26.0, 26.0))
             painter.setBrush(QColor("#FFFFFF"))
-            painter.drawRoundedRect(QRectF(229.5, 18.5, 9.0, 9.0), 2.0, 2.0)
+            painter.drawRoundedRect(QRectF(229.5, cy - 4.5, 9.0, 9.0), 2.2, 2.2)

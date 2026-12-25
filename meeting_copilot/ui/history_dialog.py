@@ -52,7 +52,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -101,6 +100,13 @@ from meeting_copilot.i18n import (
 from meeting_copilot.core.recorder import get_ffmpeg_path
 
 from meeting_copilot.ui.win_controls import WinCaptionButton
+from meeting_copilot.ui.popup_menu import (
+    apply_crisp_font_strategy,
+    crisp_font,
+    draw_crisp_text,
+    make_menu_icon,
+    make_menu_pixmap,
+)
 from meeting_copilot.ui.design_tokens import (
     C,
     FONT_MONO,
@@ -109,6 +115,7 @@ from meeting_copilot.ui.design_tokens import (
     SPEAKER_COLORS,
     T,
     qss,
+    speaker_avatar_chars,
 )
 
 # ---------------------------------------------------------------- palette ("Quiet Studio" + Apple Blue)
@@ -186,15 +193,12 @@ def _initial_avatar(name: str, size: int, color_pair: Tuple[str, str], dpr: floa
     p.drawEllipse(QRectF(0.8 * dpr, 0.8 * dpr, s - 1.6 * dpr, s - 1.6 * dpr))
 
     p.setPen(QColor("#FFFFFF"))
+    ch = speaker_avatar_chars(name)
     f = QFont("Microsoft YaHei UI")
-    f.setPixelSize(int(s * 0.40))
+    f.setPixelSize(int(s * (0.34 if len(ch) > 1 else 0.40)))
     f.setBold(True)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
     p.setFont(f)
-    clean_name = name.strip()
-    if clean_name.startswith("发言人"):
-        ch = clean_name.replace("发言人", "").strip() or "1"
-    else:
-        ch = clean_name[-1:] if clean_name else "发"
     p.drawText(QRectF(0, 0, s, s), Qt.AlignmentFlag.AlignCenter, ch)
     p.end()
     pm.setDevicePixelRatio(dpr)
@@ -305,10 +309,19 @@ def _md_to_html(md: str) -> str:
                         w = "700" if r_i == 0 else "400"
                         col = C_TEXT
                         c_fmt = _inline_md(c)
-                        if any(tag in c for tag in ["进行中", "待跟进", "待办"]):
-                            c_fmt = f"<span style='background:{C.accent_tint}; color:{C.accent}; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;'>{c_fmt}</span>"
-                        elif any(tag in c for tag in ["已完成", "正常", "已就绪"]):
-                            c_fmt = f"<span style='background:{C.success_tint}; color:{C.success}; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;'>{c_fmt}</span>"
+                        c_low = c.strip().lower()
+                        if any(tag in c for tag in ["进行中", "待跟进", "待办"]) or c_low in (
+                            "in progress", "pending", "to do", "todo", "follow-up", "open"
+                        ):
+                            c_fmt = f"<span style='background:{C.accent_tint}; color:{C.accent}; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;'>&nbsp;{c_fmt}&nbsp;</span>"
+                        elif any(tag in c for tag in ["已完成", "正常", "已就绪"]) or c_low in (
+                            "done", "completed", "ready", "resolved", "ok"
+                        ):
+                            c_fmt = f"<span style='background:{C.success_tint}; color:{C.success}; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;'>&nbsp;{c_fmt}&nbsp;</span>"
+                        elif any(tag in c for tag in ["阻塞", "高风险", "延期"]) or c_low in (
+                            "blocked", "risk", "high risk", "delayed"
+                        ):
+                            c_fmt = f"<span style='background:{C.rec_tint}; color:{C.rec}; border-radius:4px; padding:2px 6px; font-size:11px; font-weight:600;'>&nbsp;{c_fmt}&nbsp;</span>"
                         html_tbl += (
                             f"<td style='border-bottom:1px solid {C.line_subtle}; font-size:13px; font-weight:{w}; color:{col};'>"
                             f"{c_fmt}</td>"
@@ -346,8 +359,11 @@ def _md_to_html(md: str) -> str:
             continue
         if st.startswith(">"):
             out.append(
-                f"<p style='margin:8px 0; padding:8px 14px; background:{C.bg_sunken}; border-left:3px solid {C_BLUE};"
-                f" border-radius:4px; color:{C_SUB}; font-size:13px; line-height:150%;'>{_inline_md(st.lstrip('> '))}</p>"
+                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:8px 0; border-collapse:collapse;'>"
+                f"<tr>"
+                f"<td width='3' style='background:{C_BLUE};'></td>"
+                f"<td style='background:#F8FAFC; padding:8px 13px; color:{C_SUB}; font-size:13px; line-height:155%;'>"
+                f"{_inline_md(st.lstrip('> '))}</td></tr></table>"
             )
             i += 1
             continue
@@ -605,13 +621,22 @@ class _AutoHeightBrowser(QTextBrowser):
         return QSize(self.width() if self.width() > 0 else 420, self._clamped_height())
 
     def minimumSizeHint(self) -> QSize:
+        if self._max_h is not None:
+            return QSize(180, min(self._clamped_height(), self._min_h))
         return QSize(180, self._clamped_height())
 
     def _sync_height(self):
         if self.isHidden():
             return
         target_h = self._clamped_height()
-        self.setFixedHeight(target_h)
+        if self._max_h is not None:
+            # Flexible capped browser (e.g. Ask Meeting answer): grows up to target_h
+            # when vertical room exists, yet yields down to min_h so parent dialog never overflows 580px.
+            self.setMinimumHeight(min(target_h, self._min_h))
+            self.setMaximumHeight(target_h)
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        else:
+            self.setFixedHeight(target_h)
         self.updateGeometry()
         pw = self.parentWidget()
         if pw is not None and getattr(pw, "objectName", lambda: "")() == "doc_card":
@@ -628,24 +653,26 @@ class _AutoHeightBrowser(QTextBrowser):
             QTimer.singleShot(0, self._sync_height)
 
 
-class _FloatingToast(QFrame):
-    """Modern floating pill notification at the top caption area of HistoryDialog, decoupled from lbl_meta."""
+class _FloatingToast(QWidget):
+    """Modern floating pill notification inside HistoryDialog with anti-aliased rounded corners & Lucide icon."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("FloatingToast")
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setStyleSheet(
-            f"QFrame#FloatingToast{{background:rgba(24, 24, 27, 0.92); color:#FFFFFF; border-radius:{R.md}px;"
-            f" border:1px solid rgba(255, 255, 255, 0.14);}}"
-        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 9, 18, 9)
+        lay.setContentsMargins(16, 9, 18, 9)
         lay.setSpacing(8)
+        self._ic = QLabel(self)
+        self._ic.setFixedSize(15, 15)
+        self._ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ic.setStyleSheet("background:transparent; border:none;")
+        lay.addWidget(self._ic)
         self.lbl = QLabel()
+        self.lbl.setFont(crisp_font(12, bold=False))
         self.lbl.setStyleSheet(
-            f"color:#FFFFFF; font-family:{FONT}; font-size:12.5px; font-weight:600;"
-            f" background:transparent; border:none; padding:0px;"
+            "color:#F8FAFC; background:transparent; border:none; padding:0px;"
         )
         lay.addWidget(self.lbl)
         self.hide()
@@ -653,8 +680,22 @@ class _FloatingToast(QFrame):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
 
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setBrush(QColor(15, 23, 42, 238))
+        p.setPen(QPen(QColor(255, 255, 255, 32), 1.0))
+        p.drawRoundedRect(r, 10.0, 10.0)
+
     def show_message(self, msg: str, timeout_ms: int = 3000):
-        self.lbl.setText(f"✓  {msg}")
+        clean = str(msg or "").lstrip("✓✔ ").strip()
+        is_err = any(k in clean.lower() for k in ("fail", "error", "失败", "无法", "未找到"))
+        if is_err:
+            self._ic.setPixmap(make_menu_pixmap("alert", "#FBBF24", size=14))
+        else:
+            self._ic.setPixmap(make_menu_pixmap("check", "#4ADE80", size=14))
+        self.lbl.setText(clean)
         self.adjustSize()
         pw = self.parentWidget()
         pw_w = pw.width() if pw else 960
@@ -667,29 +708,135 @@ class _FloatingToast(QFrame):
         self._timer.start(timeout_ms)
 
 
+# ---------------------------------------------------------------- Shared Modal Shadow Helper
+def _paint_modal_card(widget: QWidget, radius: float = float(R.lg), pad: float = 12.0) -> None:
+    """Paints a Linear/macOS Sonoma floating modal card with soft multi-layer cool ambient shadow."""
+    p = QPainter(widget)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    p.fillRect(widget.rect(), Qt.GlobalColor.transparent)
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+    r = QRectF(pad, pad, widget.width() - pad * 2.0, widget.height() - pad * 2.0)
+    p.setPen(Qt.PenStyle.NoPen)
+    for inset, dy, alpha in [(9, 4, 4), (6, 2, 7), (3, 1, 10), (1, 1, 13)]:
+        sh = r.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
+        p.setBrush(QColor(15, 23, 42, alpha))
+        p.drawRoundedRect(sh, radius + float(inset) * 0.45, radius + float(inset) * 0.45)
+
+    p.setBrush(QColor(C.bg_surface))
+    p.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
+    p.drawRoundedRect(r, radius, radius)
+
+
 # ---------------------------------------------------------------- Windows 11 Fluent Secondary Dialogs
+class WinProgressDialog(QDialog):
+    """Frameless rounded progress sheet replacing stock Windows QProgressDialog during media import."""
+
+    canceled = Signal()
+
+    def __init__(self, parent, title: str, label_text: str, cancel_text: str):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(444, 184)
+        self._drag_pos = QPoint()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(34, 28, 30, 28)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        ic = QLabel()
+        ic.setFixedSize(26, 26)
+        ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ic.setPixmap(make_menu_pixmap("upload", C.accent, size=14))
+        ic.setStyleSheet(f"background:{C.accent_tint}; border-radius:7px; border:none;")
+        hdr.addWidget(ic)
+        hdr.addWidget(_label(title, 14.5, C_TEXT, 700))
+        hdr.addStretch()
+        lay.addLayout(hdr)
+
+        self._lbl = _label(label_text, 12.5, C_SUB, 400, wrap=True)
+        lay.addWidget(self._lbl)
+
+        from PySide6.QtWidgets import QProgressBar
+        self._bar = QProgressBar()
+        self._bar.setRange(0, 100)
+        self._bar.setValue(0)
+        self._bar.setTextVisible(False)
+        self._bar.setFixedHeight(8)
+        self._bar.setStyleSheet(
+            f"QProgressBar{{background:{C.line_subtle}; border:none; border-radius:4px;}}"
+            f"QProgressBar::chunk{{background:{C.accent}; border-radius:4px;}}"
+        )
+        lay.addWidget(self._bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        b_cancel = QPushButton(cancel_text)
+        b_cancel.setFixedHeight(30)
+        b_cancel.setMinimumWidth(78)
+        b_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_cancel.setStyleSheet(qss.button("secondary", R.sm))
+        b_cancel.clicked.connect(self._on_cancel)
+        btn_row.addWidget(b_cancel)
+        lay.addLayout(btn_row)
+        apply_crisp_font_strategy(self)
+
+    def _on_cancel(self):
+        self.canceled.emit()
+        self.close()
+
+    def setLabelText(self, text: str):
+        self._lbl.setText(text)
+
+    def setValue(self, val: int):
+        self._bar.setValue(int(val))
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        remove_win11_border(self)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 54:
+            self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() == Qt.MouseButton.LeftButton and not self._drag_pos.isNull():
+            self.move(e.globalPosition().toPoint() - self._drag_pos)
+            e.accept()
+
+    def paintEvent(self, e):
+        _paint_modal_card(self)
+
+
 class WinConfirmDialog(QDialog):
-    """Windows 11 Fluent Modal Alert with optional permanent disk purge selection."""
+    """Windows 11 Fluent Modal Alert with ambient shadow, Lucide icon, and optional disk purge."""
 
     def __init__(
         self,
         parent,
         title: str,
         message: str,
-        confirm_text: str = "删除",
+        confirm_text: Optional[str] = None,
         danger: bool = True,
         show_disk_option: bool = False,
     ):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(450, 260 if show_disk_option else 216)
+        self.setFixedSize(474, 282 if show_disk_option else 238)
         self._drag_pos = QPoint()
         self._base_message = message
         self._danger = danger
+        en = is_english()
+        self._base_confirm_text = confirm_text or tr("confirm_delete")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 14, 16, 18)
+        lay.setContentsMargins(32, 24, 28, 28)
         lay.setSpacing(10)
 
         # Caption Bar
@@ -697,39 +844,45 @@ class WinConfirmDialog(QDialog):
         cap.setSpacing(0)
         cap.setContentsMargins(0, 0, 0, 0)
         cap.addStretch()
-        btn_close = WinCaptionButton("close", "关闭", parent=self)
+        btn_close = WinCaptionButton("close", tr("close"), parent=self)
         btn_close.clicked.connect(self.reject)
         cap.addWidget(btn_close)
         lay.addLayout(cap)
 
-        # Body Row with Illustration & Message
+        # Body Row with Crisp Lucide Badge & Message
         body = QHBoxLayout()
         body.setSpacing(16)
-        body.setContentsMargins(8, 0, 8, 2)
+        body.setContentsMargins(4, 0, 6, 2)
 
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(44, 44)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if danger:
-            # Crisp rose warning exclamation badge for destructive confirmations (never a microphone!)
-            icon_lbl = QLabel("!")
-            icon_lbl.setFixedSize(46, 46)
-            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            icon_lbl.setPixmap(make_menu_pixmap("alert", C.rec, size=20))
             icon_lbl.setStyleSheet(
-                f"background:{C.rec_tint}; color:{C.rec}; border:1px solid #FECDD3; border-radius:23px;"
-                f" font-family:{FONT}; font-size:22px; font-weight:700;"
+                f"background:{C.rec_tint}; border:1px solid #FECDD3; border-radius:22px;"
             )
         else:
-            icon_lbl = _AppleIllustration("sparkle", size=48)
+            icon_lbl.setPixmap(make_menu_pixmap("info", C.accent, size=20))
+            icon_lbl.setStyleSheet(
+                f"background:{C.accent_tint}; border:1px solid #BFDBFE; border-radius:22px;"
+            )
         body.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
         txt_col.setSpacing(6)
         t = _label(title, 15, C_TEXT, 700)
         txt_col.addWidget(t)
-        self.lbl_msg = _label(message, 12, C_SUB, wrap=True)
+        self.lbl_msg = _label(message, 12.5, C_SUB, wrap=True)
         txt_col.addWidget(self.lbl_msg)
 
         if show_disk_option:
             _chk_p = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
-            self.chk_delete_disk = QCheckBox("同时彻底删除磁盘原始文件（释放空间）")
+            self.chk_delete_disk = QCheckBox(
+                "Also permanently delete raw files on disk (free space)"
+                if en else
+                "同时彻底删除磁盘原始文件（释放空间）"
+            )
             self.chk_delete_disk.setStyleSheet(
                 f"QCheckBox{{font-family:{FONT_UI}; font-size:12px; color:{C.ink_secondary}; spacing:8px; margin-top:4px;}}"
                 f"QCheckBox:hover{{color:{C.rec};}}"
@@ -752,7 +905,7 @@ class WinConfirmDialog(QDialog):
         btns.setSpacing(10)
         btns.addStretch()
 
-        b_cancel = QPushButton("取消")
+        b_cancel = QPushButton(tr("cancel"))
         b_cancel.setFixedHeight(34)
         b_cancel.setFixedWidth(84)
         b_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -760,25 +913,51 @@ class WinConfirmDialog(QDialog):
         b_cancel.clicked.connect(self.reject)
         btns.addWidget(b_cancel)
 
-        self.b_ok = QPushButton(confirm_text)
+        self.b_ok = QPushButton(self._base_confirm_text)
         self.b_ok.setFixedHeight(34)
-        self.b_ok.setFixedWidth(146)
+        self.b_ok.setMinimumWidth(124)
         self.b_ok.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.b_ok.setStyleSheet(qss.button("danger" if danger else "primary", R.sm))
+        self._apply_confirm_btn_style(solid_danger=False)
         self.b_ok.clicked.connect(self.accept)
         btns.addWidget(self.b_ok)
 
         lay.addLayout(btns)
+        apply_crisp_font_strategy(self)
+
+    def _apply_confirm_btn_style(self, solid_danger: bool = False):
+        if not self._danger:
+            self.b_ok.setStyleSheet(qss.button("primary", R.sm))
+        elif solid_danger:
+            self.b_ok.setStyleSheet(
+                f"QPushButton{{background:{C.rec}; color:#FFFFFF; border:none; border-radius:{R.sm}px;"
+                f" font-family:{FONT_UI}; font-size:13px; font-weight:600; padding:0 16px;}}"
+                "QPushButton:hover{background:#BE123C;}"
+                "QPushButton:pressed{background:#9F1239;}"
+            )
+        else:
+            self.b_ok.setStyleSheet(
+                f"QPushButton{{background:{C.rec_tint}; color:{C.rec}; border:1px solid #FECDD3; border-radius:{R.sm}px;"
+                f" font-family:{FONT_UI}; font-size:13px; font-weight:600; padding:0 16px;}}"
+                f"QPushButton:hover{{background:{C.rec}; color:#FFFFFF; border-color:{C.rec};}}"
+                "QPushButton:pressed{background:#BE123C; color:#FFFFFF; border-color:#BE123C;}"
+            )
 
     def _on_disk_option_toggled(self, checked: bool):
+        en = is_english()
         if checked:
-            self.lbl_msg.setText("⚠️ 原始录音 (.wav)、录像 (.mp4)、板书集锦 (.pdf) 与纪要将从磁盘物理粉碎删除，不可恢复！")
-            self.lbl_msg.setStyleSheet(f"color:{C.rec}; font-size:12px; font-weight:600; line-height:130%;")
-            self.b_ok.setText("彻底删除磁盘文件")
+            self.lbl_msg.setText(
+                "Audio (.wav), video (.mp4), slides (.pdf), and summaries will be permanently removed from disk and cannot be recovered."
+                if en else
+                "原始录音 (.wav)、录像 (.mp4)、板书集锦 (.pdf) 与纪要将从磁盘彻底删除，操作不可恢复。"
+            )
+            self.lbl_msg.setStyleSheet(f"color:{C.rec}; font-family:{FONT}; font-size:12px; font-weight:600; line-height:140%; background:transparent;")
+            self.b_ok.setText(tr("delete_from_disk_btn"))
+            self._apply_confirm_btn_style(solid_danger=True)
         else:
             self.lbl_msg.setText(self._base_message)
-            self.lbl_msg.setStyleSheet(f"color:{C_SUB}; font-size:12px; font-weight:400; line-height:130%;")
-            self.b_ok.setText("确认删除")
+            self.lbl_msg.setStyleSheet(f"color:{C_SUB}; font-family:{FONT}; font-size:12.5px; font-weight:400; line-height:140%; background:transparent;")
+            self.b_ok.setText(self._base_confirm_text)
+            self._apply_confirm_btn_style(solid_danger=False)
 
     def delete_from_disk(self) -> bool:
         return self.chk_delete_disk is not None and self.chk_delete_disk.isChecked()
@@ -793,7 +972,7 @@ class WinConfirmDialog(QDialog):
         super().keyPressEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 38:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 54:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
 
@@ -807,12 +986,7 @@ class WinConfirmDialog(QDialog):
         remove_win11_border(self)
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
-        p.setBrush(QColor(C.bg_surface))
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
-        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+        _paint_modal_card(self)
 
 
 class WinRenameSpeakerDialog(QDialog):
@@ -822,24 +996,28 @@ class WinRenameSpeakerDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(430, 316)
+        self.setFixedSize(460, 342)
         self._drag_pos = QPoint()
         self._current_avatar_path = avatar_path
         self._chosen_avatar_path = None
         self._avatar_pixmap = avatar_pixmap
+        en = is_english()
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 14, 18, 20)
+        lay.setContentsMargins(34, 24, 30, 30)
         lay.setSpacing(12)
 
         # Header Caption Bar
         cap = QHBoxLayout()
         cap.setSpacing(0)
         cap.setContentsMargins(0, 0, 0, 0)
-        title_lbl = _label("编辑发言人与声纹头像", 14, C_TEXT, 700)
+        title_lbl = _label(
+            "Edit Speaker & Voiceprint Photo" if en else "编辑发言人与声纹头像",
+            14.5, C_TEXT, 700,
+        )
         cap.addWidget(title_lbl)
         cap.addStretch()
-        btn_close = WinCaptionButton("close", "关闭", parent=self)
+        btn_close = WinCaptionButton("close", tr("close"), parent=self)
         btn_close.clicked.connect(self.reject)
         cap.addWidget(btn_close)
         lay.addLayout(cap)
@@ -854,11 +1032,14 @@ class WinRenameSpeakerDialog(QDialog):
 
         self.av_lbl = QLabel()
         self.av_lbl.setFixedSize(54, 54)
-        self.av_lbl.setPixmap(_rounded_pixmap(avatar_pixmap, 54, 54, 27.0))
+        if avatar_path and Path(str(avatar_path)).exists():
+            self.av_lbl.setPixmap(_rounded_pixmap(QPixmap(str(avatar_path)), 54, 54, 27.0))
+        else:
+            self.av_lbl.setPixmap(_initial_avatar(old_name, 54, ("#2563EB", "#60A5FA")))
         self.av_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         av_col.addWidget(self.av_lbl)
 
-        btn_pick_img = QPushButton("更换相片")
+        btn_pick_img = QPushButton("Change Photo" if en else "更换相片")
         btn_pick_img.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_pick_img.setStyleSheet(
             f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; font-family:{FONT}; font-size:11px; padding:0 2px;}}"
@@ -870,9 +1051,18 @@ class WinRenameSpeakerDialog(QDialog):
 
         txt_col = QVBoxLayout()
         txt_col.setSpacing(4)
-        t = _label(f"绑定「{old_name}」的真实姓名与相片", 13, C_TEXT, 600)
+        disp_old = display_speaker_name(old_name)
+        t = _label(
+            f"Bind name & photo for '{disp_old}'" if en else f"绑定「{old_name}」的真实姓名与相片",
+            13, C_TEXT, 700,
+        )
         txt_col.addWidget(t)
-        sub = _label("系统将自动提取该发言人的声纹特征并保存对应相片。后续会议无需手动标记，将自动识别出真实姓名并显示该头像。", 11, C_SUB, wrap=True)
+        sub = _label(
+            "MeetingSense extracts their voiceprint and photo to automatically recognize them in future meetings."
+            if en else
+            "系统将自动提取该发言人的声纹特征并保存对应相片。后续会议无需手动标记，将自动识别出真实姓名并显示该头像。",
+            11.5, C_SUB, wrap=True,
+        )
         txt_col.addWidget(sub)
         body.addLayout(txt_col, 1)
         lay.addLayout(body)
@@ -880,8 +1070,12 @@ class WinRenameSpeakerDialog(QDialog):
         # Input
         self.edit = QLineEdit(old_name)
         self.edit.selectAll()
-        self.edit.setFixedHeight(34)
-        self.edit.setPlaceholderText("输入发言人真实姓名或称呼（如：张总、李工）...")
+        self.edit.setFixedHeight(36)
+        self.edit.setPlaceholderText(
+            "Enter speaker's real name (e.g. Alex, Sarah)..."
+            if en else
+            "输入发言人真实姓名或称呼（如：张总、李工）..."
+        )
         self.edit.setStyleSheet(qss.input(R.sm))
         self.edit.returnPressed.connect(self.accept)
         lay.addWidget(self.edit)
@@ -889,7 +1083,11 @@ class WinRenameSpeakerDialog(QDialog):
         # Checkbox: Remember into speaker library (with crisp white checkmark)
         from PySide6.QtWidgets import QCheckBox
         _chk_p2 = (Path(__file__).resolve().parent / "resources" / "checkmark_white.png").as_posix()
-        self.cb_enroll = QCheckBox("存入团队发言人库，下次会议自动识别姓名与相片")
+        self.cb_enroll = QCheckBox(
+            "Save to Team Voiceprint Library for automatic future recognition"
+            if en else
+            "存入团队发言人库，下次会议自动识别姓名与相片"
+        )
         self.cb_enroll.setChecked(True)
         self.cb_enroll.setStyleSheet(
             f"QCheckBox{{color:{C_TEXT}; font-family:{FONT}; font-size:12px; font-weight:500; spacing:8px;}}"
@@ -905,31 +1103,33 @@ class WinRenameSpeakerDialog(QDialog):
         btns.setSpacing(10)
         btns.addStretch()
 
-        b_cancel = QPushButton("取消")
+        b_cancel = QPushButton(tr("cancel"))
         b_cancel.setFixedHeight(34)
-        b_cancel.setFixedWidth(80)
+        b_cancel.setFixedWidth(84)
         b_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         b_cancel.setStyleSheet(qss.button("secondary", R.sm))
         b_cancel.clicked.connect(self.reject)
         btns.addWidget(b_cancel)
 
-        b_ok = QPushButton("保存并记住声纹")
+        b_ok = QPushButton("Save & Enroll" if en else "保存并记住声纹")
         b_ok.setFixedHeight(34)
-        b_ok.setFixedWidth(140)
+        b_ok.setMinimumWidth(136)
         b_ok.setCursor(Qt.CursorShape.PointingHandCursor)
         b_ok.setStyleSheet(qss.button("primary", R.sm))
         b_ok.clicked.connect(self.accept)
         btns.addWidget(b_ok)
 
         lay.addLayout(btns)
+        apply_crisp_font_strategy(self)
 
     def _on_pick_avatar(self):
         from PySide6.QtWidgets import QFileDialog
+        en = is_english()
         fn, _ = QFileDialog.getOpenFileName(
             self,
-            "选择发言人相片",
+            "Select Speaker Photo" if en else "选择发言人相片",
             "",
-            "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*.*)" if en else "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)",
         )
         if fn and Path(fn).exists():
             self._chosen_avatar_path = fn
@@ -953,7 +1153,7 @@ class WinRenameSpeakerDialog(QDialog):
         super().keyPressEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 38:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 54:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
 
@@ -968,12 +1168,7 @@ class WinRenameSpeakerDialog(QDialog):
         self.edit.setFocus()
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
-        p.setBrush(QColor(C.bg_surface))
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
-        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+        _paint_modal_card(self)
 
 
 class WinSpeakerManualEnrollDialog(QDialog):
@@ -983,25 +1178,30 @@ class WinSpeakerManualEnrollDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(450, 370)
+        self.setFixedSize(486, 386)
         self._drag_pos = QPoint()
         self._edit_speaker = edit_speaker
         self._chosen_avatar_path = edit_speaker.get("avatar_path") if edit_speaker else None
         self._chosen_audio_path = None
+        en = is_english()
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 14, 18, 20)
+        lay.setContentsMargins(34, 24, 30, 30)
         lay.setSpacing(12)
 
         # Header Caption Bar
         cap = QHBoxLayout()
         cap.setSpacing(0)
         cap.setContentsMargins(0, 0, 0, 0)
-        title_text = "编辑发言人档案" if edit_speaker else "录入新团队发言人"
-        title_lbl = _label(title_text, 14, C_TEXT, 700)
+        title_text = (
+            ("Edit Speaker Profile" if edit_speaker else "Enroll Team Speaker")
+            if en else
+            ("编辑发言人档案" if edit_speaker else "录入新团队发言人")
+        )
+        title_lbl = _label(title_text, 14.5, C_TEXT, 700)
         cap.addWidget(title_lbl)
         cap.addStretch()
-        btn_close = WinCaptionButton("close", "关闭", parent=self)
+        btn_close = WinCaptionButton("close", tr("close"), parent=self)
         btn_close.clicked.connect(self.reject)
         cap.addWidget(btn_close)
         lay.addLayout(cap)
@@ -1012,20 +1212,20 @@ class WinSpeakerManualEnrollDialog(QDialog):
 
         # Avatar Column
         av_col = QVBoxLayout()
-        av_col.setSpacing(4)
+        av_col.setSpacing(5)
         av_col.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self.av_lbl = QLabel()
         self.av_lbl.setFixedSize(60, 60)
-        init_pm = None
         if self._chosen_avatar_path and Path(self._chosen_avatar_path).exists():
             init_pm = _rounded_pixmap(QPixmap(self._chosen_avatar_path), 60, 60, 30.0)
         else:
-            init_pm = _initial_avatar("友", 60, (C_BLUE, "#FFFFFF"))
+            init_ch = str(edit_speaker.get("name", "友")) if edit_speaker else ("A" if en else "友")
+            init_pm = _initial_avatar(init_ch, 60, ("#2563EB", "#60A5FA"))
         self.av_lbl.setPixmap(init_pm)
         av_col.addWidget(self.av_lbl)
 
-        btn_pick_img = QPushButton("选择相片")
+        btn_pick_img = QPushButton("Choose Photo" if en else "选择相片")
         btn_pick_img.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_pick_img.setStyleSheet(
             f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; font-family:{FONT}; font-size:11px;}}"
@@ -1039,30 +1239,33 @@ class WinSpeakerManualEnrollDialog(QDialog):
         form_col = QVBoxLayout()
         form_col.setSpacing(6)
 
-        t_lbl = _label("发言人姓名", 12, C_TEXT, 600)
+        t_lbl = _label("Speaker Name" if en else "发言人姓名", 12, C_TEXT, 700)
         form_col.addWidget(t_lbl)
         init_name = edit_speaker.get("name", "") if edit_speaker else ""
         self.edit_name = QLineEdit(init_name)
-        self.edit_name.setFixedHeight(34)
-        self.edit_name.setPlaceholderText("例如：张总、王工、李敏...")
+        self.edit_name.setFixedHeight(36)
+        self.edit_name.setPlaceholderText("e.g. Alex, Sarah..." if en else "例如：张总、王工、李敏...")
         self.edit_name.setStyleSheet(qss.input(R.sm))
         form_col.addWidget(self.edit_name)
 
         # Audio sample selection
         form_col.addSpacing(4)
-        aud_lbl = _label("音频样本 (可选，用于提取声纹)", 12, C_TEXT, 600)
+        aud_lbl = _label("Voice Sample (optional)" if en else "音频样本 (可选，用于提取声纹)", 12, C_TEXT, 700)
         form_col.addWidget(aud_lbl)
 
         aud_row = QHBoxLayout()
         aud_row.setSpacing(8)
-        self.lbl_audio = _label("未导入音频（可保存后在会议中自动绑定）", 11, C_SUB)
+        self.lbl_audio = _label(
+            "No audio selected yet" if en else "未导入音频（可保存后在会议中自动绑定）",
+            11.5, C_SUB,
+        )
         if edit_speaker and edit_speaker.get("has_embedding"):
-            self.lbl_audio.setText("✓ 已提取 CAM++ 声纹特征")
-            self.lbl_audio.setStyleSheet(f"color:{C.success}; font-weight:600;")
+            self.lbl_audio.setText("CAM++ voiceprint extracted" if en else "已提取 CAM++ 声纹特征")
+            self.lbl_audio.setStyleSheet(f"color:{C.success}; font-family:{FONT}; font-size:11.5px; font-weight:600; background:transparent;")
         aud_row.addWidget(self.lbl_audio, 1)
 
-        btn_pick_aud = QPushButton("选择音频...")
-        btn_pick_aud.setFixedHeight(28)
+        btn_pick_aud = QPushButton("Browse..." if en else "选择音频...")
+        btn_pick_aud.setFixedHeight(30)
         btn_pick_aud.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_pick_aud.setStyleSheet(qss.button("secondary", R.xs))
         btn_pick_aud.clicked.connect(self._on_pick_audio)
@@ -1072,10 +1275,12 @@ class WinSpeakerManualEnrollDialog(QDialog):
         body.addLayout(form_col, 1)
         lay.addLayout(body)
 
-        lay.addSpacing(6)
+        lay.addSpacing(4)
         tip = _label(
+            "Tip: Once enrolled, MeetingSense automatically matches this speaker by voiceprint and facial features in future meetings."
+            if en else
             "提示：录入后，下次无论开启新会议还是回顾录音，系统都将通过声纹与人脸特征自动匹配此发言人。",
-            11, C_SUB, wrap=True,
+            11.5, C_SUB, wrap=True,
         )
         lay.addWidget(tip)
 
@@ -1086,31 +1291,33 @@ class WinSpeakerManualEnrollDialog(QDialog):
         btns.setSpacing(10)
         btns.addStretch()
 
-        b_cancel = QPushButton("取消")
+        b_cancel = QPushButton(tr("cancel"))
         b_cancel.setFixedHeight(34)
-        b_cancel.setFixedWidth(80)
+        b_cancel.setFixedWidth(84)
         b_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         b_cancel.setStyleSheet(qss.button("secondary", R.sm))
         b_cancel.clicked.connect(self.reject)
         btns.addWidget(b_cancel)
 
-        b_ok = QPushButton("保存发言人档案")
+        b_ok = QPushButton("Save Profile" if en else "保存发言人档案")
         b_ok.setFixedHeight(34)
-        b_ok.setFixedWidth(136)
+        b_ok.setMinimumWidth(136)
         b_ok.setCursor(Qt.CursorShape.PointingHandCursor)
         b_ok.setStyleSheet(qss.button("primary", R.sm))
         b_ok.clicked.connect(self._on_save)
         btns.addWidget(b_ok)
 
         lay.addLayout(btns)
+        apply_crisp_font_strategy(self)
 
     def _on_pick_avatar(self):
         from PySide6.QtWidgets import QFileDialog
+        en = is_english()
         fn, _ = QFileDialog.getOpenFileName(
             self,
-            "选择发言人相片",
+            "Select Speaker Photo" if en else "选择发言人相片",
             "",
-            "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)",
+            "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*.*)" if en else "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*.*)",
         )
         if fn and Path(fn).exists():
             self._chosen_avatar_path = fn
@@ -1120,16 +1327,17 @@ class WinSpeakerManualEnrollDialog(QDialog):
 
     def _on_pick_audio(self):
         from PySide6.QtWidgets import QFileDialog
+        en = is_english()
         fn, _ = QFileDialog.getOpenFileName(
             self,
-            "选择发言人语音样本",
+            "Select Voice Sample" if en else "选择发言人语音样本",
             "",
-            "音频文件 (*.wav *.mp3 *.m4a *.aac *.flac);;所有文件 (*.*)",
+            "Audio Files (*.wav *.mp3 *.m4a *.aac *.flac);;All Files (*.*)" if en else "音频文件 (*.wav *.mp3 *.m4a *.aac *.flac);;所有文件 (*.*)",
         )
         if fn and Path(fn).exists():
             self._chosen_audio_path = fn
-            self.lbl_audio.setText(f"✓ 已选择: {Path(fn).name[:20]}")
-            self.lbl_audio.setStyleSheet(f"color:{C.success}; font-weight:600;")
+            self.lbl_audio.setText((f"Selected: {Path(fn).name[:20]}" if en else f"已选择: {Path(fn).name[:20]}"))
+            self.lbl_audio.setStyleSheet(f"color:{C.success}; font-family:{FONT}; font-size:11.5px; font-weight:600; background:transparent;")
 
     def _on_save(self):
         name = self.edit_name.text().strip()
@@ -1152,7 +1360,7 @@ class WinSpeakerManualEnrollDialog(QDialog):
         super().keyPressEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 38:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 54:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
 
@@ -1167,12 +1375,39 @@ class WinSpeakerManualEnrollDialog(QDialog):
         self.edit_name.setFocus()
 
     def paintEvent(self, e):
+        _paint_modal_card(self)
+
+
+class _LightboxImageView(QWidget):
+    """Responsive aspect-fit HiDPI canvas for WinSlideLightbox that scales cleanly in normal & fullscreen modes."""
+
+    def __init__(self, img_path: str, parent=None):
+        super().__init__(parent)
+        self._src_pm = QPixmap(img_path) if (img_path and Path(img_path).exists()) else QPixmap()
+        self._cached_key = None
+        self._cached_pm = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(220)
+
+    def paintEvent(self, e):
+        w, h = self.width(), self.height()
+        if w <= 4 or h <= 4:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
-        p.setBrush(QColor(C.bg_surface))
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
-        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if not self._src_pm.isNull():
+            dpr = max(2.0, float(self.devicePixelRatioF()))
+            key = (w, h, round(dpr, 2))
+            if self._cached_key != key:
+                self._cached_pm = _rounded_pixmap(self._src_pm, w, h, 10.0, dpr=dpr, crop=False)
+                self._cached_key = key
+            p.drawPixmap(0, 0, self._cached_pm)
+        else:
+            r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            p.setBrush(QColor("#181715"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(r, 10.0, 10.0)
 
 
 class WinSlideLightbox(QDialog):
@@ -1182,12 +1417,14 @@ class WinSlideLightbox(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.resize(860, 600)
+        self.resize(900, 636)
+        self.setMinimumSize(680, 480)
         self.img_path = img_path
         self._drag_pos = QPoint()
+        en = is_english()
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 12, 16, 18)
+        lay.setContentsMargins(32, 24, 28, 30)
         lay.setSpacing(12)
 
         # Header with Windows Caption Controls
@@ -1196,38 +1433,67 @@ class WinSlideLightbox(QDialog):
         hdr.addWidget(_label(title, 15, C_TEXT, 700))
         hdr.addStretch()
 
-        btn_ext = _pill_button("在系统照片中打开")
+        btn_ext = _pill_button("Open in Photos" if en else "在系统照片中打开")
+        btn_ext.setFixedHeight(30)
         btn_ext.clicked.connect(lambda: os.startfile(str(Path(img_path).resolve())) if Path(img_path).exists() else None)
         hdr.addWidget(btn_ext)
 
-        self._btn_max = WinCaptionButton("max", "最大化 / 还原", is_maximized_fn=self.isFullScreen, parent=self)
+        self._btn_max = WinCaptionButton("max", tr("maximize"), is_maximized_fn=self.isFullScreen, parent=self)
         self._btn_max.clicked.connect(self._toggle_fullscreen)
         hdr.addWidget(self._btn_max)
 
-        btn_close = WinCaptionButton("close", "关闭", parent=self)
+        btn_close = WinCaptionButton("close", tr("close"), parent=self)
         btn_close.clicked.connect(self.accept)
         hdr.addWidget(btn_close)
         lay.addLayout(hdr)
 
-        img_lbl = QLabel()
-        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        if Path(img_path).exists():
-            pm = QPixmap(img_path)
-            img_lbl.setPixmap(_rounded_pixmap(pm, 800, 440, 8.0))
-        lay.addWidget(img_lbl, 1)
+        self._img_view = _LightboxImageView(img_path, self)
+        lay.addWidget(self._img_view, 1)
 
         if ocr_text.strip():
             ocr_box = QFrame()
-            ocr_box.setStyleSheet(f"QFrame{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;}}")
+            ocr_box.setObjectName("lightbox_ocr_box")
+            ocr_box.setStyleSheet(
+                f"QFrame#lightbox_ocr_box{{background:#F8FAFC; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;}}"
+            )
             ol = QHBoxLayout(ocr_box)
-            ol.setContentsMargins(14, 10, 14, 10)
-            txt = _label(f"<b>OCR 识别文本：</b>{_html.escape(ocr_text[:160])}", 12, C_SUB, wrap=True)
-            txt.setTextFormat(Qt.TextFormat.RichText)
-            ol.addWidget(txt, 1)
-            btn_cp = _pill_button("复制文字")
-            btn_cp.clicked.connect(lambda: QApplication.clipboard().setText(ocr_text))
-            ol.addWidget(btn_cp)
+            ol.setContentsMargins(14, 10, 12, 10)
+            ol.setSpacing(12)
+
+            ocr_lbl_prefix = "OCR Text: " if en else "OCR 识别文本："
+            ocr_browser = QTextBrowser()
+            ocr_browser.setFrameShape(QFrame.Shape.NoFrame)
+            ocr_browser.setMaximumHeight(82)
+            ocr_browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            ocr_browser.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            ocr_browser.setStyleSheet(
+                f"QTextBrowser{{background:transparent; color:{C_SUB}; border:none; font-family:{FONT}; font-size:12px;}}"
+                "QScrollBar:vertical{width:5px; background:transparent;}"
+                "QScrollBar::handle:vertical{background:rgba(148,163,184,0.5); border-radius:2.5px;}"
+                "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
+            )
+            safe_ocr = _html.escape(ocr_text.strip()).replace("\n", "<br>")
+            ocr_browser.setHtml(
+                f"<div style='line-height:145%; color:{C_SUB};'>"
+                f"<b style='color:{C_TEXT};'>{ocr_lbl_prefix}</b>{safe_ocr}</div>"
+            )
+            ol.addWidget(ocr_browser, 1)
+
+            copy_default = "Copy Text" if en else "复制文字"
+            btn_cp = _pill_button(copy_default)
+            btn_cp.setIcon(make_menu_icon("copy", C.ink_secondary, size=13, pad_right=4))
+            btn_cp.setIconSize(QSize(17, 13))
+            btn_cp.setFixedHeight(30)
+
+            def _do_copy_ocr():
+                QApplication.clipboard().setText(ocr_text)
+                btn_cp.setText("Copied" if en else "已复制")
+                QTimer.singleShot(1400, lambda: btn_cp.setText(copy_default))
+
+            btn_cp.clicked.connect(_do_copy_ocr)
+            ol.addWidget(btn_cp, 0, Qt.AlignmentFlag.AlignTop)
             lay.addWidget(ocr_box)
+        apply_crisp_font_strategy(self)
 
     def _toggle_fullscreen(self):
         if self.isFullScreen():
@@ -1238,14 +1504,14 @@ class WinSlideLightbox(QDialog):
         remove_win11_border(self)
 
     def mouseDoubleClickEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 46:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 58:
             self._toggle_fullscreen()
             e.accept()
             return
         super().mouseDoubleClickEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 46:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 58:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
 
@@ -1269,12 +1535,11 @@ class WinSlideLightbox(QDialog):
         remove_win11_border(self)
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
-        p.setBrush(QColor(C.bg_surface))
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
-        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+        if self.isFullScreen():
+            p = QPainter(self)
+            p.fillRect(self.rect(), QColor(C.bg_surface))
+        else:
+            _paint_modal_card(self)
 
 
 # Backward compatibility aliases
@@ -1307,13 +1572,13 @@ class WinInputDialog(QDialog):
         self._drag_pos = QPoint()
 
         if mode == "multiline":
-            self.setFixedSize(468, 280)
+            self.setFixedSize(492, 304)
         else:
-            self.setFixedSize(436, 206)
+            self.setFixedSize(460, 232)
 
         en = is_english()
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 22, 22)
+        lay.setContentsMargins(36, 28, 32, 32)
         lay.setSpacing(12)
 
         hdr = QHBoxLayout()
@@ -1405,6 +1670,7 @@ class WinInputDialog(QDialog):
         b_ok.clicked.connect(self._on_accept)
         btns.addWidget(b_ok)
         lay.addLayout(btns)
+        apply_crisp_font_strategy(self)
 
     def _on_accept(self):
         val = self.value().strip()
@@ -1437,7 +1703,7 @@ class WinInputDialog(QDialog):
         super().keyPressEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 44:
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 56:
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
 
@@ -1460,12 +1726,7 @@ class WinInputDialog(QDialog):
                 self._combo.lineEdit().selectAll()
 
     def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
-        p.setBrush(QColor(C.bg_surface))
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
-        p.drawRoundedRect(r, float(R.lg), float(R.lg))
+        _paint_modal_card(self)
 
     @classmethod
     def get_text(cls, parent, title: str, subtitle: str = "", text: str = "", placeholder: str = "", ok_text: Optional[str] = None) -> Tuple[str, bool]:
@@ -1594,6 +1855,18 @@ class _AppleTimelineScrubber(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(track_rect, track_h / 2.0, track_h / 2.0)
 
+        # 1b. Subtle Speaker Segment Ticks along the Timeline Track (per DESIGN.md §8.10)
+        if self.segments and self.duration_sec > 0.5:
+            for s_t, e_t, hex_col in self.segments:
+                r0 = max(0.0, min(1.0, s_t / self.duration_sec))
+                r1 = max(r0, min(1.0, e_t / self.duration_sec))
+                sx = pad + r0 * usable_w
+                sw = max(2.0, (r1 - r0) * usable_w)
+                seg_c = QColor(hex_col)
+                seg_c.setAlpha(68)
+                p.setBrush(seg_c)
+                p.drawRoundedRect(QRectF(sx, cy - track_h / 2.0, sw, track_h), track_h / 2.0, track_h / 2.0)
+
         # 2. Played Progress Fill (Smooth continuous cobalt bar)
         progress_ratio = max(0.0, min(1.0, self.current_sec / self.duration_sec))
         fill_w = progress_ratio * usable_w
@@ -1610,31 +1883,96 @@ class _AppleTimelineScrubber(QWidget):
 
 
 class _VideoPlaybackDialog(QDialog):
-    """Embedded PySide6 QtMultimedia video player dialog for recorded meeting MP4s."""
+    """Dark-studio cinema QtMultimedia video player dialog for recorded meeting MP4s."""
 
     def __init__(self, video_path: Path, title: str = "", parent=None):
         super().__init__(parent)
         self.video_path = Path(video_path)
         en = is_english()
-        self.setWindowTitle(title or ("Meeting Video Replay" if en else "会议录像回放"))
-        self.resize(860, 540)
+        disp_title = title or ("Meeting Video Replay" if en else "会议录像回放")
+        self.setWindowTitle(disp_title)
+        # Frameless solid-dark shell (NO WA_TranslucentBackground so QVideoWidget GPU surface always paints cleanly)
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
+        self.resize(880, 560)
         self.setMinimumSize(640, 420)
-        self.setStyleSheet(f"QDialog{{background:#141518; color:#F5F5F7;}}")
+        self.setStyleSheet("QDialog{background:#0F1117; color:#F8FAFC; border:1px solid #262B36;}")
 
         self._player = None
         self._audio_out = None
         self._seeking = False
+        self._drag_pos = QPoint()
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
+        # Sleek dark-studio title bar
+        hdr_bar = QFrame(self)
+        hdr_bar.setObjectName("vid_hdr")
+        hdr_bar.setFixedHeight(44)
+        hdr_bar.setStyleSheet("QFrame#vid_hdr{background:#141720; border-bottom:1px solid #222734;}")
+        hl = QHBoxLayout(hdr_bar)
+        hl.setContentsMargins(16, 0, 10, 0)
+        hl.setSpacing(8)
+
+        vid_ic = QLabel(hdr_bar)
+        vid_ic.setFixedSize(16, 16)
+        vid_ic.setPixmap(make_menu_pixmap("video", "#60A5FA", size=15))
+        hl.addWidget(vid_ic)
+
+        lbl_title = QLabel(disp_title, hdr_bar)
+        lbl_title.setFont(crisp_font(13, bold=True))
+        lbl_title.setStyleSheet("color:#F1F5F9; background:transparent; border:none;")
+        hl.addWidget(lbl_title, 1)
+
+        btn_ext = QPushButton("External Player" if en else "系统播放器打开", hdr_bar)
+        btn_ext.setFixedHeight(26)
+        btn_ext.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ext.setStyleSheet(
+            f"QPushButton{{background:#1E2433; color:#CBD5E1; border:1px solid #2E364A; border-radius:6px;"
+            f" padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
+            "QPushButton:hover{background:#283044; color:#FFFFFF; border-color:#3B4660;}"
+        )
+        btn_ext.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.video_path.resolve()))))
+        hl.addWidget(btn_ext)
+
+        self._btn_max = QPushButton("□", hdr_bar)
+        self._btn_max.setFixedSize(28, 26)
+        self._btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_max.setToolTip(tr("maximize"))
+        self._btn_max.setStyleSheet(
+            "QPushButton{background:transparent; color:#CBD5E1; border:none; border-radius:6px; font-size:13px;}"
+            "QPushButton:hover{background:rgba(255,255,255,0.10); color:#FFFFFF;}"
+        )
+        self._btn_max.clicked.connect(self._toggle_max)
+        hl.addWidget(self._btn_max)
+
+        btn_close = QPushButton("", hdr_bar)
+        btn_close.setFixedSize(28, 26)
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setToolTip(tr("close"))
+        btn_close.setIcon(make_menu_icon("x", "#CBD5E1", size=14))
+        btn_close.setIconSize(QSize(14, 14))
+        btn_close.setStyleSheet(
+            "QPushButton{background:transparent; border:none; border-radius:6px;}"
+            f"QPushButton:hover{{background:{C.rec};}}"
+        )
+        btn_close.clicked.connect(self.close)
+        hl.addWidget(btn_close)
+        lay.addWidget(hdr_bar)
+
+        # Video viewport
+        body = QWidget(self)
+        body.setStyleSheet("background:#0A0C10;")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(10, 10, 10, 10)
+        bl.setSpacing(0)
         try:
             from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
             from PySide6.QtMultimediaWidgets import QVideoWidget
-            self._video_widget = QVideoWidget(self)
+            self._video_widget = QVideoWidget(body)
             self._video_widget.setMinimumHeight(320)
-            lay.addWidget(self._video_widget, 1)
+            bl.addWidget(self._video_widget, 1)
 
             self._audio_out = QAudioOutput(self)
             self._audio_out.setVolume(1.0)
@@ -1644,61 +1982,116 @@ class _VideoPlaybackDialog(QDialog):
             self._player.setSource(QUrl.fromLocalFile(str(self.video_path.resolve())))
         except Exception as e:
             lbl = QLabel(
-                f"Embedded player unavailable ({e}). Use external player below."
+                f"Embedded player unavailable ({e}). Use External Player above."
                 if en else
-                f"内嵌播放器不可用（{e}），可点击下方按钮用系统播放器打开。"
+                f"内嵌播放器不可用（{e}），可点击右上角按钮用系统播放器打开。"
             )
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setWordWrap(True)
-            lay.addWidget(lbl, 1)
+            lbl.setStyleSheet("color:#94A3B8; font-size:13px;")
+            bl.addWidget(lbl, 1)
+        lay.addWidget(body, 1)
 
-        ctrl = QHBoxLayout()
-        ctrl.setSpacing(10)
-        self.btn_play = QPushButton("▶")
-        self.btn_play.setFixedSize(36, 32)
+        # Sleek dark bottom control bar
+        ctrl_bar = QFrame(self)
+        ctrl_bar.setObjectName("vid_ctrl")
+        ctrl_bar.setFixedHeight(56)
+        ctrl_bar.setStyleSheet("QFrame#vid_ctrl{background:#141720; border-top:1px solid #222734;}")
+        ctrl = QHBoxLayout(ctrl_bar)
+        ctrl.setContentsMargins(16, 0, 16, 0)
+        ctrl.setSpacing(12)
+
+        self.btn_play = QPushButton("", ctrl_bar)
+        self.btn_play.setIcon(make_menu_icon("play", "#FFFFFF", size=14))
+        self.btn_play.setIconSize(QSize(14, 14))
+        self.btn_play.setFixedSize(36, 36)
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:#FFFFFF; border:none; border-radius:8px; font-weight:bold;}}"
+            f"QPushButton{{background:{C.accent}; color:#FFFFFF; border:none; border-radius:18px;}}"
             f"QPushButton:hover{{background:{C.accent_hover};}}"
         )
         self.btn_play.clicked.connect(self._toggle_play)
         ctrl.addWidget(self.btn_play)
 
-        self.lbl_pos = QLabel("00:00 / 00:00")
-        self.lbl_pos.setStyleSheet("color:#D1D5DB; font-size:12px;")
+        self.lbl_pos = QLabel("00:00 / 00:00", ctrl_bar)
+        self.lbl_pos.setStyleSheet("color:#CBD5E1; font-size:12px; font-family:'Segoe UI', sans-serif; background:transparent;")
         ctrl.addWidget(self.lbl_pos)
 
-        self.slider_pos = QSlider(Qt.Orientation.Horizontal)
+        _dark_slider_css = (
+            "QSlider::groove:horizontal{height:4px; background:#2A3040; border-radius:2px;}"
+            f"QSlider::sub-page:horizontal{{background:{C.accent}; border-radius:2px;}}"
+            "QSlider::handle:horizontal{background:#FFFFFF; border:1.8px solid #2563EB;"
+            " width:11px; height:11px; margin:-4px 0; border-radius:5.5px;}"
+            "QSlider::handle:horizontal:hover{background:#EFF6FF;}"
+        )
+        self.slider_pos = QSlider(Qt.Orientation.Horizontal, ctrl_bar)
         self.slider_pos.setRange(0, 1000)
+        self.slider_pos.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slider_pos.setStyleSheet(_dark_slider_css)
         self.slider_pos.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.slider_pos.sliderReleased.connect(self._commit_seek)
         ctrl.addWidget(self.slider_pos, 1)
 
-        lbl_vol = QLabel("🔊")
+        lbl_vol = QLabel(ctrl_bar)
+        lbl_vol.setFixedSize(18, 18)
+        lbl_vol.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_vol.setPixmap(make_menu_pixmap("volume", "#94A3B8", size=15))
+        lbl_vol.setStyleSheet("background:transparent;")
         ctrl.addWidget(lbl_vol)
-        self.slider_vol = QSlider(Qt.Orientation.Horizontal)
+
+        self.slider_vol = QSlider(Qt.Orientation.Horizontal, ctrl_bar)
         self.slider_vol.setRange(0, 100)
         self.slider_vol.setValue(100)
-        self.slider_vol.setFixedWidth(80)
+        self.slider_vol.setFixedWidth(84)
+        self.slider_vol.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.slider_vol.setStyleSheet(_dark_slider_css)
         self.slider_vol.valueChanged.connect(self._on_vol_changed)
         ctrl.addWidget(self.slider_vol)
-
-        btn_ext = QPushButton("External Player" if en else "系统播放器打开")
-        btn_ext.setFixedHeight(30)
-        btn_ext.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_ext.setStyleSheet(
-            "QPushButton{background:#2A2D34; color:#F5F5F7; border:1px solid #3F4450; border-radius:7px; padding:0 10px; font-size:12px;}"
-            "QPushButton:hover{background:#373B44;}"
-        )
-        btn_ext.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.video_path.resolve()))))
-        ctrl.addWidget(btn_ext)
-        lay.addLayout(ctrl)
+        lay.addWidget(ctrl_bar)
 
         if self._player is not None:
             self._player.positionChanged.connect(self._on_pos_changed)
             self._player.durationChanged.connect(self._on_dur_changed)
             self._player.playbackStateChanged.connect(self._on_state_changed)
             self._player.play()
+
+    def _toggle_max(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Space:
+            self._toggle_play()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 44 and not self.isMaximized():
+            self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() == Qt.MouseButton.LeftButton and not self._drag_pos.isNull() and not self.isMaximized():
+            self.move(e.globalPosition().toPoint() - self._drag_pos)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        self._drag_pos = QPoint()
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and e.position().y() <= 44:
+            self._toggle_max()
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
 
     def _toggle_play(self):
         if self._player is None:
@@ -1711,7 +2104,8 @@ class _VideoPlaybackDialog(QDialog):
 
     def _on_state_changed(self, state):
         from PySide6.QtMultimedia import QMediaPlayer
-        self.btn_play.setText("⏸" if state == QMediaPlayer.PlaybackState.PlayingState else "▶")
+        is_p = state == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play.setIcon(make_menu_icon("pause" if is_p else "play", "#FFFFFF", size=14))
 
     def _on_dur_changed(self, dur_ms: int):
         self.slider_pos.setRange(0, max(1, int(dur_ms)))
@@ -1789,66 +2183,41 @@ class _AudioPlayerBar(QFrame):
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         col = QColor(C_SUB)
-        p.setPen(QPen(col, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setPen(QPen(col, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         if forward:
-            p.drawArc(QRectF(9.0, 9.0, 26.0, 26.0), 90 * 16, -275 * 16)
-            # Arrowhead at top pointing right
-            p.drawLine(QPointF(21.0, 5.5), QPointF(26.5, 9.2))
-            p.drawLine(QPointF(26.5, 9.2), QPointF(21.5, 13.0))
+            p.drawArc(QRectF(8.0, 9.0, 28.0, 28.0), 90 * 16, -270 * 16)
+            p.drawLine(QPointF(21.0, 5.2), QPointF(26.2, 9.0))
+            p.drawLine(QPointF(26.2, 9.0), QPointF(21.2, 12.8))
         else:
-            p.drawArc(QRectF(9.0, 9.0, 26.0, 26.0), 90 * 16, 275 * 16)
-            # Arrowhead at top pointing left
-            p.drawLine(QPointF(23.0, 5.5), QPointF(17.5, 9.2))
-            p.drawLine(QPointF(17.5, 9.2), QPointF(22.5, 13.0))
+            p.drawArc(QRectF(8.0, 9.0, 28.0, 28.0), 90 * 16, 270 * 16)
+            p.drawLine(QPointF(23.0, 5.2), QPointF(17.8, 9.0))
+            p.drawLine(QPointF(17.8, 9.0), QPointF(22.8, 12.8))
         p.setPen(col)
-        f = QFont("Segoe UI", 13, QFont.Weight.Bold)
+        f = QFont("Segoe UI")
+        f.setPixelSize(16)
+        f.setWeight(QFont.Weight.Bold)
+        f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
         p.setFont(f)
-        p.drawText(QRectF(9.0, 12.0, 26.0, 22.0), Qt.AlignmentFlag.AlignCenter, "5")
+        p.drawText(QRectF(8.0, 12.0, 28.0, 22.0), Qt.AlignmentFlag.AlignCenter, "5")
         p.end()
         pm.setDevicePixelRatio(2.0)
         return QIcon(pm)
 
     def _make_vol_icon(self, muted: bool = False):
-        from PySide6.QtCore import QPointF
-        from PySide6.QtGui import QIcon
-        pm = QPixmap(32, 32)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        col = QColor(C_TER if muted else C_SUB)
-        p.setPen(QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # Speaker cone
-        cone = QPainterPath()
-        cone.moveTo(6.0, 12.5)
-        cone.lineTo(10.5, 12.5)
-        cone.lineTo(16.0, 8.0)
-        cone.lineTo(16.0, 24.0)
-        cone.lineTo(10.5, 19.5)
-        cone.lineTo(6.0, 19.5)
-        cone.closeSubpath()
-        p.drawPath(cone)
-        if muted:
-            p.drawLine(QPointF(20.0, 12.5), QPointF(26.0, 19.5))
-            p.drawLine(QPointF(26.0, 12.5), QPointF(20.0, 19.5))
-        else:
-            p.drawArc(QRectF(15.5, 11.5, 7.0, 9.0), -50 * 16, 100 * 16)
-            p.drawArc(QRectF(17.5, 8.0, 9.5, 16.0), -52 * 16, 104 * 16)
-        p.end()
-        pm.setDevicePixelRatio(2.0)
-        return QIcon(pm)
+        return make_menu_icon("volume_mute" if muted else "volume", C_TER if muted else C_SUB, size=16)
 
     def _build_ui(self):
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 8, 16, 8)
-        lay.setSpacing(12)
+        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setSpacing(8)
 
         # 1. Rewind -5s button (crisp vector skip icon)
         self.btn_back = QPushButton("")
         self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setFixedSize(36, 30)
+        self.btn_back.setFixedSize(30, 30)
         self.btn_back.setToolTip("快退 5 秒")
         self.btn_back.setIcon(self._make_skip_icon(forward=False))
         self.btn_back.setIconSize(QSize(22, 22))
@@ -1859,14 +2228,15 @@ class _AudioPlayerBar(QFrame):
         self.btn_back.clicked.connect(lambda: self.seek_to(self.current_sec - 5.0))
         lay.addWidget(self.btn_back)
 
-        # 2. Play / Pause Circular Button
-        self.btn_play = QPushButton("▶")
+        # 2. Play / Pause Circular Button (crisp Lucide play/pause SVG)
+        self.btn_play = QPushButton("")
+        self.btn_play.setIcon(make_menu_icon("play", "#FFFFFF", size=15))
+        self.btn_play.setIconSize(QSize(15, 15))
         self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_play.setFixedSize(38, 38)
         self.btn_play.setToolTip("播放 / 暂停会议录音")
         self.btn_play.setStyleSheet(
-            f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:19px;"
-            " font-size:14px; font-weight:bold; padding-left:2px;}"
+            f"QPushButton{{background:{C.accent}; color:{C.accent_on}; border:none; border-radius:19px; padding-left:2px;}}"
             f"QPushButton:hover{{background:{C.accent_hover};}} QPushButton:pressed{{background:{C.accent_pressed};}}"
             f"QPushButton:disabled{{background:{C.line_strong}; color:{C.bg_surface};}}"
         )
@@ -1876,7 +2246,7 @@ class _AudioPlayerBar(QFrame):
         # 3. Forward +5s button (crisp vector skip icon)
         self.btn_fwd = QPushButton("")
         self.btn_fwd.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_fwd.setFixedSize(36, 30)
+        self.btn_fwd.setFixedSize(30, 30)
         self.btn_fwd.setToolTip("快进 5 秒")
         self.btn_fwd.setIcon(self._make_skip_icon(forward=True))
         self.btn_fwd.setIconSize(QSize(22, 22))
@@ -1887,7 +2257,7 @@ class _AudioPlayerBar(QFrame):
         # 4. Current Time Label (Clean sans-serif typography, zero dotted/slashed zeros)
         self.lbl_cur = _label("00:00", 12, C_TEXT, 600)
         self.lbl_cur.setStyleSheet(self.lbl_cur.styleSheet() + "font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif;")
-        self.lbl_cur.setFixedWidth(46)
+        self.lbl_cur.setFixedWidth(40)
         self.lbl_cur.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.lbl_cur)
 
@@ -1901,7 +2271,7 @@ class _AudioPlayerBar(QFrame):
         # 6. Total Duration Label
         self.lbl_total = _label("00:00", 12, C_SUB, 500)
         self.lbl_total.setStyleSheet(self.lbl_total.styleSheet() + "font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif;")
-        self.lbl_total.setFixedWidth(46)
+        self.lbl_total.setFixedWidth(40)
         lay.addWidget(self.lbl_total)
 
         # 7. Hidden status holder (keeps backward-compatible attribute without cluttering player bar)
@@ -1911,7 +2281,7 @@ class _AudioPlayerBar(QFrame):
         # 8. Playback Speed Pill Button
         self.btn_speed = QPushButton("1.0x")
         self.btn_speed.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_speed.setFixedSize(46, 26)
+        self.btn_speed.setFixedSize(44, 26)
         self.btn_speed.setToolTip("Playback speed" if is_english() else "切换回放倍速")
         self.btn_speed.setStyleSheet(
             f"QPushButton{{background:{C.bg_sunken}; color:{C_TEXT}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;"
@@ -1924,7 +2294,7 @@ class _AudioPlayerBar(QFrame):
         # 9. Mute toggle (crisp monochrome vector speaker icon, zero OS emoji) + Volume slider
         self.btn_mute = QPushButton("")
         self.btn_mute.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_mute.setFixedSize(28, 26)
+        self.btn_mute.setFixedSize(26, 26)
         self.btn_mute.setIcon(self._make_vol_icon(False))
         self.btn_mute.setIconSize(QSize(16, 16))
         self.btn_mute.setToolTip("Mute / Unmute" if is_english() else "静音 / 取消静音")
@@ -1938,7 +2308,7 @@ class _AudioPlayerBar(QFrame):
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(100)
-        self.vol_slider.setFixedWidth(64)
+        self.vol_slider.setFixedWidth(56)
         self.vol_slider.setToolTip("Volume" if is_english() else "调节音量")
         self.vol_slider.setStyleSheet(
             f"QSlider::groove:horizontal{{height:4px; background:{C.line_subtle}; border-radius:2px;}}"
@@ -1950,15 +2320,17 @@ class _AudioPlayerBar(QFrame):
         self.vol_slider.valueChanged.connect(self._on_volume_slider_changed)
         lay.addWidget(self.vol_slider)
 
-        # 10. Watch Video button (shown when recording MP4 exists)
-        self.btn_video = QPushButton("▶ Video" if is_english() else "▶ 录像")
+        # 10. Watch Video button (shown when recording MP4 exists, crisp Lucide video icon with 4px gap)
+        self.btn_video = QPushButton("Video" if is_english() else "录像")
+        self.btn_video.setIcon(make_menu_icon("video", C.accent, size=14, pad_right=4))
+        self.btn_video.setIconSize(QSize(18, 14))
         self.btn_video.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_video.setFixedHeight(26)
+        self.btn_video.setFixedHeight(28)
         self.btn_video.setToolTip("Replay recorded meeting video" if is_english() else "播放本场会议录像")
         self.btn_video.setStyleSheet(
-            f"QPushButton{{background:{C.accent_tint}; color:{C.accent}; border:1px solid {C.line_subtle}; border-radius:{R.sm}px;"
-            f" font-family:{FONT}; font-size:11.5px; font-weight:600; padding:0 9px;}}"
-            f"QPushButton:hover{{background:{C.accent}; color:#FFFFFF;}}"
+            f"QPushButton{{background:{C.accent_tint}; color:{C.accent}; border:1px solid rgba(37, 99, 235, 0.20); border-radius:{R.sm}px;"
+            f" font-family:{FONT}; font-size:11.5px; font-weight:600; padding:0 10px;}}"
+            f"QPushButton:hover{{background:#DBEAFE; border-color:rgba(37, 99, 235, 0.38);}}"
         )
         self.btn_video.clicked.connect(self.watch_video_requested.emit)
         self.btn_video.hide()
@@ -2004,7 +2376,7 @@ class _AudioPlayerBar(QFrame):
         if hasattr(self, "vol_slider"):
             self.vol_slider.setToolTip("Volume" if en else "调节音量")
         if hasattr(self, "btn_video"):
-            self.btn_video.setText("▶ Video" if en else "▶ 录像")
+            self.btn_video.setText("Video" if en else "录像")
             self.btn_video.setToolTip("Replay recorded meeting video" if en else "播放本场会议录像")
         if self.lbl_speaker_now.text() in ("点击逐字稿即可定位", "点击逐字稿定位回放", "Click transcript to seek audio", ""):
             self.lbl_speaker_now.setText(tr("hist_player_hint"))
@@ -2175,10 +2547,9 @@ class _AudioPlayerBar(QFrame):
             self._play_wall_t0 = time.perf_counter()
             self._segment_end_sec = end_sec
             self.is_playing = True
-            self.btn_play.setText("⏸")
+            self.btn_play.setIcon(make_menu_icon("pause", "#FFFFFF", size=15))
             self.btn_play.setStyleSheet(
-                f"QPushButton{{background:{C_BLUE}; color:{C.accent_on}; border:none; border-radius:19px;"
-                " font-size:13px; font-weight:bold;}"
+                f"QPushButton{{background:{C_BLUE}; color:{C.accent_on}; border:none; border-radius:19px;}}"
                 f"QPushButton:hover{{background:{C.accent_hover};}}"
             )
             self._tick_timer.start()
@@ -2194,10 +2565,9 @@ class _AudioPlayerBar(QFrame):
             pass
         self.is_playing = False
         self._tick_timer.stop()
-        self.btn_play.setText("▶")
+        self.btn_play.setIcon(make_menu_icon("play", "#FFFFFF", size=15))
         self.btn_play.setStyleSheet(
-            f"QPushButton{{background:{C_BLUE}; color:{C.accent_on}; border:none; border-radius:19px;"
-            " font-size:14px; font-weight:bold; padding-left:2px;}"
+            f"QPushButton{{background:{C_BLUE}; color:{C.accent_on}; border:none; border-radius:19px; padding-left:2px;}}"
             f"QPushButton:hover{{background:{C.accent_hover};}}"
         )
 
@@ -2390,13 +2760,15 @@ class _TranscriptSegmentCard(QFrame):
             self._hover_btns.append(btn_ed)
             h_row.addWidget(btn_ed)
         if on_delete_click is not None:
-            btn_del = QPushButton("✕")
+            btn_del = QPushButton("")
+            btn_del.setFixedSize(22, 22)
+            btn_del.setIcon(make_menu_icon("x", C_TER, size=12))
+            btn_del.setIconSize(QSize(12, 12))
             btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_del.setToolTip("Delete this line" if en else "删除本句")
             btn_del.setStyleSheet(
-                f"QPushButton{{background:transparent; color:{C_TER}; border:none; border-radius:4px;"
-                f" font-family:{FONT}; font-size:11.5px; padding:1px 6px;}}"
-                f"QPushButton:hover{{background:#FFE4E6; color:{C.rec};}}"
+                "QPushButton{background:transparent; border:none; border-radius:5px;}"
+                "QPushButton:hover{background:#FFE4E6;}"
             )
             btn_del.clicked.connect(lambda _=False, g=group: on_delete_click(g))
             btn_del.hide()
@@ -2406,26 +2778,42 @@ class _TranscriptSegmentCard(QFrame):
 
         self.body_lbl = _label(_html.escape(self.raw_text).replace("\n", "<br>"), 14, C_TEXT, wrap=True)
         self.body_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.body_lbl.setStyleSheet(self.body_lbl.styleSheet() + "line-height:155%;")
+        self.body_lbl.setStyleSheet(self.body_lbl.styleSheet() + "line-height:158%;")
         col.addWidget(self.body_lbl)
 
+        self.trans_box: Optional[QFrame] = None
         self.trans_lbl = None
         if self.raw_trans:
-            self.trans_lbl = _label(
-                f"<span style='color:{C_TER}; font-weight:600;'>译：</span>{_html.escape(self.raw_trans)}",
-                12.5,
-                C_SUB,
-                wrap=True,
-            )
-            self.trans_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self.trans_lbl.setStyleSheet(
-                self.trans_lbl.styleSheet()
-                + f"background:{C.bg_sunken}; border-left:2px solid {C.line_strong}; border-radius:{R.xs}px; padding:5px 10px; margin-top:2px;"
-            )
-            col.addWidget(self.trans_lbl)
+            self._create_translation_block(self.raw_trans)
 
         lay.addLayout(col, 1)
         self.set_playing_active(False)
+
+    def _create_translation_block(self, trans_text: str):
+        tr_prefix = "EN: " if is_english() else "译："
+        box = QFrame(self)
+        box.setObjectName("trans_box")
+        box.setStyleSheet(
+            f"QFrame#trans_box{{background:#F8FAFC; border:1px solid #EEF2F6; border-radius:{R.xs}px;}}"
+        )
+        bl = QHBoxLayout(box)
+        bl.setContentsMargins(8, 6, 11, 6)
+        bl.setSpacing(9)
+        bar = QFrame(box)
+        bar.setFixedWidth(3)
+        bar.setStyleSheet("background:#CBD5E1; border:none; border-radius:1px;")
+        bl.addWidget(bar)
+        lbl = _label(
+            f"<span style='color:{C_TER}; font-weight:600;'>{tr_prefix}</span>{_html.escape(trans_text)}",
+            12.5,
+            C_SUB,
+            wrap=True,
+        )
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        bl.addWidget(lbl, 1)
+        self.trans_box = box
+        self.trans_lbl = lbl
+        self._col.addWidget(box)
 
     def update_translation(self, trans_text: str):
         """Live updates or creates translation badge on this card without full layout rebuild."""
@@ -2433,24 +2821,14 @@ class _TranscriptSegmentCard(QFrame):
         if not zh:
             return
         self.raw_trans = zh
-        if self.trans_lbl is not None:
+        tr_prefix = "EN: " if is_english() else "译："
+        if self.trans_lbl is not None and self.trans_box is not None:
             self.trans_lbl.setText(
-                f"<span style='color:{C_TER}; font-weight:600;'>译：</span>{_html.escape(zh)}"
+                f"<span style='color:{C_TER}; font-weight:600;'>{tr_prefix}</span>{_html.escape(zh)}"
             )
-            self.trans_lbl.show()
+            self.trans_box.show()
         else:
-            self.trans_lbl = _label(
-                f"<span style='color:{C_TER}; font-weight:600;'>译：</span>{_html.escape(zh)}",
-                12.5,
-                C_SUB,
-                wrap=True,
-            )
-            self.trans_lbl.setTextFormat(Qt.TextFormat.RichText)
-            self.trans_lbl.setStyleSheet(
-                self.trans_lbl.styleSheet()
-                + f"background:{C.bg_sunken}; border-left:2px solid {C.line_strong}; border-radius:{R.xs}px; padding:5px 10px; margin-top:2px;"
-            )
-            self._col.addWidget(self.trans_lbl)
+            self._create_translation_block(zh)
 
     def enterEvent(self, e):
         super().enterEvent(e)
@@ -2499,11 +2877,12 @@ class _TranscriptSegmentCard(QFrame):
         Returns True if this card contains matches, False otherwise.
         """
         q = (query or "").strip()
+        tr_prefix = "EN: " if is_english() else "译："
         if not q:
             self.body_lbl.setText(_html.escape(self.raw_text).replace("\n", "<br>"))
             if hasattr(self, "trans_lbl") and self.raw_trans:
                 self.trans_lbl.setText(
-                    f"<span style='color:{C_TER}; font-weight:600;'>译：</span>{_html.escape(self.raw_trans)}"
+                    f"<span style='color:{C_TER}; font-weight:600;'>{tr_prefix}</span>{_html.escape(self.raw_trans)}"
                 )
             return False
 
@@ -2515,7 +2894,7 @@ class _TranscriptSegmentCard(QFrame):
 
         if hasattr(self, "trans_lbl") and self.raw_trans:
             tr_html, m2 = self._apply_highlight(self.raw_trans, q)
-            self.trans_lbl.setText(f"<span style='color:{C_TER}; font-weight:600;'>译：</span>{tr_html}")
+            self.trans_lbl.setText(f"<span style='color:{C_TER}; font-weight:600;'>{tr_prefix}</span>{tr_html}")
             if m2:
                 has_match = True
 
@@ -2564,6 +2943,54 @@ class _ClickableLabel(QLabel):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
             self._on_click()
+
+
+class _SlideThumbWidget(QWidget):
+    """Responsive HiDPI rounded slide thumbnail that never clips horizontally at any window width."""
+
+    def __init__(self, img_path: str, on_click: Callable, missing_text: str = "图片缺失", parent=None):
+        super().__init__(parent)
+        self._img_path = img_path
+        self._cb = on_click
+        self._missing_text = missing_text
+        self._src_pm = QPixmap(img_path) if (img_path and Path(img_path).exists()) else QPixmap()
+        self._cached_key = None
+        self._cached_pm = None
+        self.setFixedHeight(204)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._cb()
+
+    def paintEvent(self, e):
+        w, h = self.width(), self.height()
+        if w <= 4 or h <= 4:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if not self._src_pm.isNull():
+            dpr = max(2.0, float(self.devicePixelRatioF()))
+            key = (w, h, round(dpr, 2))
+            if self._cached_key != key:
+                self._cached_pm = _rounded_pixmap(self._src_pm, w, h, 8.0, dpr=dpr, crop=True)
+                self._cached_key = key
+            p.drawPixmap(0, 0, self._cached_pm)
+        else:
+            r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            p.setBrush(QColor(C.bg_sunken))
+            p.setPen(QPen(QColor(C.line_subtle), 1.0))
+            p.drawRoundedRect(r, 8.0, 8.0)
+            draw_crisp_text(
+                p,
+                r,
+                Qt.AlignmentFlag.AlignCenter,
+                self._missing_text,
+                crisp_font(12, bold=False),
+                QColor(C.ink_tertiary),
+            )
 
 
 _WinCaptionButton = WinCaptionButton
@@ -2637,6 +3064,11 @@ class _MeetingListItemWidget(QWidget):
         if getattr(self, "_is_selected", False):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            # Subtle hairline lift border around selected sidebar card
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(15, 23, 42, 18), 1.0))
+            p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0), float(R.sm), float(R.sm))
+            # Crisp Cobalt active bar
             p.setBrush(QColor(C.accent))
             p.setPen(Qt.PenStyle.NoPen)
             h = float(self.height())
@@ -2718,11 +3150,13 @@ class HistoryDialog(QDialog):
         self._ask_ai_done.connect(self._on_ask_ai_done)
         self._ask_ai_state: Dict[str, Dict] = {}
         self._ask_ai_cache: Dict[str, Dict] = {}
-        self._import_progress_dlg: Optional[QProgressDialog] = None
+        self._import_progress_dlg: Optional[WinProgressDialog] = None
 
         self._build_ui()
         self._side_fade = _BottomFadeOverlay(C_SIDEBAR, height=32, parent=self.list_widget)
         self._stack_fade = _BottomFadeOverlay(C_CANVAS, height=34, parent=self.stack)
+        self.list_widget.verticalScrollBar().valueChanged.connect(lambda _v: self._sync_fade_overlays())
+        self.list_widget.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self._sync_fade_overlays())
         self._floating_toast = _FloatingToast(self)
         self._load_list(focus_session_id)
         register_language_listener(self._on_external_lang_changed)
@@ -2756,48 +3190,33 @@ class HistoryDialog(QDialog):
     def _sync_fade_overlays(self):
         if hasattr(self, "_side_fade") and hasattr(self, "list_widget"):
             lw = self.list_widget
-            self._side_fade.setGeometry(0, max(0, lw.height() - self._side_fade.height()), lw.width(), self._side_fade.height())
-            self._side_fade.raise_()
+            vbar = lw.verticalScrollBar()
+            need_side = vbar.maximum() > 0 and vbar.value() < vbar.maximum() - 4
+            if need_side:
+                self._side_fade.setGeometry(0, max(0, lw.height() - self._side_fade.height()), lw.width(), self._side_fade.height())
+                self._side_fade.show()
+                self._side_fade.raise_()
+            else:
+                self._side_fade.hide()
         if hasattr(self, "_stack_fade") and hasattr(self, "stack"):
             st = self.stack
+            cur_w = st.currentWidget()
             # Minutes tab (index 0) uses a closed-border doc_card with internal scrolling -> hide outer fade mask
-            if st.currentIndex() == 0:
+            if st.currentIndex() == 0 or not isinstance(cur_w, QScrollArea):
                 self._stack_fade.hide()
             else:
-                self._stack_fade.setGeometry(0, max(0, st.height() - self._stack_fade.height()), st.width(), self._stack_fade.height())
-                self._stack_fade.show()
-                self._stack_fade.raise_()
+                vbar = cur_w.verticalScrollBar()
+                need_stack = vbar.maximum() > 0 and vbar.value() < vbar.maximum() - 4
+                if need_stack:
+                    self._stack_fade.setGeometry(0, max(0, st.height() - self._stack_fade.height()), st.width(), self._stack_fade.height())
+                    self._stack_fade.show()
+                    self._stack_fade.raise_()
+                else:
+                    self._stack_fade.hide()
 
     # ---------------------------------------------------------- UI build
     def _make_vol_icon(self, muted: bool = False):
-        from PySide6.QtCore import QPointF
-        from PySide6.QtGui import QIcon
-        pm = QPixmap(32, 32)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        col = QColor(C_TER if muted else C_SUB)
-        p.setPen(QPen(col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # Speaker cone
-        cone = QPainterPath()
-        cone.moveTo(6.0, 12.5)
-        cone.lineTo(10.5, 12.5)
-        cone.lineTo(16.0, 8.0)
-        cone.lineTo(16.0, 24.0)
-        cone.lineTo(10.5, 19.5)
-        cone.lineTo(6.0, 19.5)
-        cone.closeSubpath()
-        p.drawPath(cone)
-        if muted:
-            p.drawLine(QPointF(20.0, 12.5), QPointF(26.0, 19.5))
-            p.drawLine(QPointF(26.0, 12.5), QPointF(20.0, 19.5))
-        else:
-            p.drawArc(QRectF(15.5, 11.5, 7.0, 9.0), -50 * 16, 100 * 16)
-            p.drawArc(QRectF(17.5, 8.0, 9.5, 16.0), -52 * 16, 104 * 16)
-        p.end()
-        pm.setDevicePixelRatio(2.0)
-        return QIcon(pm)
+        return make_menu_icon("volume_mute" if muted else "volume", C_TER if muted else C_SUB, size=16)
 
     def _build_ui(self):
         root = QHBoxLayout(self)
@@ -2819,8 +3238,13 @@ class HistoryDialog(QDialog):
         brand_dot = QLabel()
         brand_dot.setFixedSize(18, 18)
         try:
+            from PySide6.QtGui import QGuiApplication
             from meeting_copilot.ui.brand_icon import make_app_icon
-            brand_dot.setPixmap(make_app_icon(36).scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            scr = QGuiApplication.primaryScreen()
+            dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
+            pm = make_app_icon(int(round(18 * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            brand_dot.setPixmap(pm)
         except Exception:
             brand_dot.setStyleSheet(f"background:{C.accent}; border-radius:5px;")
         brand_row.addWidget(brand_dot)
@@ -2848,7 +3272,7 @@ class HistoryDialog(QDialog):
         self.btn_import_media.setFixedHeight(34)
         self.btn_import_media.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_import_media.setIcon(self._make_import_icon())
-        self.btn_import_media.setIconSize(QSize(14, 14))
+        self.btn_import_media.setIconSize(QSize(18, 14))
         self.btn_import_media.setStyleSheet(
             f"QPushButton{{background:{C.bg_surface}; color:{C.ink_primary}; border:1px solid {C.line_strong}; border-radius:{R.sm}px;"
             f" font-family:{FONT}; font-size:12.5px; font-weight:500; padding:0 10px;}}"
@@ -2870,10 +3294,10 @@ class HistoryDialog(QDialog):
         self.btn_nav_meetings.setChecked(True)
         self.btn_nav_meetings.setFixedHeight(27)
         self.btn_nav_meetings.setStyleSheet(
-            f"QPushButton{{background:transparent; color:{C_TEXT}; border:none; border-radius:6px;"
+            f"QPushButton{{background:transparent; color:{C_SUB}; border:1px solid transparent; border-radius:6px;"
             f" font-family:{FONT}; font-size:12px; font-weight:500;}}"
-            f"QPushButton:hover:!checked{{background:{C.bg_hover};}}"
-            f"QPushButton:checked{{background:{C.bg_surface}; font-weight:600;}}"
+            f"QPushButton:hover:!checked{{background:rgba(15,23,42,0.04); color:{C_TEXT};}}"
+            f"QPushButton:checked{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid rgba(15,23,42,0.07); font-weight:600;}}"
         )
         self.btn_nav_speakers = QPushButton(tr("hist_nav_speakers"))
         self.btn_nav_speakers.setCheckable(True)
@@ -2886,24 +3310,15 @@ class HistoryDialog(QDialog):
         self.nav_group.idClicked.connect(self._on_nav_switched)
         sl.addWidget(nav_wrap)
 
-        # Apple Notes / Linear style search bar with crisp leading vector magnifying glass icon
+        # Apple Notes / Linear style search bar with crisp Lucide search icon
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText(tr("hist_search_ph"))
         self.search_input.setFixedHeight(32)
         try:
-            from PySide6.QtCore import QPointF
-            from PySide6.QtGui import QIcon
-            _spm = QPixmap(28, 28)
-            _spm.fill(Qt.GlobalColor.transparent)
-            _sp = QPainter(_spm)
-            _sp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            _sp.setPen(QPen(QColor(C.ink_tertiary), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            _sp.setBrush(Qt.BrushStyle.NoBrush)
-            _sp.drawEllipse(QRectF(5.5, 5.5, 12.0, 12.0))
-            _sp.drawLine(QPointF(16.0, 16.0), QPointF(22.0, 22.0))
-            _sp.end()
-            _spm.setDevicePixelRatio(2.0)
-            self.search_input.addAction(QIcon(_spm), QLineEdit.ActionPosition.LeadingPosition)
+            self.search_input.addAction(
+                make_menu_icon("search", C.ink_tertiary, size=14),
+                QLineEdit.ActionPosition.LeadingPosition,
+            )
         except Exception:
             pass
         self.search_input.setStyleSheet(
@@ -3024,9 +3439,10 @@ class HistoryDialog(QDialog):
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 5, 0)
         head.setSpacing(8)
-        self.lbl_title = _label("", 19, C_TEXT, 700, wrap=True)
-        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.lbl_title.setMinimumWidth(180)
+        self.lbl_title = _label("", 19, C_TEXT, 700, wrap=False)
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_title.setFixedHeight(30)
+        self.lbl_title.setMinimumWidth(120)
         head.addWidget(self.lbl_title, 1)
 
         _hdr_icon_css = (
@@ -3061,25 +3477,11 @@ class HistoryDialog(QDialog):
         self.btn_export = _pill_button(_exp_label, primary=False)
         self.btn_export.setFixedHeight(30)
         self.btn_export.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        try:
-            from PySide6.QtCore import QPointF
-            from PySide6.QtGui import QIcon
-            _cpm = QPixmap(22, 22)
-            _cpm.fill(Qt.GlobalColor.transparent)
-            _cp = QPainter(_cpm)
-            _cp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            _cp.setPen(QPen(QColor(C.ink_secondary), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            _cp.drawLine(QPointF(5.5, 8.5), QPointF(11.0, 14.0))
-            _cp.drawLine(QPointF(11.0, 14.0), QPointF(16.5, 8.5))
-            _cp.end()
-            _cpm.setDevicePixelRatio(2.0)
-            self.btn_export.setIcon(QIcon(_cpm))
-            self.btn_export.setIconSize(QSize(11, 11))
-        except Exception:
-            pass
+        self.btn_export.setIcon(make_menu_icon("chevron_down", C.ink_secondary, size=13, pad_left=3))
+        self.btn_export.setIconSize(QSize(16, 13))
         self.btn_export.setStyleSheet(
             f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:{R.sm}px;"
-            f" font-family:{FONT}; font-size:12px; font-weight:600; padding:0 11px 0 13px;}}"
+            f" font-family:{FONT}; font-size:12px; font-weight:600; padding:0 10px 0 13px;}}"
             f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.ink_tertiary};}}"
         )
         self.btn_export.clicked.connect(self._show_export_menu)
@@ -3087,10 +3489,12 @@ class HistoryDialog(QDialog):
 
         self.btn_copy = _pill_button(tr("hist_copy_min"))
         self.btn_copy.setFixedHeight(30)
+        self.btn_copy.setIcon(make_menu_icon("copy", C.ink_secondary, size=13, pad_right=4))
+        self.btn_copy.setIconSize(QSize(17, 13))
         self.btn_copy.setStyleSheet(
             f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:{R.sm}px;"
-            f" font-family:{FONT}; font-size:12px; font-weight:500; padding:0 14px;}}"
-            f"QPushButton:hover{{background:{C.bg_hover};}}"
+            f" font-family:{FONT}; font-size:12px; font-weight:500; padding:0 12px;}}"
+            f"QPushButton:hover{{background:{C.bg_hover}; border-color:{C.ink_tertiary};}}"
         )
         self.btn_copy.clicked.connect(self._copy_minutes)
         btn_bar.addWidget(self.btn_copy)
@@ -3120,10 +3524,10 @@ class HistoryDialog(QDialog):
             b.setMinimumWidth(88)
             b.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
             b.setStyleSheet(
-                f"QPushButton{{background:transparent; color:{C_TEXT}; border:none; border-radius:7px;"
+                f"QPushButton{{background:transparent; color:{C_SUB}; border:1px solid transparent; border-radius:7px;"
                 f" font-family:{FONT}; font-size:12px; font-weight:500; padding:0 16px;}}"
-                f"QPushButton:hover:!checked{{background:{C.bg_hover};}}"
-                f"QPushButton:checked{{background:{C.bg_surface}; font-weight:600;}}"
+                f"QPushButton:hover:!checked{{background:rgba(15,23,42,0.04); color:{C_TEXT};}}"
+                f"QPushButton:checked{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid rgba(15,23,42,0.07); font-weight:600;}}"
             )
             self.seg_group.addButton(b, i)
             self.seg_buttons.append(b)
@@ -3191,6 +3595,7 @@ class HistoryDialog(QDialog):
         self.content_stack.addWidget(self.global_speakers_page)       # 2: Global Team Voiceprint Library
         rsl.addWidget(self.content_stack, 1)
         root.addWidget(right_shell, 1)
+        apply_crisp_font_strategy(self)
 
     # ---------------------------------------------------------- search & list
     def _on_search_query_changed(self, text: str):
@@ -3575,11 +3980,19 @@ class HistoryDialog(QDialog):
             self.stack.removeWidget(w)
             w.setParent(None)
             w.deleteLater()
-        self.stack.addWidget(self._build_minutes_page(data, groups, slides))
-        self.stack.addWidget(self._build_transcript_page(groups))
-        self.stack.addWidget(self._build_slides_page(slides))
+        p_min = self._build_minutes_page(data, groups, slides)
+        p_trans = self._build_transcript_page(groups)
+        p_slides = self._build_slides_page(slides)
+        for pg in (p_trans, p_slides):
+            if isinstance(pg, QScrollArea):
+                pg.verticalScrollBar().valueChanged.connect(lambda _v: self._sync_fade_overlays())
+                pg.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self._sync_fade_overlays())
+        self.stack.addWidget(p_min)
+        self.stack.addWidget(p_trans)
+        self.stack.addWidget(p_slides)
         self.stack.setCurrentIndex(min(cur_page, 2))
         self.seg_buttons[min(cur_page, 2)].setChecked(True)
+        QTimer.singleShot(0, self._sync_fade_overlays)
         self.update()
 
         if hasattr(self, "search_input") and self.search_input.text().strip():
@@ -3630,11 +4043,13 @@ class HistoryDialog(QDialog):
             bm_lay = QHBoxLayout(bm_frame)
             bm_lay.setContentsMargins(16, 0, 16, 0)
             bm_lay.setSpacing(8)
-            bm_lbl = QLabel(
-                f"<span style='color:{C.accent}; font-size:13px;'>★</span>&nbsp;&nbsp;"
-                + ("Highlights" if is_english() else "会议重点")
-            )
-            bm_lbl.setTextFormat(Qt.TextFormat.RichText)
+            bm_ic = QLabel()
+            bm_ic.setFixedSize(14, 14)
+            bm_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            bm_ic.setPixmap(make_menu_pixmap("star", C.accent, size=13))
+            bm_ic.setStyleSheet("background:transparent; border:none;")
+            bm_lay.addWidget(bm_ic)
+            bm_lbl = QLabel("Highlights" if is_english() else "会议重点")
             bm_lbl.setStyleSheet(
                 f"QLabel{{background:transparent; border:none; color:{C.ink_secondary};"
                 f" font-family:{FONT}; font-size:12px; font-weight:600;}}"
@@ -3697,29 +4112,37 @@ class HistoryDialog(QDialog):
                 f" border-radius:{R.md}px;}}"
             )
             doc_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            doc_card.setMinimumHeight(104)
             dcl = QVBoxLayout(doc_card)
             dcl.setContentsMargins(0, 0, 0, 2)
             dcl.setSpacing(0)
 
-            # Integrated sleek card header bar (uniform 28px controls, crisp vector icons)
+            # Integrated sleek card header bar (uniform 28px controls, crisp vector icons, zero clipping at 940px)
             hdr_wrap = QWidget()
-            hdr_wrap.setFixedHeight(52)
+            hdr_wrap.setFixedHeight(50)
             hdr_wrap.setStyleSheet("background:transparent;")
             src = QHBoxLayout(hdr_wrap)
-            src.setContentsMargins(22, 0, 18, 0)
-            src.setSpacing(8)
+            src.setContentsMargins(16, 0, 14, 0)
+            src.setSpacing(6)
 
             if cur_stage == "streaming_fast":
-                badge_text = "Streaming Fast Brief..." if en else "极速速览生成中..."
+                badge_text = "Fast Brief..." if en else "极速速览生成中..."
             elif cur_stage in ("fast_ready", "streaming_full"):
-                badge_text = "Fast Brief · Generating full minutes..." if en else "极速速览 · 后台生成完整版中..."
+                badge_text = "Fast Brief · Polishing..." if en else "极速速览 · 完整版生成中..."
             elif min_kind == "ai":
-                badge_text = "AI Structured Summary" if en else "本地大模型纪要"
+                badge_text = "AI Summary" if en else "本地大模型纪要"
             else:
                 badge_text = "Auto Summary" if en else "自动结构化纪要"
 
-            tag = QLabel(f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;{badge_text}")
-            tag.setTextFormat(Qt.TextFormat.RichText)
+            tag_ic = QLabel()
+            tag_ic.setFixedSize(15, 15)
+            tag_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tag_ic.setPixmap(make_menu_pixmap("sparkles", C.accent, size=14))
+            tag_ic.setStyleSheet("background:transparent; border:none;")
+            src.addWidget(tag_ic)
+
+            tag = QLabel(badge_text)
+            tag.setMinimumWidth(0)
             tag.setStyleSheet(
                 f"QLabel{{background:transparent; border:none; color:{C.ink_secondary};"
                 f" font-family:{FONT}; font-size:12.5px; font-weight:600;}}"
@@ -3732,7 +4155,7 @@ class HistoryDialog(QDialog):
             btn_view_full = None
             if has_dual_versions:
                 vt_wrap = QFrame()
-                vt_wrap.setFixedHeight(28)
+                vt_wrap.setFixedHeight(26)
                 vt_wrap.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 vt_wrap.setStyleSheet(f"QFrame{{background:{C.bg_sunken}; border-radius:6px; border:none;}}")
                 vt_l = QHBoxLayout(vt_wrap)
@@ -3740,7 +4163,7 @@ class HistoryDialog(QDialog):
                 vt_l.setSpacing(2)
                 _vt_css = (
                     f"QPushButton{{background:transparent; color:{C.ink_secondary}; border:none; border-radius:4px;"
-                    f" font-family:{FONT}; font-size:11.5px; font-weight:500; padding:0 9px;}}"
+                    f" font-family:{FONT}; font-size:11.5px; font-weight:500; padding:0 8px;}}"
                     f"QPushButton:checked{{background:{C.bg_surface}; color:{C.ink_primary}; font-weight:600;}}"
                     f"QPushButton:hover:!checked{{color:{C.ink_primary};}}"
                 )
@@ -3759,13 +4182,14 @@ class HistoryDialog(QDialog):
 
             tpl_combo = QComboBox()
             tpl_combo.setFixedHeight(28)
-            tpl_combo.setMinimumWidth(134)
+            tpl_combo.setMinimumWidth(118)
+            tpl_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
             tpl_combo.setCursor(Qt.CursorShape.PointingHandCursor)
             tpl_combo.setStyleSheet(
                 f"QComboBox{{background:{C.bg_canvas}; color:{C.ink_primary}; border:1px solid {C.line_subtle};"
-                f" border-radius:6px; padding:0 26px 0 10px; font-family:{FONT}; font-size:12px; font-weight:500;}}"
+                f" border-radius:6px; padding:0 24px 0 9px; font-family:{FONT}; font-size:12px; font-weight:500;}}"
                 f"QComboBox:hover{{background:{C.bg_hover}; border-color:{C.line_strong};}}"
-                f"QComboBox::drop-down{{subcontrol-origin:padding; subcontrol-position:top right; border:none; width:22px; background:transparent;}}"
+                f"QComboBox::drop-down{{subcontrol-origin:padding; subcontrol-position:top right; border:none; width:20px; background:transparent;}}"
                 f"QComboBox::down-arrow{{image:url('{chevron_p}'); width:10px; height:10px;}}"
                 f"QComboBox QAbstractItemView{{background:{C.bg_surface}; color:{C.ink_primary};"
                 f" selection-background-color:{C.accent_tint}; selection-color:{C.accent};"
@@ -3783,7 +4207,7 @@ class HistoryDialog(QDialog):
 
             _bar_btn_css = (
                 f"QPushButton{{background:{C.bg_surface}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
-                f" border-radius:6px; font-family:{FONT}; font-size:12px; font-weight:500; padding:0 10px;}}"
+                f" border-radius:6px; font-family:{FONT}; font-size:12px; font-weight:500; padding:0 9px;}}"
                 f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_strong};}}"
                 f"QPushButton:disabled{{color:{C.ink_disabled}; background:{C.bg_canvas};}}"
             )
@@ -3792,8 +4216,8 @@ class HistoryDialog(QDialog):
                 btn_regen = QPushButton("Regenerate" if en else "重新生成")
             else:
                 btn_regen = QPushButton("AI Enhance" if en else "AI 深化")
-            btn_regen.setIcon(self._make_hdr_icon("refresh", C_SUB))
-            btn_regen.setIconSize(QSize(13, 13))
+            btn_regen.setIcon(make_menu_icon("refresh", C_SUB, size=13, pad_right=4))
+            btn_regen.setIconSize(QSize(17, 13))
             btn_regen.setFixedHeight(28)
             btn_regen.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_regen.setStyleSheet(_bar_btn_css)
@@ -3801,8 +4225,8 @@ class HistoryDialog(QDialog):
             src.addWidget(btn_regen)
 
             btn_edit_min = QPushButton("Edit" if en else "编辑")
-            btn_edit_min.setIcon(self._make_hdr_icon("edit", C_SUB))
-            btn_edit_min.setIconSize(QSize(13, 13))
+            btn_edit_min.setIcon(make_menu_icon("edit", C_SUB, size=13, pad_right=4))
+            btn_edit_min.setIconSize(QSize(17, 13))
             btn_edit_min.setFixedHeight(28)
             btn_edit_min.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_edit_min.setStyleSheet(_bar_btn_css)
@@ -3883,17 +4307,26 @@ class HistoryDialog(QDialog):
                 "QScrollBar::add-line, QScrollBar::sub-line{height:0;}"
                 "QScrollBar::add-page, QScrollBar::sub-page{background:transparent;}"
             )
-            # Inner bottom fade mask inside doc_card so scrolled text never hard-slices against bottom border
-            doc_fade = _BottomFadeOverlay(QColor(C.bg_surface), height=30, parent=body_scroll.viewport())
-            def _sync_doc_fade(_ev=None, vp=body_scroll.viewport(), fd=doc_fade):
-                fd.setGeometry(0, max(0, vp.height() - fd.height()), vp.width(), fd.height())
-                fd.raise_()
+            # Inner bottom fade mask inside doc_card (shown ONLY when more content exists below)
+            doc_fade = _BottomFadeOverlay(QColor(C.bg_surface), height=28, parent=body_scroll.viewport())
+            def _sync_doc_fade(_ev=None, sa=body_scroll, fd=doc_fade):
+                vp = sa.viewport()
+                vb = sa.verticalScrollBar()
+                need = vb.maximum() > 0 and vb.value() < vb.maximum() - 4
+                if need:
+                    fd.setGeometry(0, max(0, vp.height() - fd.height()), vp.width(), fd.height())
+                    fd.show()
+                    fd.raise_()
+                else:
+                    fd.hide()
             orig_vp_resize = body_scroll.viewport().resizeEvent
             def _vp_resize(ev, orig=orig_vp_resize, sync_fn=_sync_doc_fade):
                 if orig:
                     orig(ev)
                 sync_fn()
             body_scroll.viewport().resizeEvent = _vp_resize
+            body_scroll.verticalScrollBar().valueChanged.connect(lambda _v: _sync_doc_fade())
+            body_scroll.verticalScrollBar().rangeChanged.connect(lambda _a, _b: _sync_doc_fade())
             QTimer.singleShot(0, _sync_doc_fade)
             dcl.addWidget(body_scroll, 1)
 
@@ -3966,30 +4399,38 @@ class HistoryDialog(QDialog):
 
             short_card = QFrame()
             short_card.setObjectName("short_card")
+            short_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
             short_card.setStyleSheet(
                 f"QFrame#short_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle};"
-                f" border-radius:{R.md}px; padding:22px 26px;}}"
+                f" border-radius:{R.md}px;}}"
             )
             scl = QVBoxLayout(short_card)
-            scl.setContentsMargins(0, 0, 0, 0)
+            scl.setContentsMargins(24, 20, 24, 22)
             scl.setSpacing(14)
 
             tag_row = QHBoxLayout()
             tag_row.setSpacing(8)
+            tag_pill = QFrame()
+            tag_pill.setFixedHeight(26)
+            tag_pill.setStyleSheet(f"QFrame{{background:{C.accent_tint}; border-radius:{R.xs}px; border:none;}}")
+            tpl_l = QHBoxLayout(tag_pill)
+            tpl_l.setContentsMargins(9, 0, 10, 0)
+            tpl_l.setSpacing(5)
+            sp_ic = QLabel()
+            sp_ic.setFixedSize(13, 13)
+            sp_ic.setPixmap(make_menu_pixmap("sparkles", C.accent, size=12))
+            sp_ic.setStyleSheet("background:transparent; border:none;")
+            tpl_l.addWidget(sp_ic, 0, Qt.AlignmentFlag.AlignVCenter)
             t_tag = _label(
-                ("✦ Generating AI Minutes" if is_generating else "✦ Quick Overview")
+                ("Generating AI Minutes" if is_generating else "Quick Overview")
                 if en_sc else
-                ("✦ 正在提炼智能纪要" if is_generating else "✦ 实时感知速览"),
+                ("正在提炼智能纪要" if is_generating else "实时感知速览"),
                 11.5,
                 C.accent,
                 600,
             )
-            t_tag.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            t_tag.setFixedHeight(26)
-            t_tag.setStyleSheet(
-                t_tag.styleSheet() + f"background:{C.accent_tint}; border-radius:{R.xs}px; padding:3px 10px;"
-            )
-            tag_row.addWidget(t_tag)
+            tpl_l.addWidget(t_tag, 0, Qt.AlignmentFlag.AlignVCenter)
+            tag_row.addWidget(tag_pill)
             desc_txt = (
                 ("Generating structured AI minutes in background; will refresh automatically" if is_generating else "Concise session synced cleanly")
                 if en_sc else
@@ -4065,8 +4506,9 @@ class HistoryDialog(QDialog):
             scl.addLayout(btn_row)
 
             lay.addWidget(short_card)
+            lay.addStretch(1)
 
-        lay.addSpacing(16)
+        lay.addSpacing(12)
         return _scroll(inner)
 
     @staticmethod
@@ -4079,9 +4521,11 @@ class HistoryDialog(QDialog):
             pass
 
     def _copy_markdown_minutes(self, markdown: str, btn: QPushButton):
+        en = is_english()
         QApplication.clipboard().setText(markdown)
-        btn.setText("✓ 已复制")
-        QTimer.singleShot(1600, lambda b=btn: HistoryDialog._safe_set_btn_text(b, "复制 Markdown 纪要"))
+        btn.setText("Copied ✓" if en else "✓ 已复制")
+        reset_lbl = "Copy Markdown" if en else "复制 Markdown 纪要"
+        QTimer.singleShot(1600, lambda b=btn, lbl=reset_lbl: HistoryDialog._safe_set_btn_text(b, lbl))
 
     # ----- 逐字稿 (Interactive Synchronized Transcript Cards)
     def _build_transcript_page(self, groups: List[Dict]) -> QWidget:
@@ -4419,28 +4863,27 @@ class HistoryDialog(QDialog):
             slide_title = f"Slide {s_idx}  ·  {fmt_ts(ts_val)}" if en else f"第 {s_idx} 页  ·  {fmt_ts(ts_val)}"
             ocr_full = str(sl.get("ocr_text", ""))
 
-            thumb = _ClickableLabel(
-                lambda p=img_p, t=slide_title, o=ocr_full: self._preview_slide(p, t, o)
+            thumb = _SlideThumbWidget(
+                img_path=img_p,
+                on_click=lambda p=img_p, t=slide_title, o=ocr_full: self._preview_slide(p, t, o),
+                missing_text="Image missing" if en else "图片缺失",
+                parent=card,
             )
             thumb.setToolTip("Click to enlarge slide & OCR text" if en else "点击放大预览板书与识别文字")
-            thumb.setFixedHeight(210)
-            thumb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            if img_p and Path(img_p).exists():
-                # Fill card inner width (~412px at 1240px window) cleanly with rounded corners, zero side whitebars
-                thumb.setPixmap(_rounded_pixmap(QPixmap(img_p), 416, 210, 8, crop=True))
-            else:
-                thumb.setText("Image missing" if en else "图片缺失")
             cl.addWidget(thumb)
 
             hdr_r = QHBoxLayout()
             hdr_r.addWidget(_label(slide_title, 12.5, C_TEXT, 600))
             hdr_r.addStretch()
-            btn_jump = QPushButton("▶ Play audio" if en else "▶ 听此时录音")
+            btn_jump = QPushButton("Play audio" if en else "听此时录音")
+            btn_jump.setIcon(make_menu_icon("play", C_BLUE, size=10, pad_right=3))
+            btn_jump.setIconSize(QSize(13, 10))
+            btn_jump.setFixedHeight(24)
             btn_jump.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_jump.setStyleSheet(
-                f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; font-family:{FONT}; font-size:11.5px; font-weight:600;}}"
-                "QPushButton:hover{text-decoration:underline;}"
+                f"QPushButton{{background:transparent; color:{C_BLUE}; border:none; border-radius:6px;"
+                f" font-family:{FONT}; font-size:11.5px; font-weight:600; padding:0 8px;}}"
+                f"QPushButton:hover{{background:{C.accent_tint};}}"
             )
             btn_jump.clicked.connect(lambda _, t=ts_val: self.audio_player.play_from(max(0.0, t - 2.0), None))
             hdr_r.addWidget(btn_jump)
@@ -4572,7 +5015,7 @@ class HistoryDialog(QDialog):
         if av_p and Path(str(av_p)).exists():
             av_lbl.setPixmap(_rounded_pixmap(QPixmap(str(av_p)), 46, 46, 23.0))
         else:
-            av_lbl.setPixmap(_initial_avatar(str(spk.get("name", "友")), 46, (C_BLUE, "#FFFFFF")))
+            av_lbl.setPixmap(_initial_avatar(str(spk.get("name", "友")), 46, ("#2563EB", "#60A5FA")))
         cl.addWidget(av_lbl)
 
         # Info
@@ -4680,8 +5123,11 @@ class HistoryDialog(QDialog):
                 }
                 save_speakers_db(sm.speakers_db_path, db)
 
-            self._show_meeting(self._current)
-            self._switch_tab(3)
+            self._refresh_global_speakers()
+            if self._current and self.content_stack.currentIndex() == 0:
+                self._show_meeting(self._current)
+            en = is_english()
+            self._show_toast(f"Enrolled speaker '{name}'" if en else f"已录入发言人「{name}」")
 
     def _prompt_edit_speaker_library(self, spk: Dict):
         dlg = WinSpeakerManualEnrollDialog(self, edit_speaker=spk)
@@ -4704,16 +5150,24 @@ class HistoryDialog(QDialog):
                     sm.delete_enrolled_speaker(spk["name"])
             else:
                 sm.update_enrolled_speaker(spk["name"], new_name, new_avatar)
-            self._show_meeting(self._current)
-            self._switch_tab(3)
+            self._refresh_global_speakers()
+            if self._current and self.content_stack.currentIndex() == 0:
+                self._show_meeting(self._current)
+            en = is_english()
+            self._show_toast(f"Updated speaker '{new_name}'" if en else f"已更新发言人「{new_name}」")
 
     def _prompt_delete_speaker_library(self, spk: Dict):
         name = spk.get("name", "")
+        en = is_english()
         dlg = WinConfirmDialog(
             self,
-            title="删除发言人档案",
-            message=f"确定要从团队发言人库中删除「{name}」吗？\n删除后系统将不再自动识别该发言人及其相片。",
-            confirm_text="删除",
+            title="Delete Speaker Profile" if en else "删除发言人档案",
+            message=(
+                f"Remove '{name}' from the Team Voiceprint Library?\nAutomatic recognition for this speaker will stop."
+                if en else
+                f"确定要从团队发言人库中删除「{name}」吗？\n删除后系统将不再自动识别该发言人及其相片。"
+            ),
+            confirm_text=tr("confirm_delete"),
             danger=True,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -4721,8 +5175,10 @@ class HistoryDialog(QDialog):
             from meeting_copilot.config import SPEAKERS_FILE
             sm = SpeakerMatcher(SPEAKERS_FILE, lazy_model=True)
             sm.delete_enrolled_speaker(name)
-            self._show_meeting(self._current)
-            self._switch_tab(3)
+            self._refresh_global_speakers()
+            if self._current and self.content_stack.currentIndex() == 0:
+                self._show_meeting(self._current)
+            self._show_toast(f"Deleted speaker '{name}'" if en else f"已删除发言人「{name}」")
 
     # ---------------------------------------------------------- actions
     @staticmethod
@@ -5127,13 +5583,13 @@ class HistoryDialog(QDialog):
         """Compact 4-stage pipeline progress strip shown during post-session LLM generation."""
         bar = QFrame()
         bar.setObjectName("stage_bar")
-        bar.setFixedHeight(40)
+        bar.setFixedHeight(42)
         bar.setStyleSheet(
             f"QFrame#stage_bar{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
         )
         hl = QHBoxLayout(bar)
-        hl.setContentsMargins(16, 0, 16, 0)
-        hl.setSpacing(10)
+        hl.setContentsMargins(14, 0, 14, 0)
+        hl.setSpacing(8)
 
         stage_to_idx = {
             "loading_llm": 1,
@@ -5150,27 +5606,58 @@ class HistoryDialog(QDialog):
         )
         for idx_s, label in enumerate(steps):
             if idx_s > 0:
-                arrow = QLabel("›")
-                arrow.setStyleSheet(f"color:{C.ink_disabled}; font-size:13px; background:transparent;")
-                hl.addWidget(arrow)
+                arrow = QLabel()
+                arrow.setFixedSize(12, 12)
+                arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                arrow.setPixmap(make_menu_pixmap("chevron_right", C.ink_disabled, size=11))
+                arrow.setStyleSheet("background:transparent; border:none;")
+                hl.addWidget(arrow, 0, Qt.AlignmentFlag.AlignVCenter)
+
             done = idx_s < cur_i
             active = idx_s == cur_i
-            prefix = "✓ " if done else ("● " if active else "○ ")
-            pill = QLabel(prefix + label)
+
+            step_pill = QFrame()
+            step_pill.setFixedHeight(26)
+            sp_l = QHBoxLayout(step_pill)
+            sp_l.setContentsMargins(10 if active else 4, 0, 10 if active else 4, 0)
+            sp_l.setSpacing(5)
+
             if active:
-                pill.setStyleSheet(
-                    f"background:{C.accent_tint}; color:{C.accent}; border-radius:8px; padding:2px 9px;"
-                    f" font-family:{FONT}; font-size:11.5px; font-weight:600;"
+                step_pill.setStyleSheet(
+                    f"QFrame{{background:{C.accent_tint}; border:1px solid rgba(37,99,235,0.20); border-radius:13px;}}"
                 )
+                dot = QLabel()
+                dot.setFixedSize(6, 6)
+                dot.setStyleSheet(f"background:{C.accent}; border-radius:3px; border:none;")
+                sp_l.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+                txt = QLabel(label)
+                txt.setFont(crisp_font(12, bold=True))
+                txt.setStyleSheet(f"color:{C.accent}; background:transparent; border:none;")
+                sp_l.addWidget(txt, 0, Qt.AlignmentFlag.AlignVCenter)
             elif done:
-                pill.setStyleSheet(
-                    f"background:transparent; color:{C.ink_secondary}; font-family:{FONT}; font-size:11.5px; font-weight:500;"
-                )
+                step_pill.setStyleSheet("QFrame{background:transparent; border:none;}")
+                chk = QLabel()
+                chk.setFixedSize(14, 14)
+                chk.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                chk.setPixmap(make_menu_pixmap("check", C.success, size=12))
+                chk.setStyleSheet("background:transparent; border:none;")
+                sp_l.addWidget(chk, 0, Qt.AlignmentFlag.AlignVCenter)
+                txt = QLabel(label)
+                txt.setFont(crisp_font(12, bold=False))
+                txt.setStyleSheet(f"color:{C.ink_secondary}; background:transparent; border:none;")
+                sp_l.addWidget(txt, 0, Qt.AlignmentFlag.AlignVCenter)
             else:
-                pill.setStyleSheet(
-                    f"background:transparent; color:{C.ink_tertiary}; font-family:{FONT}; font-size:11.5px; font-weight:400;"
-                )
-            hl.addWidget(pill)
+                step_pill.setStyleSheet("QFrame{background:transparent; border:none;}")
+                dot = QLabel()
+                dot.setFixedSize(6, 6)
+                dot.setStyleSheet(f"background:transparent; border:1.2px solid {C.ink_disabled}; border-radius:3px;")
+                sp_l.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+                txt = QLabel(label)
+                txt.setFont(crisp_font(12, bold=False))
+                txt.setStyleSheet(f"color:{C.ink_tertiary}; background:transparent; border:none;")
+                sp_l.addWidget(txt, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            hl.addWidget(step_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         hl.addStretch()
         return bar
 
@@ -5225,8 +5712,8 @@ class HistoryDialog(QDialog):
             ]
         )
         chip_css = (
-            f"QPushButton{{background:{C.bg_sunken}; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
-            f" border-radius:12px; padding:0 10px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
+            f"QPushButton{{background:#F8FAFC; color:{C.ink_secondary}; border:1px solid {C.line_subtle};"
+            f" border-radius:13px; padding:0 11px; font-family:{FONT}; font-size:11.5px; font-weight:500;}}"
             f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
             f"QPushButton:disabled{{background:{C.bg_canvas}; color:{C.ink_disabled}; border-color:{C.line_subtle};}}"
         )
@@ -5235,7 +5722,7 @@ class HistoryDialog(QDialog):
         ans_wrap = QFrame()
         ans_wrap.setObjectName("ask_ans_wrap")
         ans_wrap.setStyleSheet(
-            f"QFrame#ask_ans_wrap{{background:{C.bg_sunken}; border:1px solid {C.line_subtle}; border-radius:8px;}}"
+            f"QFrame#ask_ans_wrap{{background:#F8FAFC; border:1px solid {C.line_subtle}; border-radius:8px;}}"
         )
         al = QVBoxLayout(ans_wrap)
         al.setContentsMargins(12, 10, 12, 10)
@@ -5243,7 +5730,13 @@ class HistoryDialog(QDialog):
 
         ans_hdr = QHBoxLayout()
         ans_hdr.setSpacing(6)
-        lbl_ans_tag = _label("✦ Local AI Answer" if en else "✦ 本地 AI 回答", 11.5, C.accent, 600)
+        ans_ic = QLabel()
+        ans_ic.setFixedSize(14, 14)
+        ans_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ans_ic.setPixmap(make_menu_pixmap("sparkles", C.accent, size=13))
+        ans_ic.setStyleSheet("background:transparent; border:none;")
+        ans_hdr.addWidget(ans_ic)
+        lbl_ans_tag = _label("Local AI Answer" if en else "本地 AI 回答", 11.5, C.accent, 600)
         btn_copy_ans = QPushButton("Copy" if en else "复制回答")
         btn_copy_ans.setFixedHeight(24)
         btn_copy_ans.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -5253,14 +5746,15 @@ class HistoryDialog(QDialog):
             f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary}; border-color:{C.line_strong};}}"
         )
         btn_copy_ans.hide()
-        btn_close_ans = QPushButton("×")
+        btn_close_ans = QPushButton("")
         btn_close_ans.setFixedSize(24, 24)
+        btn_close_ans.setIcon(make_menu_icon("x", C.ink_tertiary, size=12))
+        btn_close_ans.setIconSize(QSize(12, 12))
         btn_close_ans.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_close_ans.setToolTip("Collapse answer" if en else "收起回答")
         btn_close_ans.setStyleSheet(
-            f"QPushButton{{background:transparent; color:{C.ink_tertiary}; border:none; border-radius:6px;"
-            f" font-family:{FONT}; font-size:14px; font-weight:600;}}"
-            f"QPushButton:hover{{background:{C.bg_hover}; color:{C.ink_primary};}}"
+            "QPushButton{background:transparent; border:none; border-radius:6px;}"
+            f"QPushButton:hover{{background:{C.bg_hover};}}"
         )
 
         def _dismiss_answer():
@@ -5276,7 +5770,7 @@ class HistoryDialog(QDialog):
         ans_hdr.addWidget(btn_close_ans)
         al.addLayout(ans_hdr)
 
-        ans_browser = _AutoHeightBrowser(min_height=44, max_height=210)
+        ans_browser = _AutoHeightBrowser(min_height=42, max_height=156)
         ans_browser.setStyleSheet(
             "QTextBrowser{background:transparent; border:none;}"
             "QScrollBar:vertical{width:5px; background:transparent; margin:2px 0;}"
@@ -5371,7 +5865,7 @@ class HistoryDialog(QDialog):
 
         for chip_lbl, chip_q in prompts:
             c_btn = QPushButton(re.sub(r"(?<!&)&(?!&)", "&&", chip_lbl))
-            c_btn.setFixedHeight(24)
+            c_btn.setFixedHeight(26)
             c_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             c_btn.setStyleSheet(chip_css)
             c_btn.clicked.connect(lambda _=False, q=chip_q: _submit_question(q))
@@ -5525,8 +6019,7 @@ class HistoryDialog(QDialog):
             if self._live_min_tag is not None and self._live_min_session_id == session_id:
                 try:
                     self._live_min_tag.setText(
-                        f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;"
-                        + ("Streaming Fast Brief..." if en else "极速速览生成中...")
+                        "Streaming Fast Brief..." if en else "极速速览生成中..."
                     )
                 except RuntimeError:
                     pass
@@ -5586,8 +6079,7 @@ class HistoryDialog(QDialog):
             try:
                 en_now = is_english()
                 self._live_min_tag.setText(
-                    f"<span style='color:{C.accent}; font-size:13px;'>✦</span>&nbsp;&nbsp;"
-                    + ("Generating with selected template..." if en_now else "正在按所选模板流式生成...")
+                    "Generating with selected template..." if en_now else "正在按所选模板流式生成..."
                 )
             except RuntimeError:
                 pass
@@ -5718,10 +6210,16 @@ class HistoryDialog(QDialog):
     def _export_markdown(self):
         if not self._current:
             return
+        en = is_english()
         title = self._sanitize_title_for_file(self._current.get("title"))
         date_str = str(self._current.get("date", "")).replace(":", "-").replace(" ", "_")[:16]
         def_name = f"{title}_{date_str}.md" if date_str else f"{title}.md"
-        path, _ = QFileDialog.getSaveFileName(self, "导出 Markdown 纪要", def_name, "Markdown (*.md)")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Markdown Summary" if en else "导出 Markdown 纪要",
+            def_name,
+            "Markdown (*.md)",
+        )
         if not path:
             return
         min_content, _ = load_meeting_minutes_content(self._current, auto_generate=False)
@@ -5737,103 +6235,148 @@ class HistoryDialog(QDialog):
             d = self._current
             content = build_meeting_markdown(
                 session_id=str(d.get("session_id", "")),
-                title=str(d.get("title", "会议纪要")),
+                title=str(d.get("title", "Meeting Summary" if en else "会议纪要")),
                 started_at=str(d.get("date", "")),
                 ended_at=str(d.get("date", "")),
-                duration_str=str(d.get("duration", "0秒")),
+                duration_str=str(d.get("duration", "0s" if en else "0秒")),
                 transcripts=d.get("transcripts") or [],
                 slides=d.get("slides") or [],
                 slides_pdf_path=d.get("slides_pdf_path"),
             )
         try:
             Path(path).write_text(content, encoding="utf-8")
-            self._show_toast(f"已导出 Markdown 至: {Path(path).name}")
+            self._show_toast(
+                f"Exported Markdown: {Path(path).name}" if en else f"已导出 Markdown 至: {Path(path).name}"
+            )
         except Exception as e:
-            self._show_toast(f"导出失败: {e}")
+            self._show_toast(f"Export failed: {e}" if en else f"导出失败: {e}")
 
     def _export_html(self):
         if not self._current:
             return
+        en = is_english()
         title = self._sanitize_title_for_file(self._current.get("title"))
         date_str = str(self._current.get("date", "")).replace(":", "-").replace(" ", "_")[:16]
         def_name = f"{title}_{date_str}.html" if date_str else f"{title}.html"
-        path, _ = QFileDialog.getSaveFileName(self, "导出独立 HTML 会议报告", def_name, "HTML 网页 (*.html)")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Standalone HTML Report" if en else "导出独立 HTML 会议报告",
+            def_name,
+            "HTML (*.html)" if en else "HTML 网页 (*.html)",
+        )
         if not path:
             return
         try:
             html_doc = build_standalone_meeting_html(self._current)
             Path(path).write_text(html_doc, encoding="utf-8")
-            self._show_toast(f"已导出 HTML 报告至: {Path(path).name}")
+            self._show_toast(
+                f"Exported HTML report: {Path(path).name}" if en else f"已导出 HTML 报告至: {Path(path).name}"
+            )
         except Exception as e:
-            self._show_toast(f"导出失败: {e}")
+            self._show_toast(f"Export failed: {e}" if en else f"导出失败: {e}")
 
     def _export_txt(self):
         if not self._current:
             return
+        en = is_english()
         title = self._sanitize_title_for_file(self._current.get("title"))
         date_str = str(self._current.get("date", "")).replace(":", "-").replace(" ", "_")[:16]
-        def_name = f"{title}_逐字稿_{date_str}.txt" if date_str else f"{title}_逐字稿.txt"
-        path, _ = QFileDialog.getSaveFileName(self, "导出纯文本逐字稿", def_name, "文本文档 (*.txt)")
+        suffix = "Transcript" if en else "逐字稿"
+        def_name = f"{title}_{suffix}_{date_str}.txt" if date_str else f"{title}_{suffix}.txt"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Plain Text Transcript" if en else "导出纯文本逐字稿",
+            def_name,
+            "Text Document (*.txt)" if en else "文本文档 (*.txt)",
+        )
         if not path:
             return
-        lines = [
-            f"会议标题: {self._current.get('title', '会议纪要')}",
-            f"会议时间: {self._current.get('date', '')}",
-            f"会议时长: {self._current.get('duration', '')}",
-            f"识别发言人: {len(set(s.get('speaker', '') for s in self._current.get('transcripts', []) if s.get('speaker')))} 人",
-            f"板书数量: {self._current.get('slides_count', 0)} 页",
-            "=" * 60,
-            "",
-            "【逐字稿发言记录】",
-            "",
-        ]
+        spk_cnt = len(set(s.get("speaker", "") for s in self._current.get("transcripts", []) if s.get("speaker")))
+        if en:
+            lines = [
+                f"Title: {self._current.get('title', 'Meeting Summary')}",
+                f"Date: {self._current.get('date', '')}",
+                f"Duration: {fmt_duration_i18n(str(self._current.get('duration', '')))}",
+                f"Speakers: {spk_cnt}",
+                f"Slides: {self._current.get('slides_count', 0)}",
+                "=" * 60,
+                "",
+                "[Transcript]",
+                "",
+            ]
+        else:
+            lines = [
+                f"会议标题: {self._current.get('title', '会议纪要')}",
+                f"会议时间: {self._current.get('date', '')}",
+                f"会议时长: {self._current.get('duration', '')}",
+                f"识别发言人: {spk_cnt} 人",
+                f"板书数量: {self._current.get('slides_count', 0)} 页",
+                "=" * 60,
+                "",
+                "【逐字稿发言记录】",
+                "",
+            ]
         trans = clean_transcripts(self._current.get("transcripts") or [])
         if trans:
             for s in trans:
                 st = fmt_ts(float(s.get("start", 0)))
-                sp = s.get("speaker", "发言人")
+                sp = display_speaker_name(str(s.get("speaker") or "发言人 1"))
                 tx = s.get("text", "")
-                lines.append(f"[{st}] {sp}：{tx}")
-                tr = s.get("translation", "")
-                if tr:
-                    lines.append(f"       (译文) {tr}")
+                lines.append(f"[{st}] {sp}: {tx}" if en else f"[{st}] {sp}：{tx}")
+                tr_txt = s.get("translation", "")
+                if tr_txt:
+                    lines.append(f"       (EN) {tr_txt}" if en else f"       (译文) {tr_txt}")
                 lines.append("")
         else:
-            lines.append("（本场会议未检测到有效语音发言）")
+            lines.append("(No speech detected in this meeting)" if en else "（本场会议未检测到有效语音发言）")
         try:
             Path(path).write_text("\n".join(lines), encoding="utf-8")
-            self._show_toast(f"已导出纯文本逐字稿至: {Path(path).name}")
+            self._show_toast(
+                f"Exported transcript: {Path(path).name}" if en else f"已导出纯文本逐字稿至: {Path(path).name}"
+            )
         except Exception as e:
-            self._show_toast(f"导出失败: {e}")
+            self._show_toast(f"Export failed: {e}" if en else f"导出失败: {e}")
 
     def _export_pdf(self):
         if not self._current:
             return
+        en = is_english()
         pdf_path = self._current.get("slides_pdf_path")
         if not pdf_path or not Path(str(pdf_path)).exists():
             slides = self._current.get("slides") or []
             if not slides:
-                self._show_toast("本场会议暂无板书/白板截图，无法生成 PDF")
+                self._show_toast(
+                    "No slides or whiteboards captured for PDF export"
+                    if en else
+                    "本场会议暂无板书/白板截图，无法生成 PDF"
+                )
                 return
             sdir = self._current.get("session_dir")
             if sdir and Path(sdir).exists():
                 new_pdf = Path(sdir) / "slides_and_whiteboards.pdf"
                 try:
-                    generate_slides_pdf(slides, new_pdf, self._current.get("title", "会议板书"))
+                    generate_slides_pdf(slides, new_pdf, self._current.get("title", "Meeting Slides" if en else "会议板书"))
                     pdf_path = str(new_pdf)
                     self._current["slides_pdf_path"] = pdf_path
                 except Exception as e:
-                    self._show_toast(f"生成 PDF 失败: {e}")
+                    self._show_toast(f"Failed to generate PDF: {e}" if en else f"生成 PDF 失败: {e}")
                     return
         title = self._sanitize_title_for_file(self._current.get("title"))
-        def_name = f"{title}_板书汇编.pdf"
-        target, _ = QFileDialog.getSaveFileName(self, "另存板书 PDF", def_name, "PDF 文档 (*.pdf)")
+        def_name = f"{title}_Slides.pdf" if en else f"{title}_板书汇编.pdf"
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Slides PDF" if en else "另存板书 PDF",
+            def_name,
+            "PDF Document (*.pdf)" if en else "PDF 文档 (*.pdf)",
+        )
         if target and pdf_path and Path(pdf_path).exists():
             try:
                 shutil.copy2(str(pdf_path), str(target))
-                self._show_toast(f"已另存 PDF 至: {Path(target).name}")
+                self._show_toast(
+                    f"Saved PDF: {Path(target).name}" if en else f"已另存 PDF 至: {Path(target).name}"
+                )
             except Exception as e:
-                self._show_toast(f"另存失败: {e}")
+                self._show_toast(f"Save failed: {e}" if en else f"另存失败: {e}")
 
     def _copy_minutes(self):
         if not self._current:
@@ -5891,7 +6434,9 @@ class HistoryDialog(QDialog):
             os.startfile(str(Path(str(p)).resolve()))
 
     def _confirm(self, title: str, text: str, show_disk_option: bool = False) -> Tuple[bool, bool]:
-        dlg = _AppleConfirmDialog(self, title, text, confirm_text="确认删除", danger=True, show_disk_option=show_disk_option)
+        dlg = _AppleConfirmDialog(
+            self, title, text, confirm_text=tr("confirm_delete"), danger=True, show_disk_option=show_disk_option
+        )
         ok = (dlg.exec() == QDialog.DialogCode.Accepted)
         del_disk = dlg.delete_from_disk() if ok else False
         return ok, del_disk
@@ -5937,9 +6482,10 @@ class HistoryDialog(QDialog):
     def _clear_history(self):
         if not self.history_items:
             return
+        en = is_english()
         confirmed, del_disk = self._confirm(
-            "清空全部会议记录？",
-            "仅清空列表，录音、录像与纪要文件仍安全保留在磁盘上。",
+            tr("hist_clear_title"),
+            tr("hist_clear_msg"),
             show_disk_option=True,
         )
         if confirmed:
@@ -5956,9 +6502,13 @@ class HistoryDialog(QDialog):
             self._current = None
             self._load_list()
             if del_disk:
-                self._show_toast("已清空列表并彻底粉碎删除全部磁盘文件")
+                self._show_toast(
+                    "Cleared list and permanently deleted all disk files"
+                    if en else
+                    "已清空列表并彻底删除全部磁盘文件"
+                )
             else:
-                self._show_toast("已清空会议列表")
+                self._show_toast("Meeting list cleared" if en else "已清空会议列表")
 
     def _toggle_max(self):
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -6010,30 +6560,12 @@ class HistoryDialog(QDialog):
                 dlg = StartRecordingDialog(parent=self)
                 dlg.exec()
             except Exception as e:
-                self._show_toast(f"启动录制失败: {e}")
+                self._show_toast(
+                    f"Failed to start recording: {e}" if is_english() else f"启动录制失败: {e}"
+                )
 
     def _make_import_icon(self):
-        from PySide6.QtGui import QIcon
-        pm = QPixmap(28, 28)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(C.ink_secondary), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # Clean minimalist folder-import vector glyph
-        path = QPainterPath()
-        path.moveTo(4.0, 8.0)
-        path.lineTo(11.0, 8.0)
-        path.lineTo(13.5, 11.0)
-        path.lineTo(24.0, 11.0)
-        path.lineTo(24.0, 22.0)
-        path.lineTo(4.0, 22.0)
-        path.closeSubpath()
-        p.drawPath(path)
-        p.end()
-        pm.setDevicePixelRatio(2.0)
-        return QIcon(pm)
+        return make_menu_icon("upload", C.ink_secondary, size=14, pad_right=4)
 
     def _sync_seg_button_widths(self):
         from PySide6.QtGui import QFontMetrics
@@ -6080,11 +6612,15 @@ class HistoryDialog(QDialog):
     def _on_nav_switched(self, nav_id: int):
         if nav_id == 0:
             # Switch back to meetings
+            if hasattr(self, "btn_nav_meetings"):
+                self.btn_nav_meetings.setChecked(True)
             self._set_sidebar_meetings_active_style(True)
             n = len(self.history_items)
             self.content_stack.setCurrentIndex(0 if n > 0 else 1)
         else:
             # Switch to global team voiceprint library
+            if hasattr(self, "btn_nav_speakers"):
+                self.btn_nav_speakers.setChecked(True)
             self._set_sidebar_meetings_active_style(False)
             self._refresh_global_speakers()
             self.content_stack.setCurrentIndex(2)
@@ -6122,6 +6658,7 @@ class HistoryDialog(QDialog):
         self._load_list(cur_sid)
         if was_speakers:
             self.btn_nav_speakers.setChecked(True)
+            self._set_sidebar_meetings_active_style(False)
             self._refresh_global_speakers()
             self.content_stack.setCurrentIndex(2)
         self.update()
@@ -6139,7 +6676,10 @@ class HistoryDialog(QDialog):
         info_col = QVBoxLayout()
         info_col.setSpacing(4)
         self.lbl_speakers_title = _label(tr("hist_speakers_title"), 20, C_TEXT, 700)
-        self.lbl_speakers_sub = _label(tr("hist_speakers_sub"), 12.5, C_SUB)
+        self.lbl_speakers_sub = _label(tr("hist_speakers_sub"), 12.5, C_SUB, wrap=False)
+        self.lbl_speakers_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_speakers_sub.setFixedHeight(20)
+        self.lbl_speakers_sub.setMinimumWidth(0)
         info_col.addWidget(self.lbl_speakers_title)
         info_col.addWidget(self.lbl_speakers_sub)
         head.addLayout(info_col, 1)
@@ -6147,25 +6687,8 @@ class HistoryDialog(QDialog):
         self.btn_speakers_mic = QPushButton("Record Mic" if is_english() else "麦克风直录")
         self.btn_speakers_mic.setFixedHeight(34)
         self.btn_speakers_mic.setCursor(Qt.CursorShape.PointingHandCursor)
-        try:
-            from PySide6.QtCore import QPointF
-            from PySide6.QtGui import QIcon
-            _mpm = QPixmap(28, 28)
-            _mpm.fill(Qt.GlobalColor.transparent)
-            _mp = QPainter(_mpm)
-            _mp.setRenderHint(QPainter.RenderHint.Antialiasing)
-            _mp.setPen(QPen(QColor(C.ink_primary), 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            _mp.setBrush(Qt.BrushStyle.NoBrush)
-            _mp.drawRoundedRect(QRectF(10.5, 4.5, 7.0, 11.0), 3.5, 3.5)
-            _mp.drawArc(QRectF(7.5, 7.5, 13.0, 12.0), 180 * 16, 180 * 16)
-            _mp.drawLine(QPointF(14.0, 19.5), QPointF(14.0, 23.5))
-            _mp.drawLine(QPointF(10.5, 23.5), QPointF(17.5, 23.5))
-            _mp.end()
-            _mpm.setDevicePixelRatio(2.0)
-            self.btn_speakers_mic.setIcon(QIcon(_mpm))
-            self.btn_speakers_mic.setIconSize(QSize(14, 14))
-        except Exception:
-            pass
+        self.btn_speakers_mic.setIcon(make_menu_icon("record", C.ink_primary, size=14, pad_right=4))
+        self.btn_speakers_mic.setIconSize(QSize(18, 14))
         self.btn_speakers_mic.setStyleSheet(
             f"QPushButton{{background:{C.bg_surface}; color:{C_TEXT}; border:1px solid {C.line_strong}; border-radius:8px;"
             f" font-family:{FONT}; font-size:12.5px; font-weight:500; padding:0 14px;}}"
@@ -6235,7 +6758,7 @@ class HistoryDialog(QDialog):
             empty_frame = QFrame()
             empty_frame.setObjectName("speakers_empty_card")
             empty_frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            empty_frame.setMinimumHeight(480)
+            empty_frame.setMinimumHeight(280)
             empty_frame.setStyleSheet(
                 f"QFrame#speakers_empty_card{{background:#F8FAFC; border:1px solid {C.line_subtle}; border-radius:{R.lg}px;}}"
             )
@@ -6267,9 +6790,9 @@ class HistoryDialog(QDialog):
 
             # Minimal 3-step onboarding hint strip
             steps_txt = (
-                "1. Record 5s voice  ·  2. Bind face photo  ·  3. Auto-label in every meeting"
+                "1. Record 6s voice  ·  2. Bind face photo  ·  3. Auto-label in every meeting"
                 if en_sp else
-                "1. 录制 5 秒人声  ·  2. 绑定成员头像  ·  3. 后续会议自动精准分人"
+                "1. 录制 6 秒人声  ·  2. 绑定成员头像  ·  3. 后续会议自动精准分人"
             )
             steps_lbl = _label(steps_txt, 12, C_TER, 500)
             steps_lbl.setStyleSheet(
@@ -6285,6 +6808,8 @@ class HistoryDialog(QDialog):
             cta_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             btn_empty_mic = QPushButton("Record via Microphone" if en_sp else "麦克风直录声纹")
+            btn_empty_mic.setIcon(make_menu_icon("record", "#FFFFFF", size=14, pad_right=4))
+            btn_empty_mic.setIconSize(QSize(18, 14))
             btn_empty_mic.setFixedHeight(36)
             btn_empty_mic.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_empty_mic.setStyleSheet(
@@ -6296,6 +6821,8 @@ class HistoryDialog(QDialog):
             cta_row.addWidget(btn_empty_mic)
 
             btn_empty_add = QPushButton("Import Audio && Photo" if en_sp else "手动导入音频与照片")
+            btn_empty_add.setIcon(make_menu_icon("user_plus", C.ink_secondary, size=14, pad_right=4))
+            btn_empty_add.setIconSize(QSize(18, 14))
             btn_empty_add.setFixedHeight(36)
             btn_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_empty_add.setStyleSheet(
@@ -6319,7 +6846,9 @@ class HistoryDialog(QDialog):
             from meeting_copilot.ui.oem_dialogs import AboutAndToolsDialog
             AboutAndToolsDialog(self).exec()
         except Exception as e:
-            self._show_toast(f"打开设置失败: {e}")
+            self._show_toast(
+                f"Failed to open settings: {e}" if is_english() else f"打开设置失败: {e}"
+            )
 
     def _prompt_record_speaker_mic(self):
         from meeting_copilot.ui.oem_dialogs import MicVoiceprintEnrollDialog
@@ -6449,16 +6978,13 @@ class HistoryDialog(QDialog):
         no_win = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 
         cancel_ev = threading.Event()
-        prog = QProgressDialog(
-            "Converting audio track..." if is_en_lang else "正在提取并转换音轨...",
-            "Cancel" if is_en_lang else "取消",
-            0,
-            100,
+        prog = WinProgressDialog(
             self,
+            title="Importing Meeting Media" if is_en_lang else "正在导入会议音视频",
+            label_text="Converting audio track..." if is_en_lang else "正在提取并转换音轨...",
+            cancel_text="Cancel" if is_en_lang else "取消",
         )
-        prog.setWindowTitle("Importing Meeting Media" if is_en_lang else "正在导入会议音视频")
         prog.setWindowModality(Qt.WindowModality.NonModal)
-        prog.setMinimumDuration(0)
         prog.setValue(5)
         prog.canceled.connect(cancel_ev.set)
         prog.show()
@@ -6613,5 +7139,5 @@ class HistoryDialog(QDialog):
         p.drawLine(SIDEBAR_W, 0, SIDEBAR_W, self.height())
         p.setClipping(False)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(C.line_strong), 1.0))
+        p.setPen(QPen(QColor(15, 23, 42, 28), 1.0))
         p.drawRoundedRect(r, rad, rad)

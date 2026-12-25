@@ -33,6 +33,13 @@ from meeting_copilot.core.recorder import (
 from meeting_copilot.ui.win_effects import remove_win11_border
 from meeting_copilot.ui.design_tokens import C, FONT_UI, R, T, qss
 from meeting_copilot.ui.win_controls import WinCaptionButton
+from meeting_copilot.ui.popup_menu import (
+    apply_crisp_font_strategy,
+    crisp_font,
+    draw_crisp_text,
+    make_menu_icon,
+    make_menu_pixmap,
+)
 
 
 class AppleToggleSwitch(QWidget):
@@ -49,8 +56,12 @@ class AppleToggleSwitch(QWidget):
         return self._checked
 
     def setChecked(self, checked: bool):
-        self._checked = checked
+        new_val = bool(checked)
+        changed = (self._checked != new_val)
+        self._checked = new_val
         self.update()
+        if changed:
+            self.toggled.emit(self._checked)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -62,99 +73,91 @@ class AppleToggleSwitch(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        track_color = QColor(C.accent) if self._checked else QColor(C.line_strong)
+        track_color = QColor(C.accent) if self._checked else QColor("#CBD5E1")
         painter.setBrush(track_color)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 11.0, 11.0)
 
         thumb_x = 20.0 if self._checked else 2.0
+        # Subtle soft knob shadow
+        painter.setBrush(QColor(15, 23, 42, 24))
+        painter.drawEllipse(QRectF(thumb_x, 2.8, 18.0, 18.0))
         painter.setBrush(QColor("#FFFFFF"))
         painter.drawEllipse(QRectF(thumb_x, 2.0, 18.0, 18.0))
 
 
 class _AppleIconBadge(QWidget):
-    """Refined vector device icon badge with dynamic checked state tinting."""
+    """Refined Lucide 24x24 SVG device icon badge with dynamic checked state tinting."""
 
     def __init__(self, kind: str = "mic", checked: bool = True, parent=None):
         super().__init__(parent)
         self.kind = kind
         self.is_checked = checked
-        self.setFixedSize(38, 38)
+        self.setFixedSize(40, 40)
 
     def set_checked(self, checked: bool):
         self.is_checked = checked
         self.update()
 
     def paintEvent(self, event):
+        from PySide6.QtCore import QPointF
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if self.is_checked:
             bg_col = QColor(C.accent_tint)
-            fg_col = QColor(C.accent)
-            border_col = QColor(C.accent)
-            border_col.setAlphaF(0.25)
+            fg_hex = C.accent
+            border_col = QColor(37, 99, 235, 42)
         else:
             bg_col = QColor(C.bg_sunken)
-            fg_col = QColor(C.ink_disabled)
+            fg_hex = C.ink_disabled
             border_col = QColor(C.line_subtle)
 
         p.setBrush(bg_col)
         p.setPen(QPen(border_col, 1.0))
-        p.drawRoundedRect(QRectF(1, 1, 36, 36), float(R.sm), float(R.sm))
+        p.drawRoundedRect(QRectF(1.0, 1.0, 38.0, 38.0), 10.0, 10.0)
 
-        p.setPen(QPen(fg_col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-
-        if self.kind == "mic":
-            p.drawRoundedRect(QRectF(15.0, 9.0, 8.0, 12.0), 4.0, 4.0)
-            p.drawArc(QRectF(12.0, 11.5, 14.0, 13.0), 180 * 16, 180 * 16)
-            p.drawLine(19, 25, 19, 28)
-            p.drawLine(15, 28, 23, 28)
-        else:
-            p.drawRoundedRect(QRectF(9.0, 13.0, 13.5, 12.0), 3.0, 3.0)
-            tri = QPainterPath()
-            tri.moveTo(23.5, 16.5)
-            tri.lineTo(29.0, 13.5)
-            tri.lineTo(29.0, 24.5)
-            tri.lineTo(23.5, 21.5)
-            tri.closeSubpath()
-            p.drawPath(tri)
+        ic_kind = "record" if self.kind == "mic" else "camera"
+        pm = make_menu_pixmap(ic_kind, fg_hex, size=19)
+        p.drawPixmap(QPointF((self.width() - 19.0) / 2.0, (self.height() - 19.0) / 2.0), pm)
 
 
 class DeviceCard(QFrame):
-    """Quiet Studio settings group row card with vector icon badge."""
+    """Linear / Quiet Studio settings group row card with crisp Lucide icon badge."""
 
     def __init__(self, kind: str, title: str, subtitle: str, checked: bool = True, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(78)
+        self.setMinimumHeight(76)
         self.setStyleSheet(
-            f"DeviceCard{{background-color:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
+            f"DeviceCard{{background-color:{C.bg_surface}; border:1px solid rgba(15, 23, 42, 0.08); border-radius:{R.md}px;}}"
+            f"DeviceCard:hover{{border:1px solid rgba(15, 23, 42, 0.15);}}"
         )
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 13, 14, 13)
+        layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(12)
 
-        badge = _AppleIconBadge(kind=kind, checked=checked, parent=self)
-        layout.addWidget(badge)
+        self.badge = _AppleIconBadge(kind=kind, checked=checked, parent=self)
+        layout.addWidget(self.badge)
 
         text_col = QVBoxLayout()
         text_col.setSpacing(2)
         text_col.setContentsMargins(0, 0, 0, 0)
 
         self.title_lbl = QLabel(title)
-        self.title_lbl.setStyleSheet(qss.label("ui", C.ink_primary) + " font-weight:600;")
+        self.title_lbl.setFont(crisp_font(13, bold=True))
+        self.title_lbl.setStyleSheet(f"color:{C.ink_primary}; background:transparent; border:none;")
         text_col.addWidget(self.title_lbl)
 
         self.sub_lbl = QLabel(subtitle)
-        self.sub_lbl.setStyleSheet(f"color:{C.ink_secondary}; font-family:{FONT_UI}; font-size:12px; line-height:135%;")
+        self.sub_lbl.setFont(crisp_font(12, bold=False))
+        self.sub_lbl.setStyleSheet(f"color:{C.ink_secondary}; background:transparent; border:none;")
         self.sub_lbl.setWordWrap(True)
         text_col.addWidget(self.sub_lbl)
 
         layout.addLayout(text_col, 1)
 
         self.toggle = AppleToggleSwitch(checked=checked, parent=self)
-        self.toggle.toggled.connect(badge.set_checked)
+        self.toggle.toggled.connect(self.badge.set_checked)
         layout.addWidget(self.toggle)
 
     def isChecked(self) -> bool:
@@ -352,7 +355,8 @@ class _PreviewCanvas(QWidget):
                     dy = (th - dh) / 2.0
                     p.drawImage(QRectF(dx, dy, dw, dh), self._qimage)
         else:
-            # Sleek dark slate gradient viewfinder placeholder with high-contrast iconography
+            # Sleek dark slate gradient viewfinder placeholder with crisp Lucide camera icon
+            from PySide6.QtCore import QPointF
             from PySide6.QtGui import QLinearGradient
             vf_grad = QLinearGradient(0, 0, self.width(), self.height())
             vf_grad.setColorAt(0.0, QColor("#1E293B"))
@@ -360,19 +364,16 @@ class _PreviewCanvas(QWidget):
             p.fillRect(rect, vf_grad)
             cx = self.width() / 2.0
             cy = self.height() / 2.0 - 8.0
-            p.setPen(QPen(QColor("#CBD5E1"), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(cx - 8.5, cy - 5.5, 13.0, 11.0), 2.5, 2.5)
-            lens = QPainterPath()
-            lens.moveTo(cx + 5.0, cy - 2.0)
-            lens.lineTo(cx + 9.0, cy - 4.5)
-            lens.lineTo(cx + 9.0, cy + 4.5)
-            lens.lineTo(cx + 5.0, cy + 2.0)
-            lens.closeSubpath()
-            p.drawPath(lens)
-            p.setPen(QColor("#E2E8F0"))
-            p.setFont(QFont("Microsoft YaHei UI", 8.5, QFont.Weight.DemiBold))
-            p.drawText(QRectF(0, cy + 9.0, self.width(), 18.0), Qt.AlignmentFlag.AlignCenter, self._placeholder_text)
+            cam_pm = make_menu_pixmap("camera", "#94A3B8", size=19)
+            p.drawPixmap(QPointF(cx - 9.5, cy - 9.5), cam_pm)
+            draw_crisp_text(
+                p,
+                QRectF(0.0, cy + 10.0, float(self.width()), 18.0),
+                Qt.AlignmentFlag.AlignCenter,
+                self._placeholder_text,
+                crisp_font(11, bold=False),
+                QColor("#CBD5E1"),
+            )
 
         p.setClipping(False)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -390,7 +391,7 @@ class _CameraPreviewBox(QFrame):
         super().__init__(parent)
         self.setFixedHeight(84)
         self.setStyleSheet(
-            f"_CameraPreviewBox{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:{R.md}px;}}"
+            f"_CameraPreviewBox{{background:{C.bg_surface}; border:1px solid rgba(15, 23, 42, 0.08); border-radius:{R.md}px;}}"
         )
         l = QHBoxLayout(self)
         l.setContentsMargins(14, 10, 14, 10)
@@ -405,13 +406,14 @@ class _CameraPreviewBox(QFrame):
         r_col.setSpacing(4)
         r_col.setContentsMargins(0, 0, 0, 0)
         r_col.addStretch()
-        self.lbl_cam_status = QLabel("● 正在连接摄像头...")
+        self.lbl_cam_status = QLabel(tr("cam_status_connecting"))
+        self.lbl_cam_status.setFont(crisp_font(12, bold=True))
         self.lbl_cam_status.setStyleSheet(
-            f"background:transparent; border:none; color:{C.ink_primary}; font-family:{FONT_UI}; font-size:13px; font-weight:600;"
+            f"background:transparent; border:none; color:{C.ink_primary};"
         )
         r_col.addWidget(self.lbl_cam_status)
 
-        self.lbl_cam_detail = QLabel("自动检测分辨率与镜头画面 · 支持双摄切换")
+        self.lbl_cam_detail = QLabel(tr("cam_detail_init"))
         self.lbl_cam_detail.setStyleSheet(
             f"background:transparent; border:none; color:{C.ink_tertiary}; font-family:{FONT_UI}; font-size:12px;"
         )
@@ -514,8 +516,9 @@ class _CameraPreviewBox(QFrame):
 
     def _apply_status(self, text: str, color: str, detail: str):
         self.lbl_cam_status.setText(text)
+        self.lbl_cam_status.setFont(crisp_font(12, bold=True))
         self.lbl_cam_status.setStyleSheet(
-            f"background:transparent; border:none; color:{color}; font-family:{FONT_UI}; font-size:12.5px; font-weight:600;"
+            f"background:transparent; border:none; color:{color};"
         )
         self.lbl_cam_detail.setText(detail)
 
@@ -660,7 +663,8 @@ class StartRecordingDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(8)
         self.lbl_dialog_title = QLabel(tr("settings_title") if self._settings_only else tr("start_title"))
-        self.lbl_dialog_title.setStyleSheet(qss.label("heading", C.ink_primary) + " font-weight:700;")
+        self.lbl_dialog_title.setFont(crisp_font(16, bold=True))
+        self.lbl_dialog_title.setStyleSheet(f"color:{C.ink_primary}; background:transparent; border:none;")
         header.addWidget(self.lbl_dialog_title)
         header.addStretch()
 
@@ -797,7 +801,8 @@ class StartRecordingDialog(QDialog):
 
         saved_cam_view = str(self.settings.get("camera_view") or "both")
         if saved_cam_view.startswith("dev_"):
-            self.combo_cam.addItem(f"独立设备 ({saved_cam_view})", saved_cam_view)
+            dev_lbl = f"External Device ({saved_cam_view})" if get_language() == "en" else f"独立设备 ({saved_cam_view})"
+            self.combo_cam.addItem(dev_lbl, saved_cam_view)
         for i in range(self.combo_cam.count()):
             if self.combo_cam.itemData(i) == saved_cam_view:
                 self.combo_cam.setCurrentIndex(i)
@@ -894,6 +899,7 @@ class StartRecordingDialog(QDialog):
         btn_row.addWidget(self.btn_start)
 
         main_layout.addLayout(btn_row)
+        apply_crisp_font_strategy(self)
 
     def _on_lang_selected(self, lang_code: str):
         set_language(lang_code, persist=True, notify=True)
@@ -1143,22 +1149,7 @@ class StartRecordingDialog(QDialog):
             event.accept()
 
     def _make_refresh_icon(self):
-        from PySide6.QtCore import QPointF
-        from PySide6.QtGui import QIcon, QPixmap
-        pm = QPixmap(30, 30)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(C.ink_secondary), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        # Clean circular refresh arc + arrowhead
-        p.drawArc(QRectF(6.0, 6.0, 18.0, 18.0), 40 * 16, 285 * 16)
-        p.drawLine(QPointF(21.5, 6.5), QPointF(22.5, 11.2))
-        p.drawLine(QPointF(22.5, 11.2), QPointF(17.5, 10.8))
-        p.end()
-        pm.setDevicePixelRatio(2.0)
-        return QIcon(pm)
+        return make_menu_icon("refresh", C.ink_secondary, size=15)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1171,13 +1162,13 @@ class StartRecordingDialog(QDialog):
         # 12px padding inset creates generous margin for clean soft ambient shadow
         card_rect = QRectF(12.0, 12.0, self.width() - 24.0, self.height() - 24.0)
 
-        # Soft cool slate ambient drop shadow
+        # Soft cool slate ambient drop shadow matching FlagshipPopupMenu
         painter.setPen(Qt.PenStyle.NoPen)
-        for inset, dy, alpha in [(9, 3, 4), (6, 2, 7), (3, 1, 10), (1, 1, 12)]:
+        for inset, dy, alpha in [(9, 4, 4), (6, 2, 7), (3, 1, 10), (1, 1, 13)]:
             sh_r = card_rect.adjusted(-float(inset), -float(inset) + float(dy), float(inset), float(inset) + float(dy))
             painter.setBrush(QColor(15, 23, 42, alpha))
-            painter.drawRoundedRect(sh_r, float(R.lg) + float(inset) * 0.6, float(R.lg) + float(inset) * 0.6)
+            painter.drawRoundedRect(sh_r, float(R.lg) + float(inset) * 0.5, float(R.lg) + float(inset) * 0.5)
 
         painter.setBrush(QColor(C.bg_canvas))
-        painter.setPen(QPen(QColor(C.line_strong), 1.0))
+        painter.setPen(QPen(QColor(15, 23, 42, 26), 1.0))
         painter.drawRoundedRect(card_rect, float(R.lg), float(R.lg))

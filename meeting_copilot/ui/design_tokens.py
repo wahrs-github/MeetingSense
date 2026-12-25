@@ -81,6 +81,31 @@ def speaker_color(index: int) -> Tuple[str, str]:
     return SPEAKER_COLORS[abs(int(index)) % len(SPEAKER_COLORS)]
 
 
+def speaker_avatar_chars(name: str) -> str:
+    """
+    Returns clean avatar initials for both Chinese and English names:
+    - '发言人 2' / 'Speaker 2' -> '2'
+    - 'Alex Chen' -> 'AC', 'Sarah' -> 'S'
+    - '张伟' -> '伟'
+    """
+    import re
+    clean = str(name or "").strip()
+    if not clean:
+        return "1"
+    m = re.fullmatch(r"(?:发言人|speaker)\s*(\d+)", clean, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+    # Contains CJK characters -> idiomatic last character (given name)
+    cjk = [ch for ch in clean if "\u4e00" <= ch <= "\u9fff"]
+    if cjk:
+        return cjk[-1]
+    # Latin / alphanumeric words -> uppercase 1-2 initials
+    words = [w for w in re.split(r"[\s._-]+", clean) if w]
+    if len(words) >= 2:
+        return (words[0][0] + words[-1][0]).upper()
+    return clean[0].upper()
+
+
 # ------------------------------------------------------------- typography
 FONT_UI = '"Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
 FONT_DISPLAY = '"Inter", "SF Pro Display", "Segoe UI Variable Display", "Segoe UI Semibold", "Microsoft YaHei UI", sans-serif'
@@ -281,6 +306,9 @@ def apply_global_style(app) -> None:
 
         f = QFont("Microsoft YaHei UI")
         f.setPixelSize(int(T.ui.size))
+        f.setStyleStrategy(
+            QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+        )
         app.setFont(f)
     except Exception:
         pass

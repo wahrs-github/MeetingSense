@@ -33,7 +33,8 @@ from meeting_copilot.i18n import (
     tr,
     unregister_language_listener,
 )
-from meeting_copilot.ui.design_tokens import FONT_UI, G, R, T, speaker_color
+from meeting_copilot.ui.design_tokens import FONT_UI, G, R, T, speaker_avatar_chars, speaker_color
+from meeting_copilot.ui.popup_menu import apply_crisp_font_strategy, crisp_font, make_menu_icon
 
 _STATUS_COLORS = {"active": G.success, "info": G.accent, "idle": "#5F6672"}
 
@@ -160,7 +161,14 @@ class LiveSubtitlesWindow(QWidget):
 
         self._init_ui()
         self._position_at_bottom()
-        register_language_listener(lambda _l: QTimer.singleShot(0, self.refresh_language))
+        self._lang_listener = lambda _l: QTimer.singleShot(0, self.refresh_language)
+        register_language_listener(self._lang_listener)
+
+    def closeEvent(self, event):
+        if getattr(self, "_lang_listener", None) is not None:
+            unregister_language_listener(self._lang_listener)
+            self._lang_listener = None
+        super().closeEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -204,7 +212,7 @@ class LiveSubtitlesWindow(QWidget):
     def _tr_css(self, is_pending: bool = False) -> str:
         tr_px = max(13, self._font_size - 2)
         if is_pending:
-            return f"color:{G.text_dim}; font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:12.5px; line-height:145%; background:transparent;"
+            return f"color:{G.text_dim}; font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:12px; line-height:145%; background:transparent;"
         return (
             f"color:#475569; font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:{tr_px}px;"
             f" font-weight:400; line-height:145%; background:transparent;"
@@ -223,6 +231,9 @@ class LiveSubtitlesWindow(QWidget):
             )
         if hasattr(self, "translation_label"):
             self.translation_label.setStyleSheet(self._tr_css(False))
+        if hasattr(self, "_tr_badge_col"):
+            top_pad = 6 if self._font_size >= 24 else (4 if self._font_size >= 20 else 2)
+            self._tr_badge_col.setContentsMargins(0, top_pad, 0, 0)
         if hasattr(self, "btn_font"):
             self.btn_font.setText("Aa")
             self.btn_font.setToolTip(
@@ -238,7 +249,27 @@ class LiveSubtitlesWindow(QWidget):
         self.set_font_size(nxt)
         self.font_size_changed.emit(nxt)
 
+    def _sync_hist_btn_style(self):
+        if not hasattr(self, "btn_hist"):
+            return
+        if self._history_expanded and len(self._recent_history) > 1:
+            self.btn_hist.setStyleSheet(
+                f"QPushButton{{background:#EFF6FF; color:{G.accent}; border:none; border-radius:6px;"
+                f" font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:12px; font-weight:600; padding:0 7px;}}"
+                f"QPushButton:hover{{background:#DBEAFE; color:{G.accent};}}"
+            )
+        else:
+            self.btn_hist.setStyleSheet(
+                f"QPushButton{{background:transparent; color:#64748B; border:none; border-radius:6px;"
+                f" font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:12px; font-weight:500; padding:0 7px;}}"
+                f"QPushButton:hover{{background:#F1F5F9; color:{G.accent};}}"
+            )
+
     def toggle_history_drawer(self):
+        if not self._history_expanded and len(self._recent_history) <= 1:
+            self._history_expanded = False
+            self._sync_hist_btn_style()
+            return
         self._history_expanded = not self._history_expanded
         self._refresh_history_drawer()
 
@@ -247,25 +278,28 @@ class LiveSubtitlesWindow(QWidget):
             return
         if not self._history_expanded or len(self._recent_history) <= 1:
             self.history_label.hide()
+            self._sync_hist_btn_style()
             self._adjust_height()
             return
         prev_items = self._recent_history[:-1][-3:]
+        colon = ": " if is_en_ui() else "："
         lines = []
         for it in prev_items:
             spk = html.escape(display_speaker_name(str(it.get("speaker") or "")))
             txt = html.escape(str(it.get("text") or ""))
             if len(txt) > 90:
                 txt = txt[:88] + "…"
-            lines.append(f"<span style='color:#6B7280;font-weight:600;'>{spk}：</span>{txt}")
+            lines.append(f"<span style='color:#6B7280;font-weight:600;'>{spk}{colon}</span>{txt}")
         self.history_label.setText("<br>".join(lines))
         self.history_label.show()
+        self._sync_hist_btn_style()
         self._adjust_height()
 
     def flash_bookmark_saved(self, ts_str: str):
         if not self.is_active_session:
             return
         self.status_label.setText(
-            f"★ Highlight saved ({ts_str})" if is_en_ui() else f"★ 已标记重点 ({ts_str})"
+            f"● Highlight saved ({ts_str})" if is_en_ui() else f"● 已标记重点 ({ts_str})"
         )
         self.status_label.setStyleSheet(
             f"color:#D97706; font-family:{FONT_UI}; font-size:{T.micro.size}px; font-weight:600; background:transparent;"
@@ -332,7 +366,7 @@ class LiveSubtitlesWindow(QWidget):
         self.refresh_language()
         self.set_default_avatar()
         self.translation_widget.hide()
-        self.setFixedHeight(88)
+        self.setFixedHeight(104)
         self._slide_restore_timer.stop()
         self._blink_timer.stop()
         if not self._has_custom_pos:
@@ -378,11 +412,11 @@ class LiveSubtitlesWindow(QWidget):
             self.subtitle_text.setText(f"{safe_txt}{c_tag}")
 
     def _init_ui(self):
-        self.setFixedWidth(780)
-        self.setFixedHeight(88)
+        self.setFixedWidth(796)
+        self.setFixedHeight(104)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(20, 14, 18, 14)
+        layout.setContentsMargins(26, 18, 24, 22)
         layout.setSpacing(12)
 
         # 1. Caption Text & Header Column (inline 24px avatar in header -> full-width bilingual text below!)
@@ -454,28 +488,8 @@ class LiveSubtitlesWindow(QWidget):
         self.btn_bookmark.setFixedSize(26, 24)
         self.btn_bookmark.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_bookmark.setToolTip("Mark Highlight (Ctrl+Alt+M)" if is_en_ui() else "标记重点 (Ctrl+Alt+M)")
-        from PySide6.QtCore import QPointF, QSize
-        from PySide6.QtGui import QIcon, QPainterPath
-        _spm = QPixmap(28, 28)
-        _spm.fill(Qt.GlobalColor.transparent)
-        _sp = QPainter(_spm)
-        _sp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        _star = QPainterPath()
-        for _k in range(10):
-            _ang = math.radians(-90 + _k * 36)
-            _rr = 10.5 if _k % 2 == 0 else 4.6
-            _pt = QPointF(14.0 + _rr * math.cos(_ang), 14.0 + _rr * math.sin(_ang))
-            if _k == 0:
-                _star.moveTo(_pt)
-            else:
-                _star.lineTo(_pt)
-        _star.closeSubpath()
-        _sp.setPen(QPen(QColor("#334155"), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        _sp.setBrush(Qt.BrushStyle.NoBrush)
-        _sp.drawPath(_star)
-        _sp.end()
-        _spm.setDevicePixelRatio(2.0)
-        self.btn_bookmark.setIcon(QIcon(_spm))
+        from PySide6.QtCore import QSize
+        self.btn_bookmark.setIcon(make_menu_icon("star", "#475569", size=14))
         self.btn_bookmark.setIconSize(QSize(14, 14))
         self.btn_bookmark.setStyleSheet(
             "QPushButton{background:transparent; border:none; border-radius:6px;}"
@@ -497,17 +511,18 @@ class LiveSubtitlesWindow(QWidget):
         from PySide6.QtWidgets import QFrame
         close_sep = QFrame(self)
         close_sep.setFixedSize(1, 13)
-        close_sep.setStyleSheet("background:rgba(15,23,42,0.12); border:none;")
+        close_sep.setStyleSheet("background:rgba(15,23,42,0.10); border:none;")
         header_row.addWidget(close_sep)
 
-        self.btn_close = QPushButton("✕")
+        self.btn_close = QPushButton("")
         self.btn_close.setFixedSize(24, 24)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.setToolTip(tr("sub_close_tip"))
+        self.btn_close.setIcon(make_menu_icon("x", "#64748B", size=14))
+        self.btn_close.setIconSize(QSize(14, 14))
         self.btn_close.setStyleSheet(
-            f"QPushButton{{background:transparent; color:#64748B; border:none; border-radius:6px;"
-            f" font-family:'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size:11.5px; font-weight:600;}}"
-            f"QPushButton:hover{{background:#FFE4E6; color:{G.rec};}}"
+            "QPushButton{background:transparent; border:none; border-radius:6px;}"
+            "QPushButton:hover{background:#FFE4E6;}"
         )
         self.btn_close.clicked.connect(self.close_by_user)
         header_row.addWidget(self.btn_close)
@@ -519,13 +534,13 @@ class LiveSubtitlesWindow(QWidget):
         self.history_label.setTextFormat(Qt.TextFormat.RichText)
         self.history_label.setWordWrap(True)
         self.history_label.setStyleSheet(
-            f"color:#6B7280; font-family:{FONT_UI}; font-size:12px; line-height:140%;"
-            " background:rgba(0,0,0,0.03); border-radius:6px; padding:4px 8px;"
+            f"color:#64748B; font-family:{FONT_UI}; font-size:12px; line-height:145%;"
+            " background:#F8FAFC; border:1px solid #EEF2F6; border-radius:8px; padding:6px 10px;"
         )
         self.history_label.hide()
         content_col.addWidget(self.history_label)
 
-        # Main Subtitle Sentence (Crisp, High-Legibility Apple & Feishu Typography)
+        # Main Subtitle Sentence (Crisp, High-Legibility Linear / Apple Typography)
         self.subtitle_text = QLabel(tr("sub_listening"))
         self.subtitle_text.setTextFormat(Qt.TextFormat.RichText)
         self.subtitle_text.setStyleSheet(
@@ -541,21 +556,25 @@ class LiveSubtitlesWindow(QWidget):
         self.translation_widget.hide()
         tr_lay = QHBoxLayout(self.translation_widget)
         tr_lay.setContentsMargins(0, 2, 0, 0)
-        tr_lay.setSpacing(6)
+        tr_lay.setSpacing(7)
 
         self.tr_badge = QLabel("EN" if is_en_ui() else "译")
-        self.tr_badge.setFixedSize(22, 18)
+        self.tr_badge.setFixedSize(24, 19)
         self.tr_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.tr_badge.setStyleSheet(
-            f"background: #E8F2FF; color: {G.accent}; border: 1px solid rgba(0, 122, 255, 0.2); border-radius: 4px; "
+            f"background: #EFF6FF; color: {G.accent}; border: none; border-radius: 5px; "
             f"font-family: {FONT_UI}; font-size: {T.micro.size}px; font-weight: 600;"
         )
-        tr_lay.addWidget(self.tr_badge)
+        self._tr_badge_col = QVBoxLayout()
+        top_pad = 6 if self._font_size >= 24 else (4 if self._font_size >= 20 else 2)
+        self._tr_badge_col.setContentsMargins(0, top_pad, 0, 0)
+        self._tr_badge_col.setSpacing(0)
+        self._tr_badge_col.addWidget(self.tr_badge, 0, Qt.AlignmentFlag.AlignTop)
+        self._tr_badge_col.addStretch()
+        tr_lay.addLayout(self._tr_badge_col)
 
         self.translation_label = QLabel("")
-        self.translation_label.setStyleSheet(
-            _TR_CSS
-        )
+        self.translation_label.setStyleSheet(self._tr_css(False))
         self.translation_label.setWordWrap(True)
         tr_lay.addWidget(self.translation_label, 1)
         content_col.addWidget(self.translation_widget)
@@ -630,7 +649,7 @@ class LiveSubtitlesWindow(QWidget):
         if screen:
             geom = screen.availableGeometry()
             x = geom.x() + (geom.width() - self.width()) // 2
-            y = geom.y() + geom.height() - 115
+            y = geom.y() + geom.height() - self.height() - 28
             self.move(x, y)
 
     def mousePressEvent(self, event):
@@ -676,11 +695,11 @@ class LiveSubtitlesWindow(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.drawEllipse(QRectF(1.0, 1.0, s - 2.0, s - 2.0))
         p.setPen(QColor("#FFFFFF"))
+        char = speaker_avatar_chars(speaker_name)
         af = QFont("Microsoft YaHei UI")
-        af.setPixelSize(int(s * 0.46))
+        af.setPixelSize(int(s * (0.37 if len(char) > 1 else 0.46)))
         af.setWeight(QFont.Weight.DemiBold)
         p.setFont(af)
-        char = speaker_name.strip()[-1:] if speaker_name.strip() else "发"
         p.drawText(QRectF(0, 0, s, s), Qt.AlignmentFlag.AlignCenter, char)
         p.end()
         pix.setDevicePixelRatio(dpr)
@@ -814,8 +833,8 @@ class LiveSubtitlesWindow(QWidget):
             h_tr_lbl = max(22, self.translation_label.heightForWidth(avail_w - 32))
             self.translation_label.setMinimumHeight(h_tr_lbl)
             h_tr = h_tr_lbl + 12
-        # Generous vertical budget: 28px margins + 24px header + 16px inter-row spacing = 68px+
-        target_h = max(92, min(340, 74 + h_hist + h_sub + h_tr))
+        # Generous vertical budget including outer ambient shadow pad (16px)
+        target_h = max(106, min(360, 90 + h_hist + h_sub + h_tr))
         if target_h != self.height():
             old_bottom = self.y() + self.height()
             self.setFixedHeight(target_h)
@@ -823,7 +842,7 @@ class LiveSubtitlesWindow(QWidget):
             if not self._has_custom_pos:
                 if screen:
                     geom = screen.availableGeometry()
-                    new_y = geom.y() + geom.height() - target_h - 30
+                    new_y = geom.y() + geom.height() - target_h - 28
                     self.move(self.x(), new_y)
             else:
                 min_y = screen.availableGeometry().y() + 10 if screen else 10
@@ -1105,16 +1124,16 @@ class LiveSubtitlesWindow(QWidget):
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         w, h = self.width(), self.height()
-        pill_rect = QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+        pill_rect = QRectF(9.0, 7.0, w - 18.0, h - 19.0)
 
-        # Cool ambient drop shadow elevation (zero warm/dirty tint)
+        # Silky 4-layer cool ambient drop shadow (matches FlagshipPopupMenu, strictly inside widget bounds)
         painter.setPen(Qt.PenStyle.NoPen)
-        for inset, dy, alpha in [(2.5, 2.0, 10), (1.0, 1.0, 16)]:
+        for inset, dy, alpha in [(7.0, 4.0, 4), (4.5, 2.5, 7), (2.2, 1.5, 11), (0.8, 0.8, 13)]:
             sh = pill_rect.adjusted(-inset, -inset + dy, inset, inset + dy)
             painter.setBrush(QColor(15, 23, 42, alpha))
-            painter.drawRoundedRect(sh, float(R.xl) + inset * 0.5, float(R.xl) + inset * 0.5)
+            painter.drawRoundedRect(sh, 18.0 + inset * 0.4, 18.0 + inset * 0.4)
 
-        # Solid crisp white surface (prevents Win32 layered-window ClearType alpha fringing) + cool 1px hairline
+        # Pure white surface + ultra-fine hairline border
         painter.setBrush(QColor(255, 255, 255, 255))
-        painter.setPen(QPen(QColor(203, 213, 225, 235), 1.0))
-        painter.drawRoundedRect(pill_rect, float(R.xl), float(R.xl))
+        painter.setPen(QPen(QColor(15, 23, 42, 24), 1.0))
+        painter.drawRoundedRect(pill_rect, 18.0, 18.0)

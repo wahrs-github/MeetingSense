@@ -9,6 +9,7 @@ Shared Flagship UI Popups for MeetingSense (Linear / macOS Sonoma Craft)
 """
 
 import re
+from collections import OrderedDict
 from typing import Callable, List, Optional, Tuple
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
@@ -16,6 +17,7 @@ from PySide6.QtGui import (
     QFont,
     QGuiApplication,
     QIcon,
+    QImage,
     QPainter,
     QPixmap,
 )
@@ -38,19 +40,105 @@ def _escape_qt_ampersand(text: str) -> str:
     return re.sub(r"(?<!&)&(?!&)", "&&", str(text or ""))
 
 
-def _crisp_font(px: int, bold: bool = False) -> QFont:
+def _crisp_font(px: int, bold: bool = False, family: str = "Microsoft YaHei UI") -> QFont:
     """
     Returns an explicitly anti-aliased QFont with NoSubpixelAntialias so text on
     WA_TranslucentBackground Win11 popups renders silk-smooth with zero GDI jaggedness
     and zero synthetic faux-bold on Microsoft YaHei UI.
     """
-    f = QFont("Microsoft YaHei UI")
-    f.setPixelSize(px)
+    f = QFont(family)
+    f.setPixelSize(int(px))
     f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
     f.setStyleStrategy(
         QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
     )
     return f
+
+
+crisp_font = _crisp_font
+
+
+_CRISP_TEXT_CACHE: "OrderedDict[tuple, QImage]" = OrderedDict()
+_CRISP_TEXT_CACHE_MAX = 160
+
+
+def draw_crisp_text(
+    painter: QPainter,
+    rect: QRectF,
+    flags: Qt.AlignmentFlag,
+    text: str,
+    font: QFont,
+    color: QColor,
+) -> None:
+    """
+    Renders zero-ClearType, macOS Retina-grade grayscale anti-aliased text onto any
+    WA_TranslucentBackground widget by rasterizing into a cached HiDPI Format_ARGB32_Premultiplied
+    QImage (bypassing Qt6 Windows QBackingStore GDI/ClearType RGB subpixel fringing).
+    """
+    txt = str(text or "")
+    if not txt:
+        return
+    w = max(1, int(round(rect.width())))
+    h = max(1, int(round(rect.height())))
+    dev = painter.device()
+    try:
+        dpr = max(2.0, float(dev.devicePixelRatioF())) if dev is not None else 2.0
+    except Exception:
+        scr = QGuiApplication.primaryScreen()
+        dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
+    dpr_k = round(dpr, 2)
+    qc = QColor(color)
+    key = (
+        txt,
+        font.family(),
+        font.pixelSize(),
+        font.pointSize(),
+        int(font.weight()),
+        qc.rgba(),
+        w,
+        h,
+        int(flags),
+        dpr_k,
+    )
+    img = _CRISP_TEXT_CACHE.get(key)
+    if img is not None:
+        _CRISP_TEXT_CACHE.move_to_end(key)
+    else:
+        pw = max(1, int(round(w * dpr_k)))
+        ph = max(1, int(round(h * dpr_k)))
+        img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr_k)
+        img.fill(Qt.GlobalColor.transparent)
+        ip = QPainter(img)
+        ip.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        ip.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        ip.setPen(qc)
+        ip.setFont(font)
+        ip.drawText(QRectF(0.0, 0.0, float(w), float(h)), flags, txt)
+        ip.end()
+        _CRISP_TEXT_CACHE[key] = img
+        if len(_CRISP_TEXT_CACHE) > _CRISP_TEXT_CACHE_MAX:
+            _CRISP_TEXT_CACHE.popitem(last=False)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.drawImage(rect.topLeft(), img)
+    painter.restore()
+
+
+def apply_crisp_font_strategy(root: QWidget) -> None:
+    """Applies PreferAntialias | NoSubpixelAntialias to a frameless translucent window and its descendants."""
+    try:
+        strategy = QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
+        rf = QFont(root.font())
+        rf.setStyleStrategy(strategy)
+        root.setFont(rf)
+        for child in root.findChildren(QWidget):
+            cf = QFont(child.font())
+            cf.setStyleStrategy(strategy)
+            child.setFont(cf)
+    except Exception:
+        pass
 
 
 # Authentic Lucide 24x24 SVG icon inner paths (MIT licensed, refined 1.75 stroke weight)
@@ -171,17 +259,84 @@ _LUCIDE_PATHS = {
         '<circle cx="10" cy="13" r="1.5"/><path d="m20 17-3.5-3.5a1.5 1.5 0 0 0-2.1 0L9 19"/>'
     ),
     "check": '<path d="M20 6 9 17l-5-5"/>',
+    "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+    "alert": (
+        '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>'
+        '<path d="M12 9v4"/><path d="M12 17h.01"/>'
+    ),
+    "info": (
+        '<circle cx="12" cy="12" r="10"/>'
+        '<path d="M12 16v-4"/><path d="M12 8h.01"/>'
+    ),
+    "search": (
+        '<circle cx="11" cy="11" r="8"/>'
+        '<path d="m21 21-4.3-4.3"/>'
+    ),
+    "play": '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>',
+    "pause": (
+        '<rect x="6" y="4" width="4" height="16" rx="1.2" fill="currentColor" stroke="none"/>'
+        '<rect x="14" y="4" width="4" height="16" rx="1.2" fill="currentColor" stroke="none"/>'
+    ),
+    "volume": (
+        '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/>'
+        '<path d="M16 9a5 5 0 0 1 0 6"/>'
+        '<path d="M19.364 18.364a9 9 0 0 0 0-12.728"/>'
+    ),
+    "volume_mute": (
+        '<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/>'
+        '<line x1="22" x2="16" y1="9" y2="15"/>'
+        '<line x1="16" x2="22" y1="9" y2="15"/>'
+    ),
+    "sparkles": (
+        '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>'
+    ),
+    "chevron_down": '<path d="m6 9 6 6 6-6"/>',
+    "chevron_right": '<path d="m9 18 6-6-6-6"/>',
+    "upload": (
+        '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+        '<polyline points="17 8 12 3 7 8"/>'
+        '<line x1="12" x2="12" y1="3" y2="15"/>'
+    ),
+    "download": (
+        '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+        '<polyline points="7 10 12 15 17 10"/>'
+        '<line x1="12" x2="12" y1="15" y2="3"/>'
+    ),
+    "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    "video": (
+        '<path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/>'
+        '<rect x="2" y="6" width="14" height="12" rx="2"/>'
+    ),
+    "user_plus": (
+        '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>'
+        '<circle cx="9" cy="7" r="4"/>'
+        '<line x1="19" x2="19" y1="8" y2="14"/>'
+        '<line x1="22" x2="16" y1="11" y2="11"/>'
+    ),
+    "shield": (
+        '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>'
+        '<path d="m9 12 2 2 4-4"/>'
+    ),
+    "star_filled": '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" fill="currentColor"/>',
 }
 
 _ICON_CACHE: dict = {}
 _PIXMAP_CACHE: dict = {}
 
 
-def make_menu_pixmap(kind: str, color_hex: str, size: int = 15) -> QPixmap:
-    """Renders a razor-sharp Lucide 24x24 SVG QPixmap at exact native screen DPR."""
+def make_menu_pixmap(
+    kind: str,
+    color_hex: str,
+    size: int = 15,
+    pad_left: int = 0,
+    pad_right: int = 0,
+) -> QPixmap:
+    """Renders a razor-sharp Lucide 24x24 SVG QPixmap at exact native screen DPR with optional horizontal breathing pad."""
     scr = QGuiApplication.primaryScreen()
     dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
-    cache_key = (kind, color_hex, size, round(dpr, 2))
+    pl = max(0, int(pad_left))
+    pr = max(0, int(pad_right))
+    cache_key = (kind, color_hex, size, pl, pr, round(dpr, 2))
     cached = _PIXMAP_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -194,29 +349,38 @@ def make_menu_pixmap(kind: str, color_hex: str, size: int = 15) -> QPixmap:
         f'{inner}</svg>'
     ).encode("utf-8")
 
-    px = max(16, int(round(size * dpr)))
-    pm = QPixmap(px, px)
+    icon_px = max(12, int(round(size * dpr)))
+    total_w_px = max(icon_px, int(round((size + pl + pr) * dpr)))
+    pm = QPixmap(total_w_px, icon_px)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     renderer = QSvgRenderer(svg_xml)
-    renderer.render(p, QRectF(0.0, 0.0, float(px), float(px)))
+    renderer.render(p, QRectF(float(pl) * dpr, 0.0, float(icon_px), float(icon_px)))
     p.end()
     pm.setDevicePixelRatio(dpr)
     _PIXMAP_CACHE[cache_key] = pm
     return pm
 
 
-def make_menu_icon(kind: str, color_hex: str, size: int = 16) -> QIcon:
+def make_menu_icon(
+    kind: str,
+    color_hex: str,
+    size: int = 16,
+    pad_left: int = 0,
+    pad_right: int = 0,
+) -> QIcon:
     """Renders razor-sharp Lucide 24x24 SVG QIcon at exact native screen DPR."""
     scr = QGuiApplication.primaryScreen()
     dpr = max(2.0, float(scr.devicePixelRatio())) if scr else 2.0
-    cache_key = (kind, color_hex, size, round(dpr, 2))
+    pl = max(0, int(pad_left))
+    pr = max(0, int(pad_right))
+    cache_key = (kind, color_hex, size, pl, pr, round(dpr, 2))
     cached = _ICON_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    icon = QIcon(make_menu_pixmap(kind, color_hex, size=size))
+    icon = QIcon(make_menu_pixmap(kind, color_hex, size=size, pad_left=pl, pad_right=pr))
     _ICON_CACHE[cache_key] = icon
     return icon
 
@@ -553,17 +717,16 @@ class FlagshipAlertDialog(QDialog):
         top.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         badge = QLabel(card)
-        badge.setFixedSize(36, 36)
+        badge.setFixedSize(38, 38)
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if tone == "danger":
-            bg_c, fg_c, sym = _LC.rec_tint, G.rec, "!"
+            bg_c, fg_c, ic_kind = _LC.rec_tint, G.rec, "alert"
         elif tone == "warning":
-            bg_c, fg_c, sym = _LC.warning_tint, G.warning, "!"
+            bg_c, fg_c, ic_kind = _LC.warning_tint, G.warning, "alert"
         else:
-            bg_c, fg_c, sym = _LC.accent_tint, _LC.accent, "i"
-        badge.setText(sym)
-        badge.setFont(_crisp_font(16, bold=True))
-        badge.setStyleSheet(f"background:{bg_c}; color:{fg_c}; border-radius:18px;")
+            bg_c, fg_c, ic_kind = _LC.accent_tint, _LC.accent, "info"
+        badge.setPixmap(make_menu_pixmap(ic_kind, fg_c, size=18))
+        badge.setStyleSheet(f"background:{bg_c}; border-radius:19px;")
         top.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
 
         txt_col = QVBoxLayout()
