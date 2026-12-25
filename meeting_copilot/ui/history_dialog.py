@@ -3119,6 +3119,7 @@ class HistoryDialog(QDialog):
     _minutes_stream_sig = Signal(str, str, str)
     _minutes_stage_sig = Signal(str, str, str)
     _ask_ai_done = Signal(str, bool, str)
+    _ask_ai_chunk = Signal(str, str)
     _ask_sugg_ready = Signal(str, str, str)
 
     def __init__(self, parent=None, focus_session_id: Optional[str] = None, on_start_recording: Optional[Callable] = None):
@@ -3158,11 +3159,16 @@ class HistoryDialog(QDialog):
         self._minutes_stream_sig.connect(self.on_minutes_stream_chunk)
         self._minutes_stage_sig.connect(self.on_minutes_stage_changed)
         self._ask_ai_done.connect(self._on_ask_ai_done)
+        self._ask_ai_chunk.connect(self._on_ask_ai_chunk)
         self._ask_sugg_ready.connect(self._on_ask_sugg_ready)
         self._ask_ai_state: Dict[str, Dict] = {}
         self._ask_ai_cache: Dict[str, Dict] = {}
         self._ask_ai_pending: Dict[str, str] = {}
+        self._ask_ai_stream_buf: Dict[str, str] = {}
         self._ask_ai_errors: Dict[str, str] = {}
+        self._ask_stream_browser = None
+        self._ask_stream_hdr_lbl = None
+        self._ask_stream_sid: str = ""
         self._ask_drawer_open: bool = False
         self._pre_drawer_width: Optional[int] = None
         self._import_progress_dlg: Optional[WinProgressDialog] = None
@@ -3859,6 +3865,7 @@ class HistoryDialog(QDialog):
                     self._ask_ai_state.pop(sid, None)
                     self._ask_ai_cache.pop(sid, None)
                     self._ask_ai_pending.pop(sid, None)
+                    self._ask_ai_stream_buf.pop(sid, None)
                     self._ask_ai_errors.pop(sid, None)
                     remove_history_items({sid})
                     self.history_items = load_history()
@@ -6130,6 +6137,11 @@ class HistoryDialog(QDialog):
         err_msg = self._ask_ai_errors.get(sid, "")
         is_pending = bool(pending_q)
 
+        # Reset active streaming widget references before rebuilding
+        self._ask_stream_browser = None
+        self._ask_stream_hdr_lbl = None
+        self._ask_stream_sid = ""
+
         # Clear existing items
         lay = self._ask_messages_layout
         while lay.count():
@@ -6308,25 +6320,58 @@ class HistoryDialog(QDialog):
                 lay.addWidget(card)
 
         if is_pending:
+            stream_md = self._ask_ai_stream_buf.get(sid, "")
             think_card = QFrame()
+            think_card.setObjectName("ask_ai_stream_card")
+            think_card.setMaximumWidth(322)
             think_card.setStyleSheet(
-                f"QFrame{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:10px;}}"
+                f"QFrame#ask_ai_stream_card{{background:{C.bg_surface}; border:1px solid {C.line_subtle}; border-radius:10px;}}"
             )
-            tl = QHBoxLayout(think_card)
-            tl.setContentsMargins(12, 10, 12, 10)
-            tl.setSpacing(8)
+            tcl = QVBoxLayout(think_card)
+            tcl.setContentsMargins(12, 10, 12, 10)
+            tcl.setSpacing(6)
+
+            hdr_row = QHBoxLayout()
+            hdr_row.setContentsMargins(0, 0, 0, 0)
+            hdr_row.setSpacing(6)
             sp = QLabel()
             sp.setFixedSize(14, 14)
             sp.setPixmap(make_menu_pixmap("sparkles", C.accent, size=13))
             sp.setStyleSheet("background:transparent; border:none;")
-            tl.addWidget(sp)
+            hdr_row.addWidget(sp)
             t_msg = _label(
-                "Thinking locally with Qwen..." if en else "本地大模型正在结合会议记录思考中...",
-                12,
-                C.ink_secondary,
-                500,
+                ("Generating..." if stream_md else "Thinking with local AI...")
+                if en else
+                ("正在生成回答..." if stream_md else "正在结合会议记录思考中..."),
+                11.5,
+                C.accent if stream_md else C.ink_secondary,
+                600 if stream_md else 500,
             )
-            tl.addWidget(t_msg, 1)
+            hdr_row.addWidget(t_msg, 1)
+            tcl.addLayout(hdr_row)
+
+            s_browser = _AutoHeightBrowser(min_height=24)
+            s_browser.setMaximumWidth(296)
+            s_browser.anchorClicked.connect(self._on_rich_anchor_clicked)
+            bf = QFont("Microsoft YaHei UI")
+            bf.setPixelSize(12.5)
+            s_browser.document().setDefaultFont(bf)
+            s_browser.document().setDocumentMargin(1)
+            s_browser.document().setTextWidth(292.0)
+            s_browser.setStyleSheet(
+                f"QTextBrowser{{background:transparent; color:{C_TEXT}; border:none; padding:0;"
+                f" selection-background-color:{C.accent_tint};}}"
+            )
+            if stream_md:
+                s_browser.setHtml(_md_to_html(stream_md))
+                s_browser._sync_height()
+            else:
+                s_browser.hide()
+            tcl.addWidget(s_browser)
+
+            self._ask_stream_browser = s_browser
+            self._ask_stream_hdr_lbl = t_msg
+            self._ask_stream_sid = sid
             lay.addWidget(think_card)
         elif err_msg:
             err_card = QFrame()
@@ -6366,6 +6411,7 @@ class HistoryDialog(QDialog):
         updated_history = list(prior_history) + [{"role": "user", "content": q, "ts": now_hm}]
         self._persist_session_qa_history(sid, updated_history)
         self._ask_ai_pending[sid] = q
+        self._ask_ai_stream_buf[sid] = ""
         self._refresh_ask_drawer()
 
         title_s = derive_meeting_title(data)
@@ -6373,6 +6419,12 @@ class HistoryDialog(QDialog):
         groups = list(self._groups or clean_transcripts(data.get("transcripts") or []))
         slides = list(data.get("slides") or [])
         min_content, _ = load_meeting_minutes_content(data, auto_generate=False)
+
+        def _on_stream_delta(partial_md: str):
+            try:
+                self._ask_ai_chunk.emit(sid, str(partial_md))
+            except RuntimeError:
+                pass
 
         def _bg_ask():
             try:
@@ -6385,6 +6437,7 @@ class HistoryDialog(QDialog):
                     minutes_md=str(min_content or ""),
                     language=lang_s,
                     chat_history=prior_history,
+                    on_delta=_on_stream_delta,
                 )
             except Exception as exc:
                 ok, ans = False, (f"Local AI request failed: {exc}" if lang_s == "en" else f"本地 AI 追问失败：{exc}")
@@ -6395,9 +6448,35 @@ class HistoryDialog(QDialog):
 
         threading.Thread(target=_bg_ask, daemon=True, name="AskMeetingLLM").start()
 
+    @Slot(str, str)
+    def _on_ask_ai_chunk(self, session_id: str, partial_md: str):
+        if session_id not in self._ask_ai_pending:
+            return
+        self._ask_ai_stream_buf[session_id] = partial_md
+        if (
+            self._ask_stream_sid == session_id
+            and self._ask_stream_browser is not None
+        ):
+            try:
+                if self._ask_stream_hdr_lbl is not None:
+                    en = is_english()
+                    self._ask_stream_hdr_lbl.setText("Generating..." if en else "正在生成回答...")
+                    self._ask_stream_hdr_lbl.setStyleSheet(
+                        f"color:{C.accent}; font-family:{FONT}; font-size:11.5px; font-weight:600; background:transparent; border:none;"
+                    )
+                if self._ask_stream_browser.isHidden():
+                    self._ask_stream_browser.show()
+                self._ask_stream_browser.setHtml(_md_to_html(partial_md))
+                self._ask_stream_browser._sync_height()
+                self._scroll_ask_drawer_bottom()
+            except RuntimeError:
+                self._ask_stream_browser = None
+                self._ask_stream_hdr_lbl = None
+
     @Slot(str, bool, str)
     def _on_ask_ai_done(self, session_id: str, ok: bool, answer_md: str):
         self._ask_ai_pending.pop(session_id, None)
+        self._ask_ai_stream_buf.pop(session_id, None)
         target_data = None
         if self._current and str(self._current.get("session_id") or self._current.get("session_dir") or "") == session_id:
             target_data = self._current

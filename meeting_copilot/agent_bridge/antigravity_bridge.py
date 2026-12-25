@@ -2348,6 +2348,8 @@ def ask_meeting_local_llm(
     minutes_md: str = "",
     language: str = "zh",
     chat_history: Optional[List[Dict[str, str]]] = None,
+    on_delta: Optional[Callable[[str], None]] = None,
+    throttle_sec: float = 0.06,
 ) -> Tuple[bool, str]:
     """
     Answers a user follow-up question strictly grounded in the current meeting's
@@ -2423,26 +2425,77 @@ def ask_meeting_local_llm(
     messages.append({"role": "user", "content": q})
 
     import json
+    import time
     import urllib.request
-    payload = json.dumps({
+    use_stream = on_delta is not None
+    payload_obj = {
         "messages": messages,
         "temperature": 0.2,
         "max_tokens": 900,
         "cache_prompt": True,
-    }).encode("utf-8")
+    }
+    if use_stream:
+        payload_obj["stream"] = True
+    payload = json.dumps(payload_obj).encode("utf-8")
+
+    headers = {"Content-Type": "application/json"}
+    if use_stream:
+        headers["Accept"] = "text/event-stream"
 
     req = urllib.request.Request(
         f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
-        with llama_request_guard():
-            with _urlopen_local(req, timeout=120.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        content = str(data["choices"][0]["message"].get("content") or "").strip()
-        content = _strip_streaming_think(content).strip()
+        if use_stream:
+            raw_chunks: List[str] = []
+            last_emit = 0.0
+            last_emitted_len = 0
+            with llama_request_guard():
+                with _urlopen_local(req, timeout=120.0) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            evt = json.loads(data_str)
+                        except Exception:
+                            continue
+                        choices = evt.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        piece = delta.get("content")
+                        if not piece:
+                            continue
+                        raw_chunks.append(str(piece))
+                        now_m = time.monotonic()
+                        if (now_m - last_emit) >= throttle_sec:
+                            clean_now = _strip_streaming_think("".join(raw_chunks))
+                            if len(clean_now) > last_emitted_len:
+                                last_emit = now_m
+                                last_emitted_len = len(clean_now)
+                                try:
+                                    on_delta(clean_now)
+                                except Exception:
+                                    pass
+            content = _strip_streaming_think("".join(raw_chunks)).strip()
+            if content and len(content) > last_emitted_len:
+                try:
+                    on_delta(content)
+                except Exception:
+                    pass
+        else:
+            with llama_request_guard():
+                with _urlopen_local(req, timeout=120.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = str(data["choices"][0]["message"].get("content") or "").strip()
+            content = _strip_streaming_think(content).strip()
         if not content:
             return False, "No response generated." if is_en else "本地模型未返回有效内容。"
         return True, content
