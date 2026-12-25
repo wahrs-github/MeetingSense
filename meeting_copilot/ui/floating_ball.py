@@ -248,6 +248,7 @@ class DesktopFloatingBall(QWidget):
         self._drag_pos = QPoint()
         self._idle_pos: Optional[QPoint] = None
         self._pre_record_center: Optional[QPoint] = None
+        self._record_anchor: str = "right"
         self._moved_while_recording: bool = False
         self.is_dragging = False
         self._hover_zone = None  # "sub", "pause", "stop", or None
@@ -341,6 +342,15 @@ class DesktopFloatingBall(QWidget):
     def _setup_initial_geometry(self):
         self.relocate_to_default_position()
 
+    def _set_geometry_atomic(self, x: int, y: int, w: int, h: int):
+        """Updates position AND size in one atomic Win32 SetWindowPos (no 2-step jump/flash)."""
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        self.setMinimumSize(1, 1)
+        self.setMaximumSize(16777215, 16777215)
+        self.setGeometry(x, y, w, h)
+        self.setMinimumSize(w, h)
+        self.setMaximumSize(w, h)
+
     def relocate_to_default_position(self):
         """Emergency recovery: brings floating ball back to its default visible anchor."""
         if getattr(self, "_snap_anim", None) is not None:
@@ -353,8 +363,7 @@ class DesktopFloatingBall(QWidget):
             tx, ty = geom.x() + geom.width() - w - 18, geom.y() + (geom.height() // 2) - 80
         else:
             tx, ty = 1200, 400
-        self.setFixedSize(int(w), int(h))
-        self.move(int(tx), int(ty))
+        self._set_geometry_atomic(tx, ty, w, h)
         self.show()
         self.raise_()
         self.pulse(3000)
@@ -449,6 +458,9 @@ class DesktopFloatingBall(QWidget):
             if prev_state == "idle":
                 self._pre_record_center = QPoint(old_center_x, old_center_y)
                 self._moved_while_recording = False
+                self._record_anchor = "right" if near_right else ("left" if near_left else "center")
+            elif self._moved_while_recording:
+                self._record_anchor = "right" if near_right else ("left" if near_left else "center")
             new_w, new_h = (178, 46) if new_state == "finalizing" else (262, 46)
             if new_state == "recording":
                 if prev_state == "idle":
@@ -468,20 +480,24 @@ class DesktopFloatingBall(QWidget):
                 self.sec_timer.stop()
                 self.set_silence_warning(False)
 
-            # Anchor strictly in-place: right-edge expands left, left-edge expands right, mid-screen expands centered
-            if near_right:
+            # Anchor consistently across recording -> paused -> finalizing using the locked anchor mode
+            anchor = getattr(self, "_record_anchor", "right")
+            if anchor == "right":
                 new_x = old_right - new_w
-            elif near_left:
+            elif anchor == "left":
                 new_x = old_x
             else:
-                new_x = old_center_x - new_w // 2
+                base_cx = (
+                    self._pre_record_center.x()
+                    if (self._pre_record_center is not None and not self._moved_while_recording)
+                    else old_center_x
+                )
+                new_x = base_cx - new_w // 2
             new_y = old_center_y - new_h // 2
             new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
             new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
-            self.setFixedSize(int(new_w), int(new_h))
-            self.move(int(new_x), int(new_y))
+            self._set_geometry_atomic(new_x, new_y, new_w, new_h)
             self.raise_()
-            QTimer.singleShot(0, self._ensure_within_screen_bounds)
         else:
             self.sec_timer.stop()
             self.anim_timer.stop()
@@ -490,13 +506,14 @@ class DesktopFloatingBall(QWidget):
             self._silent_sec = 0
             self.set_silence_warning(False)
             new_w, new_h = 56, 56
+            anchor = getattr(self, "_record_anchor", "right")
             if self._pre_record_center is not None and not self._moved_while_recording:
                 new_x = self._pre_record_center.x() - new_w // 2
                 new_y = self._pre_record_center.y() - new_h // 2
-            elif near_right:
+            elif anchor == "right" or near_right:
                 new_x = old_right - new_w
                 new_y = old_center_y - new_h // 2
-            elif near_left:
+            elif anchor == "left" or near_left:
                 new_x = old_x
                 new_y = old_center_y - new_h // 2
             else:
@@ -506,9 +523,7 @@ class DesktopFloatingBall(QWidget):
             self._moved_while_recording = False
             new_x = max(geom.x() + margin, min(new_x, geom.x() + geom.width() - new_w - margin))
             new_y = max(geom.y() + margin, min(new_y, geom.y() + geom.height() - new_h - margin))
-            self.setFixedSize(int(new_w), int(new_h))
-            self.move(int(new_x), int(new_y))
-            QTimer.singleShot(0, self._ensure_within_screen_bounds)
+            self._set_geometry_atomic(new_x, new_y, new_w, new_h)
 
         remove_win11_border(self)
         self.update()
