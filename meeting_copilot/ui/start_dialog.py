@@ -862,13 +862,24 @@ class StartRecordingDialog(QDialog):
         self.cb_ocr_slides.setStyleSheet(chk_style)
         opts_grid.addWidget(self.cb_ocr_slides, 1, 0)
 
-        # Remember choice (4th item completes the balanced 2x2 grid — zero left-rail misalignment!)
+        rec_vid_lbl = "Save meeting video" if get_language() == "en" else "保存会议录像"
+        self.cb_record_video = QCheckBox(rec_vid_lbl)
+        self.cb_record_video.setToolTip(
+            "Save camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
+            if get_language() == "en" else
+            "开启摄像头时同步保存录像文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
+        )
+        self.cb_record_video.setChecked(bool(self.settings.get("enable_video_recording", False)))
+        self.cb_record_video.setEnabled(self.card_cam.isChecked())
+        self.cb_record_video.setStyleSheet(chk_style)
+        opts_grid.addWidget(self.cb_record_video, 1, 1)
+
         rem_short = "Remember && auto-start" if get_language() == "en" else "记住选择，下次直接开始"
         self.cb_remember = QCheckBox(rem_short)
         self.cb_remember.setToolTip(tr("chk_remember"))
         self.cb_remember.setChecked(self.settings.get("remember_choice", False))
         self.cb_remember.setStyleSheet(chk_style)
-        opts_grid.addWidget(self.cb_remember, 1, 1)
+        opts_grid.addWidget(self.cb_remember, 2, 0, 1, 2)
         main_layout.addWidget(opts_card)
 
         main_layout.addStretch()
@@ -929,6 +940,13 @@ class StartRecordingDialog(QDialog):
         self.cb_system_audio.setText(tr("chk_sys_audio"))
         self.cb_screen_capture.setText(tr("chk_screen_capture"))
         self.cb_ocr_slides.setText(tr("chk_auto_ocr"))
+        if hasattr(self, "cb_record_video"):
+            self.cb_record_video.setText("Save meeting video" if get_language() == "en" else "保存会议录像")
+            self.cb_record_video.setToolTip(
+                "Save camera video (MP4) when camera is enabled; off saves disk space while keeping face avatars & whiteboard capture"
+                if get_language() == "en" else
+                "开启摄像头时同步保存录像文件（关闭仍可正常识别人脸头像与抓拍板书，更省磁盘空间）"
+            )
         self.cb_remember.setText("Remember && auto-start" if get_language() == "en" else "记住选择，下次直接开始")
         self.cb_remember.setToolTip(tr("chk_remember"))
         self.btn_cancel.setText(tr("cancel"))
@@ -1057,6 +1075,8 @@ class StartRecordingDialog(QDialog):
     def _on_cam_toggled(self, checked: bool):
         if hasattr(self, "cam_preview"):
             self.cam_preview.set_active(checked)
+        if hasattr(self, "cb_record_video"):
+            self.cb_record_video.setEnabled(bool(checked))
 
     def _on_cam_view_changed(self, idx: int):
         if hasattr(self, "cam_preview"):
@@ -1111,6 +1131,7 @@ class StartRecordingDialog(QDialog):
         self._stop_preview_resources()
         self.settings["enable_microphone"] = mic_on
         self.settings["enable_camera"] = cam_on
+        self.settings["enable_video_recording"] = bool(self.cb_record_video.isChecked())
         self.settings["audio_device"] = self.combo_mic.currentData() or ""
         self.settings["camera_view"] = self.combo_cam.currentData() or "both"
         self.settings["enable_screen_capture"] = screen_on
@@ -1136,6 +1157,7 @@ class StartRecordingDialog(QDialog):
             "slide_source": "screen" if screen_on else "camera",
             "system_audio": self.cb_system_audio.isChecked(),
             "auto_ocr_slides": self.cb_ocr_slides.isChecked(),
+            "record_video": bool(self.card_cam.isChecked() and self.cb_record_video.isChecked()),
         }
 
     def mousePressEvent(self, event):

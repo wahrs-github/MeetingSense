@@ -493,6 +493,7 @@ class MeetingCopilotApp:
                     auto_ocr_slides=opts.get("auto_ocr_slides", self.settings.get("enable_ocr_slides", True)),
                     screen_capture=opts.get("screen_capture", self.settings.get("enable_screen_capture", False)),
                     slide_source=opts.get("slide_source"),
+                    record_video=opts.get("record_video", self.settings.get("enable_video_recording", False)),
                 )
         else:
             screen_pref = bool(
@@ -509,6 +510,7 @@ class MeetingCopilotApp:
                 auto_ocr_slides=self.settings.get("enable_ocr_slides", self.settings.get("auto_ocr_slides", True)),
                 screen_capture=screen_pref,
                 slide_source="screen" if screen_pref else "camera",
+                record_video=bool(self.settings.get("enable_video_recording", False)),
             )
 
     def _rollback_failed_start(self, err: Exception):
@@ -560,6 +562,7 @@ class MeetingCopilotApp:
         auto_ocr_slides: Optional[bool] = None,
         slide_source: Optional[str] = None,
         screen_capture: Optional[bool] = None,
+        record_video: Optional[bool] = None,
     ):
         if self.floating_ball.state != "idle" or self._shutting_down:
             return
@@ -632,6 +635,8 @@ class MeetingCopilotApp:
                 dev_idx = 0
             chosen_view = "both"
 
+        if record_video is None:
+            record_video = bool(self.settings.get("enable_video_recording", False))
         vr = None
         if cam:
             mirror_pref = self.settings.get("camera_mirror", True)
@@ -647,6 +652,7 @@ class MeetingCopilotApp:
                 fps=24,
                 camera_view=chosen_view,
                 unmirror=mirror_pref,
+                record_to_file=bool(record_video),
             )
             vr.on_preview_frame = lambda rgb: self.bus.preview_frame_ready.emit(rgb)
             vr.start()

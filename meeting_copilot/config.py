@@ -121,6 +121,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "remember_choice": False,
     "enable_microphone": True,
     "enable_camera": True,
+    "enable_video_recording": False,
     "enable_system_audio": True,
     "enable_screen_capture": False,
     "audio_device": None,

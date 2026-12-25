@@ -1017,12 +1017,14 @@ class VideoRecorderCV:
         fps: int = 24,
         camera_view: str = "both",
         unmirror: bool = True,
+        record_to_file: bool = True,
     ):
         self.output_mp4 = Path(output_mp4)
         self.device_index = int(device_index)
         self.fps = fps
         self.camera_view = camera_view if camera_view in ("both", "cam1", "cam2") else "both"
         self.unmirror = bool(unmirror)
+        self.record_to_file = bool(record_to_file)
 
         self.is_recording = False
         self.is_paused = False
@@ -1177,9 +1179,13 @@ class VideoRecorderCV:
                 self.width, self.height = actual_w, actual_h
                 full_first = None
 
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer = cv2.VideoWriter(str(self.output_mp4), fourcc, self.fps, (self.width, self.height))
-            writer_ok = writer.isOpened()
+            if self.record_to_file:
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer = cv2.VideoWriter(str(self.output_mp4), fourcc, self.fps, (self.width, self.height))
+                writer_ok = writer.isOpened()
+            else:
+                writer = None
+                writer_ok = False
             written_frames = 0
             if writer_ok and full_first is not None:
                 writer.write(full_first)
