@@ -7429,10 +7429,9 @@ class HistoryDialog(QDialog):
                         continue
                     if any(va._text_similarity(txt, prev_t) >= 0.72 for prev_t in last_texts[-5:]):
                         continue
-                    cropped = crop_and_dewarp_slide_region(frame, roi)
                     sl_idx = len(slides_out) + 1
                     sl_path = slides_dir / f"slide_{sl_idx:03d}_{int(ts_sec)}s.jpg"
-                    if cv2_imwrite_unicode(sl_path, cropped, [cv2.IMWRITE_JPEG_QUALITY, 90]):
+                    if cv2_imwrite_unicode(sl_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 92]):
                         slides_out.append({
                             "slide_index": sl_idx,
                             "timestamp_sec": ts_sec,

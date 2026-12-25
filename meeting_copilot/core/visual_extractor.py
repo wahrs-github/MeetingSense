@@ -1965,36 +1965,12 @@ class AsyncVisionAnalyzer:
             fallback_txt = "Whiteboard / Slide Snapshot" if en_mode else "现场手写板书/线下实拍记录"
             try:
                 self._ensure_ocr()
-                combined_text, _, ocr_boxes = self._extract_text_and_boxes_robust(frame, is_camera=True, fast_mode=False)
-                roi = compute_effective_text_roi(frame, ocr_boxes, enable_dewarp=self.auto_dewarp, auto_mode=False) if ocr_boxes else None
-                strong_manual_roi = (
-                    roi is not None
-                    and (int(roi.get("line_count", 0)) >= 2 or bool(roi.get("has_board_quad", False)))
-                )
-                if strong_manual_roi:
-                    cropped = crop_and_dewarp_slide_region(frame, roi)
-                    if cropped is not None and cropped.size > 0:
-                        cv2_imwrite_unicode(slide_path, cropped, [cv2.IMWRITE_JPEG_QUALITY, 92])
-                    self.latest_text_roi = roi
-                    if self.on_text_roi_updated:
-                        try:
-                            self.on_text_roi_updated(dict(roi))
-                        except Exception:
-                            pass
-                elif roi is not None and roi.get("is_dual"):
-                    # Keep the clean full active lens instead of a tiny noisy corner crop
-                    fh_m, fw_m = frame.shape[:2]
-                    half_w_m = fw_m // 2
-                    lens_img = frame[:, :half_w_m] if int(roi.get("lens_idx", 0)) == 0 else frame[:, half_w_m:]
-                    if lens_img.size > 0:
-                        cv2_imwrite_unicode(slide_path, lens_img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                combined_text, _, _ocr_boxes = self._extract_text_and_boxes_robust(frame, is_camera=True, fast_mode=False)
                 if not combined_text:
                     combined_text = fallback_txt
                 with self._slides_lock:
                     entry["ocr_text"] = combined_text
-                    if roi is not None:
-                        entry["roi_rect"] = list(roi["rect"])
-                        entry["dewarped"] = bool(roi.get("should_dewarp", False))
+                    entry["dewarped"] = False
                     if combined_text != fallback_txt:
                         self._last_ocr_text = combined_text
                     snap_entry = dict(entry)
@@ -2021,7 +1997,8 @@ class AsyncVisionAnalyzer:
         ocr_text: str,
         roi: Optional[Dict[str, object]] = None,
     ) -> Optional[Dict[str, object]]:
-        save_img = crop_and_dewarp_slide_region(bgr_frame, roi) if roi is not None else bgr_frame
+        # Always preserve the complete original frame without cropping or dewarping
+        save_img = bgr_frame
         with self._slides_lock:
             slide_idx = len(self.captured_slides) + 1
             slide_filename = f"slide_{slide_idx:03d}_{int(timestamp_sec)}s.jpg"
@@ -2037,10 +2014,8 @@ class AsyncVisionAnalyzer:
                 "timestamp_sec": round(timestamp_sec, 1),
                 "image_path": str(slide_path.resolve()),
                 "ocr_text": ocr_text,
+                "dewarped": False,
             }
-            if roi is not None:
-                entry["roi_rect"] = list(roi["rect"])
-                entry["dewarped"] = bool(roi.get("should_dewarp", False))
             self.captured_slides.append(entry)
 
         if self.on_slide_captured:
