@@ -201,13 +201,20 @@ def crop_round_avatar(
         return ""
 
 
-def evaluate_face_quality(rgb_frame: np.ndarray, f: np.ndarray) -> float:
+def evaluate_face_quality(
+    rgb_frame: np.ndarray,
+    f: np.ndarray,
+    prev_box: Optional[Tuple[float, float, float, float]] = None,
+) -> float:
     """
-    Evaluates face snapshot quality (0 - 110 pts):
-    1. Clarity / Sharpness (Laplacian variance)
-    2. Five-sense upright symmetry (eye levelness, nose-to-eye yaw symmetry)
-    3. Proper facial proportion & resolution
-    Used to select only the clearest and most upright frontal portrait for the transcript.
+    Evaluates portrait snapshot quality (0 - 100 pts) to select the most flattering,
+    sharp, well-lit, unclipped frontal face frame as a speaker's avatar:
+    1. Scale-invariant sharpness (96x96 normalized Laplacian variance)
+    2. Full 3D frontal pose (roll eye-levelness + yaw symmetry + pitch not looking down/up)
+    3. Framing & edge/dual-cam seam clipping penalty (avoids half-cut faces)
+    4. Exposure & contrast (avoids dark backlit or overexposed frames)
+    5. Face resolution & YuNet detection confidence
+    6. Motion stability & natural expression (avoids mid-turn motion blur / extreme mouth distortion)
     """
     if len(f) < 14:
         return 10.0
@@ -215,38 +222,101 @@ def evaluate_face_quality(rgb_frame: np.ndarray, f: np.ndarray) -> float:
     H, W = rgb_frame.shape[:2]
     x1, y1 = max(0, x), max(0, y)
     x2, y2 = min(W, x + w), min(H, y + h)
-    if (x2 - x1) < 32 or (y2 - y1) < 32:
+    cw, ch = x2 - x1, y2 - y1
+    if cw < 28 or ch < 28:
         return 0.0
 
-    ar = (x2 - x1) / float(y2 - y1)
-    if ar < 0.65 or ar > 1.25:
+    ar = cw / float(ch)
+    if ar < 0.62 or ar > 1.28:
         return 5.0
 
-    # 1. Sharpness via Laplacian variance
+    # 1. Scale-invariant sharpness (0..25 pts)
     crop = rgb_frame[y1:y2, x1:x2]
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    sharp_score = min(40.0, lap_var * 0.25)
+    gray_norm = cv2.resize(gray, (96, 96), interpolation=cv2.INTER_AREA)
+    lap_var = float(cv2.Laplacian(gray_norm, cv2.CV_64F).var())
+    sharp_score = min(25.0, (max(0.0, lap_var) ** 0.5) * 1.45)
 
-    # 2. Eye tilt (levelness)
-    rx, ry = f[4], f[5]
-    lx, ly = f[6], f[7]
+    # 2. Frontal pose: Roll (0..10) + Yaw (0..12) + Pitch (0..8) = 30 pts
+    rx, ry = float(f[4]), float(f[5])
+    lx, ly = float(f[6]), float(f[7])
+    nx, ny = float(f[8]), float(f[9])
+    mrx, mry = float(f[10]), float(f[11])
+    mlx, mly = float(f[12]), float(f[13])
+
     eye_dist = max(1.0, float(np.hypot(lx - rx, ly - ry)))
     eye_tilt = abs(ly - ry) / eye_dist
-    tilt_score = max(0.0, (1.0 - min(1.0, eye_tilt * 4.0)) * 25.0)
+    roll_score = max(0.0, (1.0 - min(1.0, eye_tilt * 4.5)) * 10.0)
 
-    # 3. Frontal yaw symmetry (nose equidistant from both eyes)
-    nx, ny = f[8], f[9]
+    # Yaw: combine nose-to-eyes ratio and nose horizontal centering
     d_r = float(np.hypot(nx - rx, ny - ry))
     d_l = float(np.hypot(nx - lx, ny - ly))
     yaw_ratio = min(d_r, d_l) / max(1e-4, max(d_r, d_l))
-    sym_score = float(yaw_ratio * 25.0)
+    eye_mid_x = 0.5 * (rx + lx)
+    nose_center_err = abs(nx - eye_mid_x) / eye_dist
+    yaw_center_factor = max(0.0, 1.0 - max(0.0, nose_center_err - 0.06) * 2.4)
+    yaw_score = (0.5 * yaw_ratio + 0.5 * yaw_center_factor) * 12.0
 
-    # 4. Face scale & detection confidence
+    # Pitch: ideal frontal nose sits ~48%-58% down from eye-line to mouth-line
+    eye_mid_y = 0.5 * (ry + ly)
+    mouth_mid_y = 0.5 * (mry + mly)
+    em_span = max(1.0, mouth_mid_y - eye_mid_y)
+    pitch_pos = (ny - eye_mid_y) / em_span
+    pitch_err = abs(pitch_pos - 0.53)
+    pitch_score = max(0.0, (1.0 - min(1.0, max(0.0, pitch_err - 0.06) * 3.8)) * 8.0)
+
+    # 3. Framing & edge/seam clipping score (0..15 pts, heavy penalty if clipped)
+    cx = x + w * 0.5
+    cy = y + h * 0.5
+    is_dual = (W >= int(H * 2.1))
+    lens_left = (W // 2) if (is_dual and cx >= W * 0.5) else 0
+    lens_right = (W // 2) if (is_dual and cx < W * 0.5) else W
+    side = max(max(w, h) * 1.45, 32.0)
+    half = side * 0.5
+    overflow = (
+        max(0.0, lens_left - (cx - half))
+        + max(0.0, (cx + half) - lens_right)
+        + max(0.0, 0.0 - (cy - half))
+        + max(0.0, (cy + half) - H)
+    )
+    overflow_ratio = overflow / side
+    if overflow_ratio <= 0.02:
+        framing_score = 15.0
+    elif overflow_ratio <= 0.15:
+        framing_score = 15.0 * (1.0 - (overflow_ratio - 0.02) / 0.13)
+    else:
+        framing_score = -min(25.0, (overflow_ratio - 0.15) * 60.0)
+
+    # 4. Exposure & contrast (0..10 pts)
+    mean_l = float(gray.mean())
+    std_l = float(gray.std())
+    if 85.0 <= mean_l <= 185.0:
+        lum_score = 6.0
+    elif mean_l < 85.0:
+        lum_score = max(0.0, 6.0 * (mean_l - 30.0) / 55.0)
+    else:
+        lum_score = max(0.0, 6.0 * (240.0 - mean_l) / 55.0)
+    contrast_score = min(4.0, max(0.0, (std_l - 12.0) / 26.0) * 4.0)
+    exposure_score = lum_score + contrast_score
+
+    # 5. Face size & detection confidence (0..12 pts)
     conf = float(f[14]) if len(f) >= 15 else 0.8
-    scale_score = min(10.0, (w * h) / 2500.0)
+    size_score = min(7.0, (min(w, h) / 140.0) * 7.0)
+    conf_score = max(0.0, min(1.0, conf)) * 5.0
 
-    return round(sharp_score + tilt_score + sym_score + scale_score + (conf * 10.0), 2)
+    # 6. Stability & natural expression bonus (0..8 pts)
+    mouth_w = float(np.hypot(mlx - mrx, mly - mry))
+    m_ratio = mouth_w / eye_dist
+    expr_score = 4.0 if (0.52 <= m_ratio <= 0.96) else max(0.0, 4.0 - abs(m_ratio - 0.74) * 5.0)
+    motion_score = 4.0
+    if prev_box is not None and len(prev_box) >= 4:
+        px, py, pw, ph = prev_box[:4]
+        shift = float(np.hypot(cx - (px + pw * 0.5), cy - (py + ph * 0.5)))
+        rel_shift = shift / max(20.0, float(max(w, h)))
+        motion_score = max(0.0, 4.0 * (1.0 - min(1.0, rel_shift * 2.5)))
+
+    total = sharp_score + roll_score + yaw_score + pitch_score + framing_score + exposure_score + size_score + conf_score + expr_score + motion_score
+    return round(max(0.0, total), 2)
 
 
 def _order_quad_points(pts: np.ndarray) -> np.ndarray:
@@ -1583,7 +1653,8 @@ class AsyncVisionAnalyzer:
                         matched_track["feature"] = feature
                         matched_track["features"] = [feature]
 
-                quality = evaluate_face_quality(rgb_frame, f)
+                prev_b = matched_track.get("last_box") if matched_track is not None else None
+                quality = evaluate_face_quality(rgb_frame, f, prev_box=prev_b)
 
                 if matched_track is None:
                     det_score = float(f[14]) if len(f) >= 15 else 0.85
@@ -1665,7 +1736,7 @@ class AsyncVisionAnalyzer:
                     matched_track["last_box"] = (x, y, w, h)
                     # Identity guard: NEVER overwrite avatar PNG when feature is None; require SFace >= 0.40
                     same_person_for_upgrade = (feature is not None and best_sim >= 0.40)
-                    if same_person_for_upgrade and quality > (matched_track.get("best_quality", 0.0) + 2.0) and matched_track.get("avatar_path"):
+                    if same_person_for_upgrade and quality > (matched_track.get("best_quality", 0.0) + 1.5) and matched_track.get("avatar_path"):
                         av_file = Path(matched_track["avatar_path"])
                         crop_round_avatar(rgb_frame, (x, y, w, h), av_file)
                         matched_track["best_quality"] = quality
@@ -2211,7 +2282,7 @@ def extract_video_face_timeline(
                         "centroid": feat.copy(),
                         "features": [feat],
                         "avatar_path": str(av_p.resolve()),
-                        "best_quality": 65.0,
+                        "best_quality": 55.0,
                         "last_box": None,
                         "last_t": -999.0,
                     })
@@ -2309,8 +2380,17 @@ def extract_video_face_timeline(
                                 best_tr["centroid"] = (blended / bn).astype(np.float32)
                             if len(best_tr["features"]) < 6 and best_sim < 0.76:
                                 best_tr["features"].append(feat)
+                        prev_b_off = best_tr.get("last_box")
                         best_tr["last_box"] = (float(sf[0]), float(sf[1]), fw, fh)
                         best_tr["last_t"] = t
+                        # Upgrade track avatar whenever a clearly sharper, more frontal portrait appears
+                        if avatars_dir and best_sim >= 0.42 and best_tr.get("avatar_path"):
+                            if rgb_frame is None:
+                                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                            q_off = evaluate_face_quality(rgb_frame, sf, prev_box=prev_b_off)
+                            if q_off > float(best_tr.get("best_quality", 50.0)) + 2.0:
+                                crop_round_avatar(rgb_frame, (sf[0], sf[1], sf[2], sf[3]), Path(str(best_tr["avatar_path"])))
+                                best_tr["best_quality"] = q_off
                         tr_use = best_tr
                     else:
                         # Spatial continuity fallback across consecutive 1s frames when pose briefly dips to 0.28..0.35
@@ -2362,9 +2442,11 @@ def extract_video_face_timeline(
                             max_existing_id += 1
                             new_id = max_existing_id
                             saved_av = ""
+                            init_q = 50.0
                             if avatars_dir:
                                 if rgb_frame is None:
                                     rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                init_q = evaluate_face_quality(rgb_frame, sf)
                                 av_p = Path(avatars_dir) / f"speaker_{new_id}.png"
                                 saved_av = crop_round_avatar(rgb_frame, (sf[0], sf[1], sf[2], sf[3]), av_p)
                             tr_use = {
@@ -2372,7 +2454,7 @@ def extract_video_face_timeline(
                                 "centroid": feat.copy(),
                                 "features": [feat],
                                 "avatar_path": saved_av,
-                                "best_quality": 50.0,
+                                "best_quality": init_q,
                                 "last_box": (float(sf[0]), float(sf[1]), fw, fh),
                                 "last_t": t,
                             }
