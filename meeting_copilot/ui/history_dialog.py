@@ -3119,6 +3119,7 @@ class HistoryDialog(QDialog):
     _minutes_stream_sig = Signal(str, str, str)
     _minutes_stage_sig = Signal(str, str, str)
     _ask_ai_done = Signal(str, bool, str)
+    _ask_sugg_ready = Signal(str, str, str)
 
     def __init__(self, parent=None, focus_session_id: Optional[str] = None, on_start_recording: Optional[Callable] = None):
         super().__init__(parent)
@@ -3157,6 +3158,7 @@ class HistoryDialog(QDialog):
         self._minutes_stream_sig.connect(self.on_minutes_stream_chunk)
         self._minutes_stage_sig.connect(self.on_minutes_stage_changed)
         self._ask_ai_done.connect(self._on_ask_ai_done)
+        self._ask_sugg_ready.connect(self._on_ask_sugg_ready)
         self._ask_ai_state: Dict[str, Dict] = {}
         self._ask_ai_cache: Dict[str, Dict] = {}
         self._ask_ai_pending: Dict[str, str] = {}
@@ -5737,6 +5739,197 @@ class HistoryDialog(QDialog):
         if scheme in ("http", "https", "mailto"):
             QDesktopServices.openUrl(url)
 
+    def _meeting_suggested_prompts(self, data: Optional[Dict], en: bool) -> List[Tuple[str, str]]:
+        """Meeting-specific suggested questions: cached LLM suggestions first, else instant heuristics
+        derived from this meeting's minutes topics, action table, named speakers, template and slides."""
+        lang_key = "en" if en else "zh"
+        if data:
+            cached = data.get("qa_suggestions")
+            if isinstance(cached, list) and data.get("qa_suggestions_lang") == lang_key:
+                got = [
+                    (str(x.get("label")), str(x.get("q")))
+                    for x in cached
+                    if isinstance(x, dict) and x.get("label") and x.get("q")
+                ]
+                if len(got) >= 2:
+                    return got[:3]
+        if not data:
+            return self._ask_quick_prompts(en)
+
+        try:
+            md, _ = load_meeting_minutes_content(data, auto_generate=False)
+        except Exception:
+            md = ""
+        md = str(md or "")
+        out: List[Tuple[str, str]] = []
+        seen: set = set()
+
+        def _add(label: str, q: str):
+            k = label.strip()
+            if k and k not in seen and len(out) < 3:
+                seen.add(k)
+                out.append((label, q))
+
+        # 1) Topics from minutes (### headings or bold "议题一：xxx" bullets)
+        skip_words = ("速览", "待办", "行动", "结论", "风险", "概况", "立场", "Summary", "Action", "Overview", "Risk")
+        prefix_re = re.compile(
+            r"^(?:议题|话题|模块|主题|专题|Topic|Module|Issue|Agenda)\s*[一二三四五六七八九十\d]*\s*[：:、.]\s*",
+            re.IGNORECASE,
+        )
+        topics: List[str] = []
+        for line in md.splitlines():
+            s = line.strip()
+            is_h3 = bool(re.match(r"^#{3,4}\s+", s))
+            body = re.sub(r"^#{3,4}\s+", "", s)
+            body = re.sub(r"^[-*•]\s+", "", body)
+            bm = re.match(r"^\*\*(.+?)\*\*", body)
+            cand = bm.group(1) if bm else (body if is_h3 else "")
+            if not cand:
+                continue
+            had_prefix = bool(prefix_re.match(cand))
+            if not (is_h3 or had_prefix):
+                continue
+            t = prefix_re.sub("", cand)
+            t = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]", "", t)
+            t = re.sub(r"[`*【】]", "", t).strip(" ：:，,。.；;")
+            t = re.sub(r"[（(][^）)]*[）)]", "", t).strip()
+            max_len = 34 if en else 14
+            if len(t) > max_len:
+                cut = re.split(r"——|—|[：:，,；;、｜|]| - ", t)[0].strip()
+                t = cut if 3 <= len(cut) <= max_len else t[: max_len - 1].rstrip() + "…"
+            if len(t) < 3 or any(w.lower() in t.lower() for w in skip_words):
+                continue
+            if t not in topics:
+                topics.append(t)
+        for ti, t in enumerate(topics[:2]):
+            if en:
+                if ti == 0:
+                    _add(f"How was \u201c{t}\u201d discussed?",
+                         f"Explain in detail how the meeting discussed \u201c{t}\u201d: viewpoints, rationale and open issues, with [MM:SS] anchors.")
+                else:
+                    _add(f"Outcome of \u201c{t}\u201d?",
+                         f"What was concluded about \u201c{t}\u201d, what is still undecided, and what are the next steps?")
+            else:
+                if ti == 0:
+                    _add(f"「{t}」具体怎么讨论的？",
+                         f"请详细展开本场会议中关于「{t}」的讨论：各方观点、理由和遗留问题，并标注时间锚点。")
+                else:
+                    _add(f"「{t}」最后有什么结论？",
+                         f"关于「{t}」，本场会议最终得出了什么结论？还有哪些未定事项和下一步安排？")
+
+        # 2) Template-specific question
+        tid = str(data.get("template_id") or "general")
+        tmpl_q = {
+            "interview": (("Candidate strengths & risks", "What are the candidate's biggest strengths and risks? Cite concrete answers."),
+                          ("候选人亮点和风险？", "候选人最突出的亮点和最大的风险分别是什么？请引用具体回答佐证。")),
+            "lecture": (("Recap key concepts", "Recap the core concepts of this talk in 3 sentences, then give one practical example."),
+                        ("用 3 句话复述核心知识点", "请用 3 句话复述本次分享的核心知识点，并各举一个实际应用例子。")),
+            "client": (("Client's key concerns", "What does the client care about most, and what concerns or objections did they raise?"),
+                       ("客户最关心什么？", "客户最关心的诉求是什么？提出了哪些顾虑或异议？我们是如何回应的？")),
+            "weekly": (("Schedule risks", "Which items are at risk of slipping, and who is blocking them?"),
+                       ("哪些事项有延期风险？", "本次周会中哪些事项存在延期风险？卡点在哪里、需要谁来推进？")),
+            "tech_review": (("Unverified tech risks", "Which technical risks remain unverified, and what tests are needed?"),
+                            ("还有哪些技术风险未验证？", "这个方案还有哪些技术风险尚未验证？需要补做哪些测试或压测？")),
+            "executive": (("Decisions needing sign-off", "Which decisions still need leadership sign-off?"),
+                          ("哪些决策还需拍板？", "本场会议有哪些事项仍需领导层拍板确认？")),
+        }.get(tid)
+        if tmpl_q:
+            lab, q = tmpl_q[0] if en else tmpl_q[1]
+            _add(lab, q)
+
+        # 3) Action-item table present
+        if re.search(r"\|.*(负责人|责任人|Owner).*\|", md):
+            _add("Items missing owner/deadline" if en else "哪些待办还缺负责人或时间？",
+                 "Which action items still lack a clear owner or deadline?" if en
+                 else "本场会议的待办里，哪些还没有明确负责人或截止时间？请逐条列出。")
+
+        # 4) Named (renamed) speakers
+        names: List[str] = []
+        for g in (self._groups or []):
+            n = str(g.get("speaker") or "").strip()
+            if n and not re.match(r"^(发言人|说话人|Speaker)\s*\d+$", n, re.IGNORECASE) and n not in names:
+                names.append(n)
+        if len(names) >= 2:
+            a, b = names[0][:8], names[1][:8]
+            _add(f"{a} vs {b}: viewpoints" if en else f"{a}和{b}的观点有何不同？",
+                 f"What were {a}'s and {b}'s main viewpoints, and where did they disagree?" if en
+                 else f"{a}和{b}的主要观点分别是什么？在哪些问题上存在分歧？")
+
+        # 5) Slides with OCR text
+        if any(str(s.get("ocr_text") or "").strip() for s in (data.get("slides") or [])):
+            _add("Key info on the slides" if en else "板书里有哪些关键信息？",
+                 "Summarize the key information captured on the slides/whiteboard and how it relates to the discussion." if en
+                 else "请梳理板书/PPT 中的关键信息，并说明它们与讨论内容的对应关系。")
+
+        for lab, q in self._ask_quick_prompts(en):
+            _add(lab, q)
+        return out[:3]
+
+    def _maybe_request_llm_suggestions(self, data: Optional[Dict], en: bool):
+        """If the local LLM is already loaded, refine suggestions in background (never cold-starts)."""
+        if not data:
+            return
+        sid = str(data.get("session_id") or "")
+        lang_key = "en" if en else "zh"
+        if not sid or data.get("qa_suggestions_lang") == lang_key:
+            return
+        inflight = self.__dict__.setdefault("_ask_sugg_inflight", set())
+        if sid in inflight:
+            return
+        try:
+            from meeting_copilot.agent_bridge.antigravity_bridge import is_local_llama_running
+            if not is_local_llama_running():
+                return
+        except Exception:
+            return
+        if sid in self._ask_ai_pending:
+            return
+        inflight.add(sid)
+        title_s = derive_meeting_title(data)
+        groups = list(self._groups or [])
+        try:
+            md, _ = load_meeting_minutes_content(data, auto_generate=False)
+        except Exception:
+            md = ""
+
+        def _bg():
+            sugg: List[Dict[str, str]] = []
+            try:
+                from meeting_copilot.agent_bridge.antigravity_bridge import suggest_meeting_questions_local_llm
+                sugg = suggest_meeting_questions_local_llm(title_s, str(md or ""), groups, language=lang_key)
+            except Exception:
+                sugg = []
+            if sugg:
+                try:
+                    update_history_item(sid, lambda d, s=sugg: {**d, "qa_suggestions": s, "qa_suggestions_lang": lang_key})
+                except Exception:
+                    pass
+            try:
+                self._ask_sugg_ready.emit(sid, json.dumps(sugg, ensure_ascii=False), lang_key)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_bg, daemon=True, name="AskSuggestLLM").start()
+
+    @Slot(str, str, str)
+    def _on_ask_sugg_ready(self, sid: str, payload: str, lang_key: str):
+        self.__dict__.setdefault("_ask_sugg_inflight", set()).discard(sid)
+        try:
+            sugg = json.loads(payload) if payload else []
+        except Exception:
+            sugg = []
+        if not sugg:
+            return
+        for item in self.history_items:
+            if str(item.get("session_id") or "") == sid:
+                item["qa_suggestions"] = sugg
+                item["qa_suggestions_lang"] = lang_key
+        if self._current is not None and str(self._current.get("session_id") or "") == sid:
+            self._current["qa_suggestions"] = sugg
+            self._current["qa_suggestions_lang"] = lang_key
+            if self._ask_drawer_open and not self._get_session_qa_history(self._current) and sid not in self._ask_ai_pending:
+                self._refresh_ask_drawer()
+
     def _ask_quick_prompts(self, en: bool) -> List[Tuple[str, str]]:
         if en:
             return [
@@ -5780,14 +5973,6 @@ class HistoryDialog(QDialog):
         self._ask_hdr_title = _label("Ask AI" if en else "AI 追问", 13.5, C_TEXT, 700, wrap=False)
         hl.addWidget(self._ask_hdr_title)
 
-        self._ask_hdr_badge = _label("Local 16K" if en else "纯本地 16K", 10.5, C.accent, 600, wrap=False)
-        self._ask_hdr_badge.setFixedHeight(20)
-        self._ask_hdr_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._ask_hdr_badge.setStyleSheet(
-            f"background:{C.accent_tint}; color:{C.accent}; border-radius:5px; padding:0 7px;"
-            f" font-family:{FONT}; font-size:10.5px; font-weight:600;"
-        )
-        hl.addWidget(self._ask_hdr_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         hl.addStretch()
 
         _icon_btn_css = (
@@ -5871,8 +6056,6 @@ class HistoryDialog(QDialog):
         en = is_english()
         if hasattr(self, "_ask_hdr_title"):
             self._ask_hdr_title.setText("Ask AI" if en else "AI 追问")
-        if hasattr(self, "_ask_hdr_badge"):
-            self._ask_hdr_badge.setText("Local 16K" if en else "纯本地 16K")
         if hasattr(self, "_btn_ask_clear"):
             self._btn_ask_clear.setToolTip("Clear Q&A history for this meeting" if en else "清空本场追问记录")
         if hasattr(self, "_btn_ask_close"):
@@ -6005,9 +6188,9 @@ class HistoryDialog(QDialog):
             t_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             t_lbl.setMaximumWidth(308)
             s_lbl = _label(
-                "Grounded in minutes, transcript & slides (100% local). Multi-turn history is saved automatically."
+                "Answers are grounded in this meeting's minutes, transcript & slides. History is saved automatically."
                 if en else
-                "结合纪要、逐字稿与板书纯本地 16K 推理，\n支持多轮追问并自动保存到本场记录。",
+                "基于本场纪要、逐字稿与板书作答，\n支持多轮追问，记录自动保存。",
                 12,
                 C_SUB,
             )
@@ -6022,7 +6205,8 @@ class HistoryDialog(QDialog):
                 f" border-radius:9px; padding:9px 12px; text-align:left; font-family:{FONT}; font-size:12.5px; font-weight:500;}}"
                 f"QPushButton:hover{{background:{C.accent_tint}; color:{C.accent}; border-color:rgba(37,99,235,0.28);}}"
             )
-            for chip_lbl, chip_q in self._ask_quick_prompts(en):
+            self._maybe_request_llm_suggestions(data, en)
+            for chip_lbl, chip_q in self._meeting_suggested_prompts(data, en):
                 pb = QPushButton(re.sub(r"(?<!&)&(?!&)", "&&", chip_lbl))
                 pb.setCursor(Qt.CursorShape.PointingHandCursor)
                 pb.setIcon(make_menu_icon("sparkles", C.accent, size=13, pad_right=4))

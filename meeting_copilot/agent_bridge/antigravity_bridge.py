@@ -2449,3 +2449,62 @@ def ask_meeting_local_llm(
     except Exception as e:
         return False, (f"Local LLM error: {e}" if is_en else f"本地模型推理出错：{e}")
 
+
+
+def suggest_meeting_questions_local_llm(
+    title: str,
+    minutes_md: str,
+    transcripts: List[Dict[str, object]],
+    language: str = "zh",
+    timeout: float = 45.0,
+) -> List[Dict[str, str]]:
+    """
+    Asks the already-running local llama-server for 3 meeting-specific follow-up questions.
+    Never cold-starts the model. Returns [{"label": short, "q": full_question}, ...] or [].
+    """
+    if not _is_llama_server_healthy(0.5):
+        return []
+    is_en = str(language or "zh").lower() == "en"
+    ctx = str(minutes_md or "").strip()[:3500]
+    if len(ctx) < 200:
+        lines: List[str] = []
+        for seg in (transcripts or []):
+            txt = str(seg.get("text") or "").strip()
+            if txt:
+                lines.append(f"{seg.get('speaker') or ''}: {txt}")
+        ctx = (ctx + "\n" + "\n".join(lines))[:3500]
+    if len(ctx.strip()) < 30:
+        return []
+    if is_en:
+        sys_p = (
+            "You suggest follow-up questions a user would want to ask about ONE specific meeting. "
+            "Output exactly 3 lines, each formatted as `short label|full question`. "
+            "Label <= 6 words; question must reference concrete topics, names, numbers or decisions from this meeting. "
+            "No numbering, no generic questions, no extra text."
+        )
+    else:
+        sys_p = (
+            "你负责为某一场具体会议推荐用户最可能想追问的问题。严格输出 3 行，每行格式为 `短标签|完整问题`。"
+            "短标签不超过 14 个汉字；问题必须点名本场会议中的具体议题、人物、数据或决策，禁止泛泛而谈（如“总结一下会议”）。"
+            "不要编号，不要输出任何其他文字。"
+        )
+    user_p = f"{'Meeting' if is_en else '会议标题'}：{title}\n\n{ctx}"
+    try:
+        raw = _call_local_llama_chat(sys_p, user_p, max_tokens=260, temperature=0.4, timeout=timeout) or ""
+    except Exception:
+        return []
+    out: List[Dict[str, str]] = []
+    for ln in raw.splitlines():
+        s = re.sub(r"^\s*(?:[-*•]|\d+[.、)])\s*", "", ln.strip()).strip("`").strip()
+        if "|" not in s:
+            continue
+        lab, q = [x.strip().strip("`*") for x in s.split("|", 1)]
+        if not lab or len(q) < 6:
+            continue
+        max_lab = 40 if is_en else 18
+        if len(lab) > max_lab:
+            lab = lab[: max_lab - 1] + "…"
+        out.append({"label": lab, "q": q})
+        if len(out) >= 3:
+            break
+    return out if len(out) >= 2 else []
