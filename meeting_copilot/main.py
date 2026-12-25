@@ -1150,6 +1150,7 @@ class MeetingCopilotApp:
                         face_timeline=face_timeline,
                         mic_wav=raw_mic_wav if raw_mic_wav.exists() else None,
                         sys_wav=raw_sys_wav if raw_sys_wav.exists() else None,
+                        defer_llm_passes=True,
                     )
                     if refined and len(refined) > 0:
                         transcripts = refined
@@ -1194,26 +1195,9 @@ class MeetingCopilotApp:
                 else:
                     seg["avatar_path"] = None
 
-            # Robust Translation Backfill Pass:
-            # ZH mode: ensure 100% of English segments have Chinese translations.
-            # EN mode: ensure 100% of Chinese segments have English translations.
-            try:
-                from meeting_copilot.core.asr_engine import (
-                    needs_auto_translation,
-                    translate_for_target,
-                )
-                prev_src_ctx = ""
-                for seg in transcripts:
-                    txt = str(seg.get("text", "")).strip()
-                    if txt and needs_auto_translation(txt, session_lang):
-                        if not seg.get("translation"):
-                            tr_out = translate_for_target(txt, target_lang=session_lang, prev_context=prev_src_ctx)
-                            if tr_out:
-                                seg["translation"] = tr_out
-                        prev_src_ctx = ((prev_src_ctx + " " + txt).strip())[-240:]
-            except Exception as e:
-                print(f"[Meeting Copilot] Backfill translation error: {e}")
-
+            # Skip synchronous LLM translation backfill BEFORE opening HistoryDialog so the user
+            # sees the History window & streaming Fast Brief within seconds; batch translation runs
+            # in background right after two-stage minutes finish.
             raw_mp4 = session_dir / "raw_camera.mp4"
             final_mp4 = session_dir / "meeting_final.mp4"
             pdf_path = session_dir / "slides_and_whiteboards.pdf"
@@ -1334,6 +1318,15 @@ class MeetingCopilotApp:
                 except Exception as e:
                     print(f"[Meeting Copilot] Two-stage minutes generation error: {e}")
 
+            # Background batch translation for any foreign-language transcript segments
+            # (runs AFTER two-stage minutes so it never delays Fast Brief streaming)
+            if transcripts and not self._shutting_down:
+                try:
+                    from meeting_copilot.core.asr_engine import batch_translate_segments
+                    batch_translate_segments(transcripts, target_lang=session_lang)
+                except Exception as e:
+                    print(f"[Meeting Copilot] Deferred batch translation error: {e}")
+
             media_thread.join(timeout=60.0)
             pdf_generated = media_state["pdf_generated"] or pdf_path.exists()
 
@@ -1375,9 +1368,16 @@ class MeetingCopilotApp:
 
                 def _merge_final_preserve_edits(old: dict) -> dict:
                     merged = {**old, **final_entry}
-                    # Preserve any manual speaker rename / transcript / title edit made while AI minutes generated
+                    # Preserve any manual speaker rename / transcript / title edit made while AI minutes generated,
+                    # while merging in deferred batch translations computed in background.
                     if old.get("transcripts"):
-                        merged["transcripts"] = old["transcripts"]
+                        old_trs = [dict(x) for x in old["transcripts"]]
+                        new_trs = final_entry.get("transcripts") or []
+                        if len(old_trs) == len(new_trs):
+                            for o_seg, n_seg in zip(old_trs, new_trs):
+                                if not o_seg.get("translation") and n_seg.get("translation"):
+                                    o_seg["translation"] = n_seg["translation"]
+                        merged["transcripts"] = old_trs
                     if str(old.get("custom_title") or "").strip():
                         merged["custom_title"] = old["custom_title"]
                         merged["title"] = old["custom_title"]

@@ -3168,6 +3168,7 @@ def refine_full_session_transcripts(
     face_timeline: Optional[List[Dict[str, object]]] = None,
     mic_wav: Optional[Path] = None,
     sys_wav: Optional[Path] = None,
+    defer_llm_passes: bool = False,
 ) -> List[Dict[str, object]]:
     """
     Offline full-session high-fidelity transcription pass over raw_audio.wav:
@@ -3531,19 +3532,29 @@ def refine_full_session_transcripts(
     else:
         final_transcripts = transcripts
 
-    # 5. Multimodal visual OCR + local LLM high-precision polish pass (before final translation!)
+    # 5. Strip internal scratch keys
+    for s in final_transcripts:
+        s.pop("_emb", None)
+        s.pop("_utt_id", None)
+        s.pop("_polished", None)
+        s.pop("_whisper_decoded", None)
+
+    # When defer_llm_passes=True (live post-stop fast path), return immediately after
+    # acoustic ASR + speaker diarization so HistoryDialog opens & Stage 1 Fast Brief
+    # streams within seconds instead of blocking behind 60-120s of GPU LLM polish/translation.
+    if defer_llm_passes:
+        return final_transcripts
+
+    # 6. Multimodal visual OCR + local LLM high-precision polish pass (before final translation!)
     if final_transcripts:
         try:
             final_transcripts = polish_transcripts_with_ocr_and_llm(final_transcripts, slides)
         except Exception as e:
             print(f"[ASR] Full session multimodal polish error: {e}")
 
-    # 6. Contextual batch translation over polished sentences
+    # 7. Contextual batch translation over polished sentences
     # ZH mode: English -> Chinese; EN mode: Chinese -> English
     for s in final_transcripts:
-        s.pop("_emb", None)
-        s.pop("_utt_id", None)
         s.pop("_polished", None)
-        s.pop("_whisper_decoded", None)
     batch_translate_segments(final_transcripts, target_lang=target_lang)
     return final_transcripts
