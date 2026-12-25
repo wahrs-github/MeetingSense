@@ -27,10 +27,10 @@ class _Light:
     line_subtle: str = "#E6E8EC"
     line_strong: str = "#D5D9E0"
 
-    ink_primary: str = "#0F172A"
-    ink_secondary: str = "#475569"
-    ink_tertiary: str = "#64748B"
-    ink_disabled: str = "#94A3B8"
+    ink_primary: str = "#1F2329"
+    ink_secondary: str = "#5F6368"
+    ink_tertiary: str = "#6B7280"
+    ink_disabled: str = "#9AA0A6"
 
     accent: str = "#2563EB"
     accent_hover: str = "#1D4ED8"
@@ -52,8 +52,8 @@ class _Glass:
     bg: str = "rgba(255, 255, 255, 0.96)"
     bg_opaque: str = "rgba(255, 255, 255, 0.99)"   # 高对比模式
     border: str = "rgba(15, 23, 42, 0.10)"
-    text: str = "#0F172A"
-    text_dim: str = "#64748B"
+    text: str = "#1F2329"
+    text_dim: str = "#5F6368"
     chip: str = "#F1F5F9"
     chip_hover: str = "#E2E8F0"
     accent: str = "#2563EB"
@@ -107,8 +107,8 @@ def speaker_avatar_chars(name: str) -> str:
 
 
 # ------------------------------------------------------------- typography
-FONT_UI = '"Inter", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
-FONT_DISPLAY = '"Inter", "SF Pro Display", "Segoe UI Variable Display", "Segoe UI Semibold", "Microsoft YaHei UI", sans-serif'
+FONT_UI = '"Inter", "Noto Sans SC", "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+FONT_DISPLAY = '"Inter", "Noto Sans SC", "SF Pro Display", "Segoe UI Variable Display", "Segoe UI Semibold", "Microsoft YaHei UI", sans-serif'
 FONT_MONO = '"JetBrains Mono", "Cascadia Code", "Cascadia Mono", "Consolas", monospace'
 
 

@@ -40,15 +40,34 @@ def _escape_qt_ampersand(text: str) -> str:
     return re.sub(r"(?<!&)&(?!&)", "&&", str(text or ""))
 
 
-def _crisp_font(px: int, bold: bool = False, family: str = "Microsoft YaHei UI") -> QFont:
+_RESOLVED_UI_FAMILY: Optional[str] = None
+
+
+def _default_ui_family() -> str:
+    global _RESOLVED_UI_FAMILY
+    if _RESOLVED_UI_FAMILY is not None:
+        return _RESOLVED_UI_FAMILY
+    try:
+        from PySide6.QtGui import QFontDatabase
+        fams = set(QFontDatabase.families())
+        for cand in ("Noto Sans SC", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI"):
+            if cand in fams:
+                _RESOLVED_UI_FAMILY = cand
+                return cand
+    except Exception:
+        pass
+    _RESOLVED_UI_FAMILY = "Microsoft YaHei UI"
+    return _RESOLVED_UI_FAMILY
+
+
+def _crisp_font(px: int, bold: bool = False, family: Optional[str] = None) -> QFont:
     """
-    Returns an explicitly anti-aliased QFont with NoSubpixelAntialias so text on
-    WA_TranslucentBackground Win11 popups renders silk-smooth with zero GDI jaggedness
-    and zero synthetic faux-bold on Microsoft YaHei UI.
+    Returns an explicitly anti-aliased QFont preferring Noto Sans SC (with graceful fallback
+    to Microsoft YaHei UI) and NoSubpixelAntialias for silk-smooth Google Material / macOS text.
     """
-    f = QFont(family)
+    f = QFont(family or _default_ui_family())
     f.setPixelSize(int(px))
-    f.setWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
+    f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
     f.setStyleStrategy(
         QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
     )
@@ -344,7 +363,7 @@ def make_menu_pixmap(
     inner = _LUCIDE_PATHS.get(kind, _LUCIDE_PATHS["tools"])
     svg_xml = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
-        f' fill="none" stroke="{color_hex}" stroke-width="1.75"'
+        f' fill="none" stroke="{color_hex}" stroke-width="1.5"'
         f' stroke-linecap="round" stroke-linejoin="round" color="{color_hex}">'
         f'{inner}</svg>'
     ).encode("utf-8")
@@ -429,16 +448,16 @@ class _MenuRowButton(QPushButton):
         self.setEnabled(enabled)
         self.setFlat(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
-        self.setFixedHeight(36 if variant == "primary" else 32)
+        self.setFixedHeight(36 if variant == "primary" else 34)
         self.setStyleSheet("QPushButton{background:transparent; border:none; padding:0;}")
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(11, 0, 11, 0)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 0, 12, 0)
+        lay.setSpacing(12)
 
         if not enabled:
-            icon_col = "#94A3B8"
-            text_col = "#94A3B8"
+            icon_col = "#9AA0A6"
+            text_col = "#9AA0A6"
         elif variant == "primary":
             icon_col = "#FFFFFF"
             text_col = "#FFFFFF"
@@ -449,13 +468,13 @@ class _MenuRowButton(QPushButton):
             icon_col = "#E11D48"
             text_col = "#E11D48"
         else:
-            icon_col = "#64748B"
-            text_col = "#0F172A"
+            icon_col = "#5F6368"
+            text_col = "#3C4043"
 
         self._icon_lbl = QLabel(self)
-        self._icon_lbl.setFixedSize(16, 16)
+        self._icon_lbl.setFixedSize(18, 18)
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._icon_lbl.setPixmap(make_menu_pixmap(icon_kind, icon_col, size=15))
+        self._icon_lbl.setPixmap(make_menu_pixmap(icon_kind, icon_col, size=17))
         self._icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._icon_lbl.setStyleSheet("background:transparent; border:none;")
         lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
