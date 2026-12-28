@@ -1,0 +1,213 @@
+# -*- coding: utf-8 -*-
+"""
+MeetingSense <-> 亿灵 (Ailyn · Agent OS) Local Model Hub Adapter (Option B)
+
+Design goals:
+- Strictly isolated module so Ailyn Hub reuse can be disabled via settings/env or cleanly reverted.
+- Auto-discovers Ailyn Hub port from `%APPDATA%\\Ailyn\\run\\ports.json` and default chat model from
+  `%APPDATA%\\Ailyn\\hub\\default_chat_model.json`.
+- Probes `GET http://127.0.0.1:<hub_port>/v1/models` (proxy-bypassed loopback, <=0.45s timeout)
+  with short TTL caching so idle checks cost ~0ms.
+- Returns `None` whenever disabled, Ailyn is not running, or no chat model is ready, allowing
+  MeetingSense to seamlessly fall back to its built-in `llama-server.exe`.
+"""
+import json
+import os
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+_CACHE_LOCK = threading.Lock()
+_CACHE_STATE: Dict[str, object] = {
+    "ts": 0.0,
+    "result": None,
+    "ok": False,
+}
+_POSITIVE_TTL_SEC = 5.0
+_NEGATIVE_TTL_SEC = 4.0
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+_NON_CHAT_KEYWORDS = (
+    "whisper",
+    "kokoro",
+    "tts",
+    "asr",
+    "embed",
+    "bge-",
+    "rerank",
+    "ocr",
+    "mms-",
+)
+
+
+def _urlopen_loopback(req_or_url, timeout: float = 0.5):
+    return _LOCAL_OPENER.open(req_or_url, timeout=timeout)
+
+
+def is_ailyn_hub_enabled() -> bool:
+    """Returns False if explicitly disabled by env var or settings.json (`use_ailyn_llm_hub`)."""
+    env_off = os.environ.get("MEETINGSENSE_DISABLE_AILYN_HUB", "").strip().lower()
+    if env_off in ("1", "true", "yes", "on"):
+        return False
+    try:
+        from meeting_copilot.config import load_settings
+        return bool(load_settings().get("use_ailyn_llm_hub", True))
+    except Exception:
+        return True
+
+
+def _ailyn_appdata_dir() -> Path:
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        return Path(appdata) / "Ailyn"
+    return Path.home() / "AppData" / "Roaming" / "Ailyn"
+
+
+def discover_ailyn_hub_config() -> Tuple[Optional[str], Optional[str]]:
+    """
+    Discovers `(base_url, preferred_model_id)` from env overrides or Ailyn's runtime config files.
+    Never reads secrets or auth tokens; strictly loopback HTTP.
+    """
+    env_url = os.environ.get("MEETINGSENSE_AILYN_HUB_URL", "").strip().rstrip("/")
+    env_model = os.environ.get("MEETINGSENSE_AILYN_MODEL", "").strip() or None
+
+    base_url = env_url or None
+    preferred_model = env_model
+
+    ailyn_dir = _ailyn_appdata_dir()
+
+    if not base_url:
+        ports_file = ailyn_dir / "run" / "ports.json"
+        if ports_file.exists():
+            try:
+                pdata = json.loads(ports_file.read_text(encoding="utf-8"))
+                hub_port = int(pdata.get("hub") or 0)
+                if 1024 <= hub_port <= 65535:
+                    base_url = f"http://127.0.0.1:{hub_port}"
+            except Exception:
+                pass
+
+    if not base_url:
+        # Fallback to Ailyn skill config if present
+        skill_cfg = Path.home() / ".ailyn" / "agent" / "skills" / "multimodal" / "config.json"
+        if skill_cfg.exists():
+            try:
+                sdata = json.loads(skill_cfg.read_text(encoding="utf-8"))
+                cand = str(sdata.get("hub_base_url") or "").strip().rstrip("/")
+                if cand.startswith("http://127.0.0.1:") or cand.startswith("http://localhost:"):
+                    base_url = cand
+            except Exception:
+                pass
+
+    if not preferred_model:
+        def_file = ailyn_dir / "hub" / "default_chat_model.json"
+        if def_file.exists():
+            try:
+                ddata = json.loads(def_file.read_text(encoding="utf-8"))
+                raw_id = str(ddata.get("default_chat_model_id") or "").strip()
+                if raw_id:
+                    # Format example: "local:device-pc_msp-...:qwen3.6-35b-a3b" -> "qwen3.6-35b-a3b"
+                    preferred_model = raw_id.split(":")[-1].strip() or None
+            except Exception:
+                pass
+
+    return base_url, preferred_model
+
+
+def _is_chat_model_id(model_id: str) -> bool:
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+    return not any(kw in low for kw in _NON_CHAT_KEYWORDS)
+
+
+def _select_chat_model(models_payload: object, preferred_model: Optional[str]) -> Optional[str]:
+    """Selects the best available chat model ID from Ailyn Hub `/v1/models` JSON response."""
+    items: List[str] = []
+    if isinstance(models_payload, dict):
+        raw_list = models_payload.get("data") or models_payload.get("models") or []
+    elif isinstance(models_payload, list):
+        raw_list = models_payload
+    else:
+        raw_list = []
+
+    for entry in raw_list:
+        if isinstance(entry, dict):
+            mid = str(entry.get("id") or entry.get("model_id") or "").strip()
+            caps = entry.get("capabilities")
+            if isinstance(caps, list) and caps and "chat" not in [str(c).lower() for c in caps]:
+                continue
+        elif isinstance(entry, str):
+            mid = entry.strip()
+        else:
+            continue
+        if mid and _is_chat_model_id(mid):
+            items.append(mid)
+
+    if not items:
+        return None
+    if preferred_model:
+        for mid in items:
+            if mid == preferred_model or mid.endswith(f":{preferred_model}"):
+                return mid
+    return items[0]
+
+
+def invalidate_ailyn_cache() -> None:
+    """Clears cached probe result so the next request re-checks or falls back immediately."""
+    with _CACHE_LOCK:
+        _CACHE_STATE["ts"] = 0.0
+        _CACHE_STATE["result"] = None
+        _CACHE_STATE["ok"] = False
+
+
+def get_active_ailyn_llm(force_refresh: bool = False, timeout: float = 0.45) -> Optional[Dict[str, str]]:
+    """
+    Returns active Ailyn Hub endpoint info if Ailyn is running and serving a local chat model:
+        {
+            "source": "ailyn_hub",
+            "base_url": "http://127.0.0.1:49010",
+            "chat_url": "http://127.0.0.1:49010/v1/chat/completions",
+            "model": "qwen3.6-35b-a3b",
+        }
+    Returns None otherwise (disabled, not running, or no chat model available).
+    """
+    if not is_ailyn_hub_enabled():
+        return None
+
+    now = time.monotonic()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            ttl = _POSITIVE_TTL_SEC if _CACHE_STATE["ok"] else _NEGATIVE_TTL_SEC
+            if (now - float(_CACHE_STATE["ts"])) < ttl:
+                res = _CACHE_STATE["result"]
+                return dict(res) if isinstance(res, dict) else None
+
+    base_url, preferred_model = discover_ailyn_hub_config()
+    result: Optional[Dict[str, str]] = None
+    if base_url:
+        try:
+            req = urllib.request.Request(f"{base_url}/v1/models", method="GET")
+            with _urlopen_loopback(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    chosen = _select_chat_model(payload, preferred_model)
+                    if chosen:
+                        result = {
+                            "source": "ailyn_hub",
+                            "base_url": base_url,
+                            "chat_url": f"{base_url}/v1/chat/completions",
+                            "model": chosen,
+                        }
+        except Exception:
+            result = None
+
+    with _CACHE_LOCK:
+        _CACHE_STATE["ts"] = time.monotonic()
+        _CACHE_STATE["result"] = dict(result) if result else None
+        _CACHE_STATE["ok"] = result is not None
+
+    return result

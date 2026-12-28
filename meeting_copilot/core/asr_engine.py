@@ -416,10 +416,21 @@ def translate_en_to_zh_hq(
                 return hq_cached
 
         now = time.time()
+        chat_url = "http://127.0.0.1:18080/v1/chat/completions"
+        ailyn_model: Optional[str] = None
         should_try_llama = False
-        if _LLAMA_STATUS["is_alive"] > 0:
+        try:
+            from meeting_copilot.agent_bridge.ailyn_hub_adapter import get_active_ailyn_llm
+            ailyn_info = get_active_ailyn_llm()
+            if ailyn_info and ailyn_info.get("chat_url") and ailyn_info.get("model"):
+                chat_url = str(ailyn_info["chat_url"])
+                ailyn_model = str(ailyn_info["model"])
+                should_try_llama = True
+        except Exception:
+            pass
+        if not should_try_llama and _LLAMA_STATUS["is_alive"] > 0:
             should_try_llama = True
-        elif (now - _LLAMA_STATUS["last_check"]) > 2.0:
+        elif not should_try_llama and (now - _LLAMA_STATUS["last_check"]) > 2.0:
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
@@ -456,17 +467,21 @@ def translate_en_to_zh_hq(
                     if ctx_key
                     else f"<translate>{clean}</translate>"
                 )
-                payload = json.dumps({
+                payload_dict = {
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                     "temperature": 0.1,
                     "max_tokens": 260,
-                    "cache_prompt": True,
-                }).encode("utf-8")
+                }
+                if ailyn_model:
+                    payload_dict["model"] = ailyn_model
+                else:
+                    payload_dict["cache_prompt"] = True
+                payload = json.dumps(payload_dict).encode("utf-8")
                 req = urllib.request.Request(
-                    "http://127.0.0.1:18080/v1/chat/completions",
+                    chat_url,
                     data=payload,
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -480,17 +495,21 @@ def translate_en_to_zh_hq(
                         zh = _clean_zh_translation(str(msg.get("content", "")))
                         # Guard against LLM accidentally translating <context> together with <translate>
                         if ctx_key and zh and len(zh) > max(len(clean) * 1.45, 90):
-                            retry_payload = json.dumps({
+                            r_dict = {
                                 "messages": [
                                     {"role": "system", "content": system_prompt},
                                     {"role": "user", "content": f"<translate>{clean}</translate>"},
                                 ],
                                 "temperature": 0.1,
                                 "max_tokens": 260,
-                                "cache_prompt": True,
-                            }).encode("utf-8")
+                            }
+                            if ailyn_model:
+                                r_dict["model"] = ailyn_model
+                            else:
+                                r_dict["cache_prompt"] = True
+                            retry_payload = json.dumps(r_dict).encode("utf-8")
                             retry_req = urllib.request.Request(
-                                "http://127.0.0.1:18080/v1/chat/completions",
+                                chat_url,
                                 data=retry_payload,
                                 headers={"Content-Type": "application/json"},
                                 method="POST",
@@ -512,8 +531,15 @@ def translate_en_to_zh_hq(
                                 _cache_put(_TRANSLATION_CACHE, clean, zh)
                             return zh
             except Exception:
-                _LLAMA_STATUS["is_alive"] = 0.0
-                _LLAMA_STATUS["last_check"] = time.time()
+                if ailyn_model:
+                    try:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                        invalidate_ailyn_cache()
+                    except Exception:
+                        pass
+                else:
+                    _LLAMA_STATUS["is_alive"] = 0.0
+                    _LLAMA_STATUS["last_check"] = time.time()
 
     return translate_en_to_zh_fast(clean, cancel_event=cancel_event)
 
@@ -712,10 +738,21 @@ def translate_zh_to_en_hq(
                 return hq_cached
 
         now = time.time()
+        chat_url = "http://127.0.0.1:18080/v1/chat/completions"
+        ailyn_model: Optional[str] = None
         should_try_llama = False
-        if _LLAMA_STATUS["is_alive"] > 0:
+        try:
+            from meeting_copilot.agent_bridge.ailyn_hub_adapter import get_active_ailyn_llm
+            ailyn_info = get_active_ailyn_llm()
+            if ailyn_info and ailyn_info.get("chat_url") and ailyn_info.get("model"):
+                chat_url = str(ailyn_info["chat_url"])
+                ailyn_model = str(ailyn_info["model"])
+                should_try_llama = True
+        except Exception:
+            pass
+        if not should_try_llama and _LLAMA_STATUS["is_alive"] > 0:
             should_try_llama = True
-        elif (now - _LLAMA_STATUS["last_check"]) > 2.0:
+        elif not should_try_llama and (now - _LLAMA_STATUS["last_check"]) > 2.0:
             _LLAMA_STATUS["last_check"] = now
             try:
                 req_chk = urllib.request.Request("http://127.0.0.1:18080/health", method="GET")
@@ -751,17 +788,21 @@ def translate_zh_to_en_hq(
                     if ctx_key
                     else f"<translate>{clean}</translate>"
                 )
-                payload = json.dumps({
+                payload_dict = {
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
                     "temperature": 0.1,
                     "max_tokens": 260,
-                    "cache_prompt": True,
-                }).encode("utf-8")
+                }
+                if ailyn_model:
+                    payload_dict["model"] = ailyn_model
+                else:
+                    payload_dict["cache_prompt"] = True
+                payload = json.dumps(payload_dict).encode("utf-8")
                 req = urllib.request.Request(
-                    "http://127.0.0.1:18080/v1/chat/completions",
+                    chat_url,
                     data=payload,
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -775,17 +816,21 @@ def translate_zh_to_en_hq(
                         en = _clean_en_translation(str(msg.get("content", "")))
                         # Guard against LLM accidentally translating <context> together with <translate>
                         if ctx_key and en and len(en) > max(len(clean) * 4.5, 160):
-                            retry_payload = json.dumps({
+                            r_dict = {
                                 "messages": [
                                     {"role": "system", "content": system_prompt},
                                     {"role": "user", "content": f"<translate>{clean}</translate>"},
                                 ],
                                 "temperature": 0.1,
                                 "max_tokens": 260,
-                                "cache_prompt": True,
-                            }).encode("utf-8")
+                            }
+                            if ailyn_model:
+                                r_dict["model"] = ailyn_model
+                            else:
+                                r_dict["cache_prompt"] = True
+                            retry_payload = json.dumps(r_dict).encode("utf-8")
                             retry_req = urllib.request.Request(
-                                "http://127.0.0.1:18080/v1/chat/completions",
+                                chat_url,
                                 data=retry_payload,
                                 headers={"Content-Type": "application/json"},
                                 method="POST",
@@ -807,8 +852,15 @@ def translate_zh_to_en_hq(
                                 _cache_put(_ZH2EN_FAST_CACHE, clean, en)
                             return en
             except Exception:
-                _LLAMA_STATUS["is_alive"] = 0.0
-                _LLAMA_STATUS["last_check"] = time.time()
+                if ailyn_model:
+                    try:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                        invalidate_ailyn_cache()
+                    except Exception:
+                        pass
+                else:
+                    _LLAMA_STATUS["is_alive"] = 0.0
+                    _LLAMA_STATUS["last_check"] = time.time()
 
     return translate_zh_to_en_fast(clean, cancel_event=cancel_event)
 
@@ -3054,12 +3106,16 @@ def batch_translate_segments(
         return
 
     llama_ready = False
+    batch_chat_url = "http://127.0.0.1:18080/v1/chat/completions"
+    batch_ailyn_model: Optional[str] = None
     try:
         from meeting_copilot.agent_bridge.antigravity_bridge import (
             _LLAMA_SERVER_PORT,
             _is_llama_server_healthy,
+            _resolve_active_llm_endpoint,
         )
-        llama_ready = _is_llama_server_healthy(timeout=0.5)
+        batch_chat_url, batch_ailyn_model, is_ailyn_batch = _resolve_active_llm_endpoint()
+        llama_ready = True if is_ailyn_batch else _is_llama_server_healthy(timeout=0.5)
     except Exception:
         _LLAMA_SERVER_PORT = 18080
 
@@ -3086,17 +3142,21 @@ def batch_translate_segments(
                 )
                 user_prompt = f"请将以下所有段落翻译为简体中文：\n{body}"
 
-            payload = json.dumps({
+            b_payload = {
                 "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
                 "temperature": 0.1,
                 "max_tokens": min(1400, 140 * len(batch_segs) + 120),
-                "cache_prompt": True,
-            }).encode("utf-8")
+            }
+            if batch_ailyn_model:
+                b_payload["model"] = batch_ailyn_model
+            else:
+                b_payload["cache_prompt"] = True
+            payload = json.dumps(b_payload).encode("utf-8")
             req = urllib.request.Request(
-                f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+                batch_chat_url,
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",

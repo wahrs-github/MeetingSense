@@ -788,16 +788,67 @@ def _terminate_external_llama_on_port(port: int) -> bool:
         return False
 
 
+def _resolve_active_llm_endpoint() -> Tuple[str, Optional[str], bool]:
+    """
+    Resolves the active local OpenAI-compatible chat endpoint:
+    1. Running 亿灵 (Ailyn) Hub (when enabled & serving a chat model) -> avoids loading a 2nd 35B model.
+    2. Built-in MeetingSense `llama-server.exe` on 127.0.0.1:_LLAMA_SERVER_PORT.
+    Returns `(chat_url, model_id_or_None, is_ailyn_hub)`.
+    """
+    try:
+        from meeting_copilot.agent_bridge.ailyn_hub_adapter import get_active_ailyn_llm
+        ailyn_info = get_active_ailyn_llm()
+        if ailyn_info and ailyn_info.get("chat_url") and ailyn_info.get("model"):
+            return str(ailyn_info["chat_url"]), str(ailyn_info["model"]), True
+    except Exception:
+        pass
+    return f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False
+
+
+def _build_chat_payload(
+    messages: List[Dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+    stream: bool = False,
+    model_id: Optional[str] = None,
+    is_ailyn: bool = False,
+) -> bytes:
+    import json
+    body: Dict[str, object] = {
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if stream:
+        body["stream"] = True
+    if is_ailyn and model_id:
+        body["model"] = model_id
+    else:
+        body["cache_prompt"] = True
+    return json.dumps(body).encode("utf-8")
+
+
 def ensure_local_llama_server(wait: bool = False, max_wait_sec: float = 75.0) -> bool:
     """
-    Ensures the local llama.cpp Vulkan server is running on 127.0.0.1:18080 with >= 16K unified context.
-    Atomic under _LLAMA_LOCK: checks health + n_ctx, restarts stale <16K servers cleanly without
-    tripping _LLAMA_STOPPING, and launches with 16K unified KV cache (-np 2 --kv-unified -fa off).
+    Ensures a local LLM server is ready:
+    - If 亿灵 (Ailyn) Hub is already running and serving a chat model, reuse it directly
+      without spawning a duplicate 32GB llama-server.exe!
+    - Otherwise launches MeetingSense's built-in llama.cpp Vulkan server on 127.0.0.1:18080
+      with >= 16K unified context (-np 2 --kv-unified -fa off).
     """
     global _LLAMA_SERVER_PROC, _LLAMA_STOPPING
     import subprocess
     import time
     from meeting_copilot.config import DATA_DIR
+
+    # Priority 1: Reuse running Ailyn Hub to avoid double 35B RAM/VRAM allocation
+    try:
+        from meeting_copilot.agent_bridge.ailyn_hub_adapter import get_active_ailyn_llm
+        ailyn_info = get_active_ailyn_llm()
+        if ailyn_info:
+            return True
+    except Exception:
+        pass
 
     server_exe, model_path = _find_llama_server_and_model()
     if not server_exe or not model_path:
@@ -1176,26 +1227,38 @@ def _call_local_llama_chat(
 ) -> Optional[str]:
     import urllib.request
     import json
-    payload = json.dumps({
-        "messages": [
+    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
+    payload = _build_chat_payload(
+        messages=[
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_content},
         ],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "cache_prompt": True,
-    }).encode("utf-8")
+        max_tokens=max_tokens,
+        temperature=temperature,
+        stream=False,
+        model_id=model_id,
+        is_ailyn=is_ailyn,
+    )
     req = urllib.request.Request(
-        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        chat_url,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with llama_request_guard():
-        with _urlopen_local(req, timeout=timeout) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            md = str(res["choices"][0]["message"].get("content") or "").strip()
-            return _strip_streaming_think(md).strip()
+    try:
+        with llama_request_guard():
+            with _urlopen_local(req, timeout=timeout) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                md = str(res["choices"][0]["message"].get("content") or "").strip()
+                return _strip_streaming_think(md).strip()
+    except Exception:
+        if is_ailyn:
+            try:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                invalidate_ailyn_cache()
+            except Exception:
+                pass
+        raise
 
 
 def _stream_local_llama_chat(
@@ -1209,7 +1272,7 @@ def _stream_local_llama_chat(
     throttle_sec: float = 0.07,
 ) -> Optional[str]:
     """
-    Streams chat completions via SSE (`stream: true`, `cache_prompt: true`) from local llama-server.
+    Streams chat completions via SSE (`stream: true`) from Ailyn Hub or built-in local llama-server.
     Throttles UI delta callbacks cleanly, hides <think> blocks, and supports instant cancellation.
     """
     import urllib.request
@@ -1219,18 +1282,20 @@ def _stream_local_llama_chat(
     if cancel_event is not None and cancel_event.is_set():
         return None
 
-    payload = json.dumps({
-        "messages": [
+    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
+    payload = _build_chat_payload(
+        messages=[
             {"role": "system", "content": system_content},
             {"role": "user", "content": user_content},
         ],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": True,
-        "cache_prompt": True,
-    }).encode("utf-8")
+        max_tokens=max_tokens,
+        temperature=temperature,
+        stream=True,
+        model_id=model_id,
+        is_ailyn=is_ailyn,
+    )
     req = urllib.request.Request(
-        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        chat_url,
         data=payload,
         headers={
             "Content-Type": "application/json",
@@ -2451,22 +2516,22 @@ def ask_meeting_local_llm(
     import time
     import urllib.request
     use_stream = on_delta is not None
-    payload_obj = {
-        "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": 900,
-        "cache_prompt": True,
-    }
-    if use_stream:
-        payload_obj["stream"] = True
-    payload = json.dumps(payload_obj).encode("utf-8")
+    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
+    payload = _build_chat_payload(
+        messages=messages,
+        max_tokens=900,
+        temperature=0.2,
+        stream=use_stream,
+        model_id=model_id,
+        is_ailyn=is_ailyn,
+    )
 
     headers = {"Content-Type": "application/json"}
     if use_stream:
         headers["Accept"] = "text/event-stream"
 
     req = urllib.request.Request(
-        f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+        chat_url,
         data=payload,
         headers=headers,
         method="POST",
@@ -2523,6 +2588,12 @@ def ask_meeting_local_llm(
             return False, "No response generated." if is_en else "本地模型未返回有效内容。"
         return True, content
     except Exception as e:
+        if is_ailyn:
+            try:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                invalidate_ailyn_cache()
+            except Exception:
+                pass
         return False, (f"Local LLM error: {e}" if is_en else f"本地模型推理出错：{e}")
 
 
@@ -2535,10 +2606,11 @@ def suggest_meeting_questions_local_llm(
     timeout: float = 45.0,
 ) -> List[Dict[str, str]]:
     """
-    Asks the already-running local llama-server for 3 meeting-specific follow-up questions.
-    Never cold-starts the model. Returns [{"label": short, "q": full_question}, ...] or [].
+    Asks the already-running local LLM (Ailyn Hub or built-in llama-server) for 3 meeting-specific
+    follow-up questions. Never cold-starts a model. Returns [{"label": short, "q": full_question}, ...] or [].
     """
-    if not _is_llama_server_healthy(0.5):
+    _, _, is_ailyn = _resolve_active_llm_endpoint()
+    if not is_ailyn and not _is_llama_server_healthy(0.5):
         return []
     is_en = str(language or "zh").lower() == "en"
     ctx = str(minutes_md or "").strip()[:3500]

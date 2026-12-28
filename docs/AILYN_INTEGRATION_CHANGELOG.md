@@ -1,0 +1,66 @@
+# MeetingSense × 亿灵 (Ailyn · Agent OS) 本地大模型 Hub 接入记录与回退手册
+
+> **接入方案**：方案 B（复用亿灵本机 Model Hub 本地大模型服务，避免双份 35B 模型重复占显存/内存）
+> **接入日期**：2026-12-28
+> **接入前纯净基线版本**：Git Tag **`v1.5.2`**（commit `971d770`）
+> **接入版本**：Git Tag **`v1.6.0`**
+
+---
+
+## 1. 设计原则（零风险、可开关、易回退）
+
+1. **核心逻辑单文件隔离**：所有亿灵发现、探测、模型选择与缓存逻辑全部集中在独立文件 [`meeting_copilot/agent_bridge/ailyn_hub_adapter.py`](../meeting_copilot/agent_bridge/ailyn_hub_adapter.py)，不污染业务主逻辑。
+2. **智能优先级与无感降级**：
+   - 当亿灵正在运行且本机 Hub（`%APPDATA%\Ailyn\run\ports.json` -> `http://127.0.0.1:<hub_port>/v1/models`）存在可用对话模型（如 `qwen3.6-35b-a3b`）时：
+     - `MeetingSense` **直接复用亿灵 Hub**（`POST /v1/chat/completions`，支持流式 SSE），**不再另起**自己的 32 GB `llama-server.exe`。
+   - 当亿灵未运行、无可用对话模型、或单次请求异常时：
+     - 立即失效缓存并**自动无缝回退**到 `MeetingSense` 内置的 `llama-server.exe`（`127.0.0.1:18080`），功能 100% 保持原样。
+3. **不修改任何亿灵文件**：本方案仅**只读**亿灵标准运行配置（`ports.json`、`default_chat_model.json`），不写入也不侵入亿灵安装目录或配置目录。
+
+---
+
+## 2. 完整改动清单（方便审计与逐项清理）
+
+| 文件 | 操作类型 | 改动内容说明 |
+|---|---|---|
+| `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` | **新增** | 亿灵 Hub 独立适配器：`is_ailyn_hub_enabled()`、`discover_ailyn_hub_config()`、`get_active_ailyn_llm()`、`invalidate_ailyn_cache()` |
+| `meeting_copilot/config.py` | **修改（+1 行）** | 在 `DEFAULT_SETTINGS` 新增开关 `"use_ailyn_llm_hub": True` |
+| `meeting_copilot/agent_bridge/antigravity_bridge.py` | **修改** | 新增 `_resolve_active_llm_endpoint()` 与 `_build_chat_payload()`；在 `ensure_local_llama_server()`、`_call_local_llama_chat()`、`_stream_local_llama_chat()`、`ask_meeting_local_llm()`、`suggest_meeting_questions_local_llm()` 中优先复用亿灵 Hub，失败自动清缓存回退 |
+| `meeting_copilot/core/asr_engine.py` | **修改** | 在 `translate_en_to_zh_hq()`、`translate_zh_to_en_hq()`、`batch_translate_segments()` 中优先复用亿灵 Hub，失败自动回退内置 `llama-server` |
+| `docs/AILYN_INTEGRATION_CHANGELOG.md` | **新增** | 本文档（接入变更台账与回退操作指南） |
+
+---
+
+## 3. 配置开关与环境变量
+
+- **配置文件开关**（`%LOCALAPPDATA%\MeetingSense\data\settings.json`）：
+  ```json
+  "use_ailyn_llm_hub": true
+  ```
+  设为 `false` 立即停用亿灵 Hub 复用，切回内置 `llama-server.exe`。
+- **环境变量覆盖（临时调试 / 强制禁用）**：
+  - `MEETINGSENSE_DISABLE_AILYN_HUB=1`：强制禁用亿灵 Hub，完全走内置 `llama-server.exe`；
+  - `MEETINGSENSE_AILYN_HUB_URL=http://127.0.0.1:49010`：手动指定亿灵 Hub 地址；
+  - `MEETINGSENSE_AILYN_MODEL=qwen3.6-35b-a3b`：手动指定优先使用的模型 ID。
+
+---
+
+## 4. 三种一键回退 / 彻底删除方式
+
+### 方式一：不改代码，1 秒停用（推荐临时切换）
+在 `%LOCALAPPDATA%\MeetingSense\data\settings.json` 中把 `"use_ailyn_llm_hub"` 改为 `false`（或设置环境变量 `MEETINGSENSE_DISABLE_AILYN_HUB=1`），重启 MeetingSense 即可完全恢复为只用内置 `llama-server.exe`。
+
+### 方式二：Git 一键无损回退到接入前基线 `v1.5.2`
+```powershell
+cd C:\Users\PTL326\Desktop\T1\MeetingSense
+# 仅撤销 v1.6.0 这次亿灵接入提交（保留之后可能新增的其他提交）
+& "C:\Program Files\Git\cmd\git.exe" revert v1.6.0
+```
+或直接切回接入前的纯净基线版本：
+```powershell
+& "C:\Program Files\Git\cmd\git.exe" checkout v1.5.2
+```
+
+### 方式三：手动彻底删除
+1. 删除 `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` 和 `docs/AILYN_INTEGRATION_CHANGELOG.md`；
+2. 用 `git checkout v1.5.2 -- meeting_copilot/config.py meeting_copilot/agent_bridge/antigravity_bridge.py meeting_copilot/core/asr_engine.py` 还原 3 个修改文件即可。
