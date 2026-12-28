@@ -1,0 +1,50 @@
+{
+  "skill_id": "meetingsense",
+  "icon": "",
+  "skill_code": [
+    "meetingsense"
+  ],
+  "scenario_no": "",
+  "category": "productivity",
+  "license": "",
+  "attribution": "MeetingSense Local AI Meeting Copilot",
+  "version": "1.0.0",
+  "last_updated": "2026-12-28",
+  "default_language": "zh-CN",
+  "languages": [
+    "en",
+    "zh-CN"
+  ],
+  "en": {
+    "name": "MeetingSense Copilot",
+    "summary": "Control local meeting recording, read live transcripts/whiteboards, search history, and save AI meeting minutes.",
+    "tags": [
+      "productivity",
+      "meeting",
+      "local-ai"
+    ],
+    "description": "Connect Ailyn to MeetingSense, a local heterogeneous AI meeting assistant. Start or stop audio/video meeting recordings, inspect real-time speaker-attributed transcripts and captured whiteboard OCR during an active meeting, list or search past meetings, retrieve full transcripts and summaries, and write refined Markdown meeting minutes directly back into MeetingSense.",
+    "use_cases": [
+      "Start or stop a MeetingSense recording by voice or text",
+      "Ask what was discussed in the last few minutes of an ongoing meeting",
+      "Search past meetings and summarize action items or draft follow-up emails",
+      "Refine a meeting summary with Ailyn and save it back into MeetingSense"
+    ]
+  },
+  "zh-CN": {
+    "name": "MeetingSense 智能会议助手",
+    "summary": "控制本地会议录制、读取实时转写与板书、检索历史会议纪要并回写精炼结论。",
+    "tags": [
+      "办公效率",
+      "会议纪要",
+      "端侧AI"
+    ],
+    "description": "将亿灵与本地异构 AI 会议助手 MeetingSense 打通。可通过自然语言一键开启或停止会议录制，在开会途中实时查询最近几分钟的发言与白板 OCR，列出或搜索历史会议记录，读取完整逐字稿与纪要，并将亿灵深度整理后的 Markdown 纪要直接回写到 MeetingSense 历史中心自动展示。",
+    "use_cases": [
+      "语音或文字指令一键打开 MeetingSense 开始/停止录会",
+      "开会途中追问“刚才 5 分钟大家在讨论什么、有哪些分歧”",
+      "检索历史会议纪要与逐字稿，自动提炼待办或起草会后跟进邮件",
+      "用亿灵大模型重塑会议纪要并一键写回 MeetingSense 展示"
+    ]
+  }
+}

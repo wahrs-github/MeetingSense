@@ -64,3 +64,39 @@ cd C:\Users\PTL326\Desktop\T1\MeetingSense
 ### 方式三：手动彻底删除
 1. 删除 `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` 和 `docs/AILYN_INTEGRATION_CHANGELOG.md`；
 2. 用 `git checkout v1.5.2 -- meeting_copilot/config.py meeting_copilot/agent_bridge/antigravity_bridge.py meeting_copilot/core/asr_engine.py` 还原 3 个修改文件即可。
+
+
+---
+
+## 5. 补充接入：方案 A — 亿灵 `meetingsense` 本地 Skill（`v1.6.1`）
+
+### 新增与修改文件清单
+
+| 位置 | 操作类型 | 说明 |
+|---|---|---|
+| `integrations/ailyn_skill/meetingsense/ailyn_description.json` | **新增（仓库）** | 亿灵技能商店/技能管理界面展示用中英双语元数据 |
+| `integrations/ailyn_skill/meetingsense/SKILL.md` | **新增（仓库）** | 亿灵 Agent 技能调用说明书（7 个子命令与使用规范） |
+| `integrations/ailyn_skill/meetingsense/config.json` | **新增（仓库）** | 指向 MeetingSense 根目录与数据目录 |
+| `integrations/ailyn_skill/meetingsense/scripts/meetingsense_cli.py` | **新增（仓库）** | 纯标准库 CLI 桥接器（`status / start / stop / context / list / get / save_minutes`），兼容亿灵内置 `skill_runtime\python\python.exe` |
+| `integrations/ailyn_skill/install_to_ailyn.ps1` | **新增（仓库）** | 一键安装脚本（自动备份 `~/.ailyn/agent/skills.json` 并运行冒烟测试） |
+| `integrations/ailyn_skill/uninstall_from_ailyn.ps1` | **新增（仓库）** | 一键彻底卸载脚本（删除技能目录并移除 `skills.json` 注册项） |
+| `C:\Users\PTL326\.ailyn\agent\skills\meetingsense\` | **安装到亿灵** | 由 `install_to_ailyn.ps1` 复制生成的运行副本 |
+| `C:\Users\PTL326\.ailyn\agent\skills.json` | **注册修改** | 新增 `"meetingsense": {"enabled": true, "name": "meetingsense"}`（原文件已备份至 `skills.json.bak_before_meetingsense`） |
+
+### 在亿灵里怎么用（重启亿灵后生效）
+直接用自然语言对亿灵说：
+- 「帮我打开 MeetingSense 开始录一场会」（或「纯音频模式开始录会」）
+- 「刚才 5 分钟大家在讨论什么？有没有分歧？」
+- 「查一下我最近几场会议，把关于 Agent 的那场纪要读出来」
+- 「把刚才那场会改成高管汇报版纪要并回写进 MeetingSense」
+- 「停止当前的会议录制」
+
+### 一键卸载方案 A（彻底恢复亿灵配置）
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\PTL326\Desktop\T1\MeetingSense\integrations\ailyn_skill\uninstall_from_ailyn.ps1"
+```
+如需把代码仓库也一并回退到接入亿灵前的纯净基线：
+```powershell
+cd C:\Users\PTL326\Desktop\T1\MeetingSense
+& "C:\Program Files\Git\cmd\git.exe" revert v1.6.1 v1.6.0
+```
