@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -99,8 +99,25 @@ def _load_history(history_file: Path) -> List[Dict[str, Any]]:
 
 
 def _is_meetingsense_running() -> bool:
+    """Fast (<1ms) single-instance named-pipe check matching MeetingSense's QLocalServer."""
     if os.name != "nt":
         return False
+    try:
+        import ctypes
+        # MeetingSense creates QLocalServer("MeetingSenseCopilot_SingleInstance") -> \\.\pipe\...
+        pipe_name = r"\\.\pipe\MeetingSenseCopilot_SingleInstance"
+        res = ctypes.windll.kernel32.WaitNamedPipeW(pipe_name, 50)
+        if res != 0:
+            return True
+        # ERROR_SEM_TIMEOUT (121) means pipe exists but busy; ERROR_FILE_NOT_FOUND (2) means not running
+        err = ctypes.windll.kernel32.GetLastError()
+        if err in (121, 231):  # ERROR_SEM_TIMEOUT / ERROR_PIPE_BUSY
+            return True
+        if err == 2:  # ERROR_FILE_NOT_FOUND
+            return False
+    except Exception:
+        pass
+    # Fallback only if Win32 API fails
     try:
         out = subprocess.check_output(
             [
@@ -115,20 +132,22 @@ def _is_meetingsense_running() -> bool:
         return False
 
 
-def _ensure_meetingsense_launched(ms_root: Path) -> bool:
+def _ensure_meetingsense_launched(ms_root: Path) -> Tuple[bool, bool]:
+    """Returns (ok, already_running). Launches detached without blocking sleep."""
     if _is_meetingsense_running():
-        return True
+        return True, True
     vbs = ms_root / "启动_MeetingSense.vbs"
     bat = ms_root / "start_copilot.bat"
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+    flags = no_win | detached
     if vbs.exists():
-        subprocess.Popen(["wscript.exe", str(vbs)], cwd=str(ms_root))
+        subprocess.Popen(["wscript.exe", str(vbs)], cwd=str(ms_root), creationflags=flags)
     elif bat.exists():
-        subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(ms_root))
+        subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(ms_root), creationflags=flags)
     else:
-        return False
-    # Give GUI process ~2.5s to start listening on agent trigger timer
-    time.sleep(2.5)
-    return True
+        return False, False
+    return True, False
 
 
 def _resolve_session_dir(item: Dict[str, Any], recordings_dir: Path) -> Optional[Path]:
@@ -175,16 +194,26 @@ def cmd_status(paths: Dict[str, Path]) -> Dict[str, Any]:
 
 def cmd_start(paths: Dict[str, Path], mode: str) -> Dict[str, Any]:
     mode_norm = "audio" if str(mode).lower() == "audio" else "video"
-    launched = _ensure_meetingsense_launched(paths["ms_root"])
-    if not launched:
-        return {"ok": False, "error": f"MeetingSense launcher not found under {paths['ms_root']}"}
+    # Write trigger file FIRST so MeetingSense picks it up on its very first 800ms timer tick!
     req_file = paths["data_dir"] / "agent_start_request.json"
     _atomic_write_text(req_file, json.dumps({"mode": mode_norm}, ensure_ascii=False))
+    launched, already_running = _ensure_meetingsense_launched(paths["ms_root"])
+    if not launched:
+        try:
+            req_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return {"ok": False, "error": f"MeetingSense launcher not found under {paths['ms_root']}"}
     return {
         "ok": True,
         "status": "started",
+        "already_running": already_running,
         "mode": mode_norm,
-        "message": f"已触发 MeetingSense 开始 {mode_norm} 模式会议录制。",
+        "message": (
+            f"已触发 MeetingSense 开始 {mode_norm} 模式会议录制。"
+            if already_running
+            else f"正在后台启动 MeetingSense，就绪后将自动开始 {mode_norm} 模式会议录制。"
+        ),
     }
 
 
