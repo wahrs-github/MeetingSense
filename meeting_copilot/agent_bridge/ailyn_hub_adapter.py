@@ -27,9 +27,11 @@ _CACHE_STATE: Dict[str, object] = {
     "ts": 0.0,
     "result": None,
     "ok": False,
+    "cooldown_until": 0.0,
 }
 _POSITIVE_TTL_SEC = 5.0
 _NEGATIVE_TTL_SEC = 4.0
+_UNHEALTHY_COOLDOWN_SEC = 60.0
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -140,6 +142,9 @@ def _select_chat_model(models_payload: object, preferred_model: Optional[str]) -
     for entry in raw_list:
         if isinstance(entry, dict):
             mid = str(entry.get("id") or entry.get("model_id") or "").strip()
+            avail = str(entry.get("availability") or "").strip().lower()
+            if avail and avail in ("unavailable", "offline", "error", "stopped", "disabled"):
+                continue
             caps = entry.get("capabilities")
             if isinstance(caps, list) and caps and "chat" not in [str(c).lower() for c in caps]:
                 continue
@@ -159,24 +164,29 @@ def _select_chat_model(models_payload: object, preferred_model: Optional[str]) -
     return items[0]
 
 
-def invalidate_ailyn_cache() -> None:
-    """Clears cached probe result so the next request re-checks or falls back immediately."""
+def invalidate_ailyn_cache(cooldown_sec: float = 0.0) -> None:
+    """Clears cached probe result; optionally applies a circuit-breaker cooldown so fallback sticks."""
     with _CACHE_LOCK:
         _CACHE_STATE["ts"] = 0.0
         _CACHE_STATE["result"] = None
         _CACHE_STATE["ok"] = False
+        if cooldown_sec > 0.0:
+            _CACHE_STATE["cooldown_until"] = max(
+                float(_CACHE_STATE.get("cooldown_until") or 0.0),
+                time.monotonic() + float(cooldown_sec),
+            )
 
 
 def get_active_ailyn_llm(force_refresh: bool = False, timeout: float = 0.45) -> Optional[Dict[str, str]]:
     """
-    Returns active Ailyn Hub endpoint info if Ailyn is running and serving a local chat model:
+    Returns active Ailyn Hub endpoint info if Ailyn is running and serving an AVAILABLE local chat model:
         {
             "source": "ailyn_hub",
             "base_url": "http://127.0.0.1:49010",
             "chat_url": "http://127.0.0.1:49010/v1/chat/completions",
             "model": "qwen3.6-35b-a3b",
         }
-    Returns None otherwise (disabled, not running, or no chat model available).
+    Returns None otherwise (disabled, not running, node offline/unavailable, or in cooldown).
     """
     if not is_ailyn_hub_enabled():
         return None
@@ -184,6 +194,8 @@ def get_active_ailyn_llm(force_refresh: bool = False, timeout: float = 0.45) -> 
     now = time.monotonic()
     if not force_refresh:
         with _CACHE_LOCK:
+            if now < float(_CACHE_STATE.get("cooldown_until") or 0.0):
+                return None
             ttl = _POSITIVE_TTL_SEC if _CACHE_STATE["ok"] else _NEGATIVE_TTL_SEC
             if (now - float(_CACHE_STATE["ts"])) < ttl:
                 res = _CACHE_STATE["result"]
@@ -267,11 +279,11 @@ def urlopen_ailyn_polite(
                     raise RuntimeError("Ailyn request cancelled during 429 backoff")
             else:
                 if e.code != 429:
-                    invalidate_ailyn_cache()
+                    invalidate_ailyn_cache(cooldown_sec=_UNHEALTHY_COOLDOWN_SEC)
                 raise
         except Exception:
             _AILYN_SLOT_LOCK.release()
-            invalidate_ailyn_cache()
+            invalidate_ailyn_cache(cooldown_sec=_UNHEALTHY_COOLDOWN_SEC)
             raise
 
         if should_retry:
