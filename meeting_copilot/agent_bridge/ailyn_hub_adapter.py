@@ -11,15 +11,18 @@ Design goals:
 - Returns `None` whenever disabled, Ailyn is not running, or no chat model is ready, allowing
   MeetingSense to seamlessly fall back to its built-in `llama-server.exe`.
 """
+import contextlib
 import json
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 _CACHE_LOCK = threading.Lock()
+_AILYN_SLOT_LOCK = threading.Lock()
 _CACHE_STATE: Dict[str, object] = {
     "ts": 0.0,
     "result": None,
@@ -211,3 +214,76 @@ def get_active_ailyn_llm(force_refresh: bool = False, timeout: float = 0.45) -> 
         _CACHE_STATE["ok"] = result is not None
 
     return result
+
+
+def _sleep_cancelable(seconds: float, cancel_event: Optional[threading.Event] = None) -> bool:
+    """Sleeps up to `seconds`, returning False early if `cancel_event` is set."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        time.sleep(min(0.2, max(0.02, deadline - time.monotonic())))
+    return not (cancel_event is not None and cancel_event.is_set())
+
+
+@contextlib.contextmanager
+def urlopen_ailyn_polite(
+    req: urllib.request.Request,
+    timeout: float = 60.0,
+    cancel_event: Optional[threading.Event] = None,
+    max_429_retries: int = 4,
+) -> Iterator[object]:
+    """
+    Polite single-slot wrapper for Ailyn Hub HTTP requests:
+    1. Serializes MeetingSense's own calls via `_AILYN_SLOT_LOCK` so MeetingSense never
+       sends 2 concurrent requests to Ailyn's single-slot Vulkan backend.
+    2. On HTTP 429 (`all inference slots are occupied`, i.e., user is actively chatting in Ailyn),
+       releases the lock immediately, backs off politely (1.8s -> 3.0s -> 4.5s -> 6.0s),
+       and retries without invalidating Ailyn's healthy cache.
+    3. On connection/5xx errors, invalidates Ailyn cache so caller can fall back cleanly.
+    """
+    backoffs = (1.8, 3.0, 4.5, 6.0)
+    attempt = 0
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Ailyn request cancelled")
+
+        _AILYN_SLOT_LOCK.acquire()
+        resp = None
+        should_retry = False
+        try:
+            resp = _urlopen_loopback(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            _AILYN_SLOT_LOCK.release()
+            if e.code == 429 and attempt < max_429_retries:
+                wait_s = backoffs[min(attempt, len(backoffs) - 1)]
+                print(
+                    f"[AilynHub] Slot busy (HTTP 429), yielding to Ailyn chat for {wait_s:.1f}s "
+                    f"(retry {attempt + 1}/{max_429_retries})..."
+                )
+                attempt += 1
+                should_retry = True
+                if not _sleep_cancelable(wait_s, cancel_event):
+                    raise RuntimeError("Ailyn request cancelled during 429 backoff")
+            else:
+                if e.code != 429:
+                    invalidate_ailyn_cache()
+                raise
+        except Exception:
+            _AILYN_SLOT_LOCK.release()
+            invalidate_ailyn_cache()
+            raise
+
+        if should_retry:
+            continue
+
+        try:
+            yield resp
+            return
+        finally:
+            try:
+                if resp is not None:
+                    resp.close()
+            except Exception:
+                pass
+            _AILYN_SLOT_LOCK.release()

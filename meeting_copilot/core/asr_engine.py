@@ -407,6 +407,41 @@ def translate_en_to_zh_hq(
             _cache_put(_TRANSLATION_CACHE, clean, zh)
         return zh
 
+    # Priority 1: Dedicated local CPU translator (`HY-MT1.5-1.8B` on 127.0.0.1:18081)
+    # Zero GPU/slot contention with 亿灵 (Ailyn) Hub or main 35B LLM!
+    try:
+        from meeting_copilot.agent_bridge.local_translator import (
+            is_local_translator_available,
+            translate_with_local_translator,
+        )
+        if is_local_translator_available():
+            raw_zh = translate_with_local_translator(
+                clean,
+                target_lang="zh",
+                prev_context=ctx_key,
+                cancel_event=cancel_event,
+                timeout=12.0,
+            )
+            zh = _clean_zh_translation(raw_zh)
+            if ctx_key and zh and len(zh) > max(len(clean) * 1.6, 95):
+                raw_zh2 = translate_with_local_translator(
+                    clean,
+                    target_lang="zh",
+                    prev_context="",
+                    cancel_event=cancel_event,
+                    timeout=10.0,
+                )
+                zh2 = _clean_zh_translation(raw_zh2)
+                if _is_valid_zh_translation(zh2):
+                    zh = zh2
+            if _is_valid_zh_translation(zh):
+                with _TR_CACHE_LOCK:
+                    _cache_put(_HQ_TR_CACHE, cache_key, zh)
+                    _cache_put(_TRANSLATION_CACHE, clean, zh)
+                return zh
+    except Exception:
+        pass
+
     with _LLM_TR_LOCK:
         if cancel_event is not None and cancel_event.is_set():
             return ""
@@ -487,8 +522,13 @@ def translate_en_to_zh_hq(
                     method="POST",
                 )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
+                def _open_tr_req(r_obj, t_sec):
+                    if ailyn_model:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        return urlopen_ailyn_polite(r_obj, timeout=t_sec, cancel_event=cancel_event, max_429_retries=2)
+                    return _urlopen_local(r_obj, timeout=t_sec)
                 with llama_request_guard():
-                    with _urlopen_local(req, timeout=8.0) as resp:
+                    with _open_tr_req(req, 8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         choices = data.get("choices") or []
                         msg = (choices[0].get("message") or {}) if choices else {}
@@ -515,7 +555,7 @@ def translate_en_to_zh_hq(
                                 method="POST",
                             )
                             try:
-                                with _urlopen_local(retry_req, timeout=6.0) as r_resp:
+                                with _open_tr_req(retry_req, 6.0) as r_resp:
                                     r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
                                     r_choices = r_data.get("choices") or []
                                     r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
@@ -531,13 +571,7 @@ def translate_en_to_zh_hq(
                                 _cache_put(_TRANSLATION_CACHE, clean, zh)
                             return zh
             except Exception:
-                if ailyn_model:
-                    try:
-                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
-                        invalidate_ailyn_cache()
-                    except Exception:
-                        pass
-                else:
+                if not ailyn_model:
                     _LLAMA_STATUS["is_alive"] = 0.0
                     _LLAMA_STATUS["last_check"] = time.time()
 
@@ -729,6 +763,40 @@ def translate_zh_to_en_hq(
         if hq_cached:
             return hq_cached
 
+    # Priority 1: Dedicated local CPU translator (`HY-MT1.5-1.8B` on 127.0.0.1:18081)
+    try:
+        from meeting_copilot.agent_bridge.local_translator import (
+            is_local_translator_available,
+            translate_with_local_translator,
+        )
+        if is_local_translator_available():
+            raw_en = translate_with_local_translator(
+                clean,
+                target_lang="en",
+                prev_context=ctx_key,
+                cancel_event=cancel_event,
+                timeout=12.0,
+            )
+            en = _clean_en_translation(raw_en)
+            if ctx_key and en and len(en) > max(len(clean) * 4.5, 160):
+                raw_en2 = translate_with_local_translator(
+                    clean,
+                    target_lang="en",
+                    prev_context="",
+                    cancel_event=cancel_event,
+                    timeout=10.0,
+                )
+                en2 = _clean_en_translation(raw_en2)
+                if _is_valid_en_translation(en2):
+                    en = en2
+            if _is_valid_en_translation(en):
+                with _TR_CACHE_LOCK:
+                    _cache_put(_ZH2EN_HQ_CACHE, cache_key, en)
+                    _cache_put(_ZH2EN_FAST_CACHE, clean, en)
+                return en
+    except Exception:
+        pass
+
     with _LLM_TR_LOCK:
         if cancel_event is not None and cancel_event.is_set():
             return ""
@@ -808,8 +876,13 @@ def translate_zh_to_en_hq(
                     method="POST",
                 )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
+                def _open_tr_req_en(r_obj, t_sec):
+                    if ailyn_model:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        return urlopen_ailyn_polite(r_obj, timeout=t_sec, cancel_event=cancel_event, max_429_retries=2)
+                    return _urlopen_local(r_obj, timeout=t_sec)
                 with llama_request_guard():
-                    with _urlopen_local(req, timeout=8.0) as resp:
+                    with _open_tr_req_en(req, 8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         choices = data.get("choices") or []
                         msg = (choices[0].get("message") or {}) if choices else {}
@@ -836,7 +909,7 @@ def translate_zh_to_en_hq(
                                 method="POST",
                             )
                             try:
-                                with _urlopen_local(retry_req, timeout=6.0) as r_resp:
+                                with _open_tr_req_en(retry_req, 6.0) as r_resp:
                                     r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
                                     r_choices = r_data.get("choices") or []
                                     r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
@@ -852,13 +925,7 @@ def translate_zh_to_en_hq(
                                 _cache_put(_ZH2EN_FAST_CACHE, clean, en)
                             return en
             except Exception:
-                if ailyn_model:
-                    try:
-                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
-                        invalidate_ailyn_cache()
-                    except Exception:
-                        pass
-                else:
+                if not ailyn_model:
                     _LLAMA_STATUS["is_alive"] = 0.0
                     _LLAMA_STATUS["last_check"] = time.time()
 
@@ -1730,6 +1797,22 @@ class StreamingASREngine:
         with self._partial_state_lock:
             self._prev_en_context = ""
         self._reset_partial_tr_state()
+
+        # Pre-warm dedicated local CPU translator asynchronously so first foreign line translates in <0.5s
+        try:
+            from meeting_copilot.agent_bridge.local_translator import (
+                ensure_local_translator_server,
+                is_local_translator_available,
+            )
+            if is_local_translator_available():
+                threading.Thread(
+                    target=ensure_local_translator_server,
+                    kwargs={"wait": False},
+                    daemon=True,
+                    name="PrewarmLocalTranslator",
+                ).start()
+        except Exception:
+            pass
 
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
@@ -2953,15 +3036,17 @@ def polish_transcripts_with_ocr_and_llm(
         from meeting_copilot.agent_bridge.antigravity_bridge import (
             _LLAMA_SERVER_PORT,
             _is_llama_server_healthy,
+            _resolve_active_llm_endpoint,
             ensure_local_llama_server,
         )
-        # Always ensure local llama-server is ready for post-ASR contextual proofreading
-        # (20.6GB model cold-start takes ~35-45s and is immediately reused by minutes generation).
+        # Always ensure local llama-server (or Ailyn Hub) is ready for post-ASR contextual proofreading
         if total_chars >= 15 or ocr_tokens:
             if not ensure_local_llama_server(wait=True, max_wait_sec=75.0):
                 return transcripts
         elif not _is_llama_server_healthy(timeout=0.4):
             return transcripts
+
+        polish_chat_url, polish_ailyn_model, is_ailyn_polish = _resolve_active_llm_endpoint()
 
         # Cap OCR hotwords sent to LLM to at most 30 concise terms (<= 500 chars) so prompts stay fast
         concise_tokens = sorted(
@@ -2997,7 +3082,7 @@ def polish_transcripts_with_ocr_and_llm(
 4. 严格输出标准 JSON 数组，严禁包含任何前缀、解释或 markdown 标记：
 [{{"id": 0, "text": "校准后的句子"}}, {{"id": 1, "text": "校准后的句子"}}]
 """
-            payload = json.dumps({
+            p_body = {
                 "messages": [
                     {
                         "role": "system",
@@ -3007,18 +3092,28 @@ def polish_transcripts_with_ocr_and_llm(
                 ],
                 "temperature": 0.1,
                 "max_tokens": 900,
-            }).encode("utf-8")
+            }
+            if is_ailyn_polish and polish_ailyn_model:
+                p_body["model"] = polish_ailyn_model
+            else:
+                p_body["cache_prompt"] = True
+            payload = json.dumps(p_body).encode("utf-8")
 
             req = urllib.request.Request(
-                f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions",
+                polish_chat_url,
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
             try:
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
+                def _open_polish_req():
+                    if is_ailyn_polish:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        return urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3)
+                    return _urlopen_local(req, timeout=25.0)
                 with llama_request_guard():
-                    with _urlopen_local(req, timeout=25.0) as resp:
+                    with _open_polish_req() as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                         content = str(data["choices"][0]["message"]["content"]).strip()
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
@@ -3074,7 +3169,8 @@ def polish_transcripts_with_ocr_and_llm(
             except Exception as e:
                 print(f"[ASR] Batch polish error: {e}")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        polish_workers = 1 if is_ailyn_polish else 2
+        with concurrent.futures.ThreadPoolExecutor(max_workers=polish_workers) as pool:
             list(pool.map(_polish_one_batch, batches_to_polish))
     except Exception as e:
         print(f"[ASR] polish_transcripts_with_ocr_and_llm error: {e}")
@@ -3105,9 +3201,48 @@ def batch_translate_segments(
     if not pending:
         return
 
+    # Priority 1: Dedicated local CPU translator (`HY-MT1.5-1.8B` on 127.0.0.1:18081, -np 2)
+    # Translates all pending segments purely offline with ZERO contention on Ailyn Hub!
+    try:
+        from meeting_copilot.agent_bridge.local_translator import (
+            ensure_local_translator_server,
+            is_local_translator_available,
+            translate_with_local_translator,
+        )
+        if is_local_translator_available() and ensure_local_translator_server(wait=True, max_wait_sec=20.0):
+            import concurrent.futures
+
+            indexed = []
+            prev_c = ""
+            for seg in pending:
+                t = str(seg.get("text", "")).strip()
+                indexed.append((seg, t, prev_c))
+                prev_c = (prev_c + " " + t).strip()[-160:]
+
+            def _tr_one_local(item):
+                seg, src_t, ctx_t = item
+                raw_tr = translate_with_local_translator(src_t, target_lang=lang_norm, prev_context=ctx_t, timeout=14.0)
+                if is_en_target:
+                    cleaned = _clean_en_translation(raw_tr)
+                    if _is_valid_en_translation(cleaned):
+                        seg["translation"] = cleaned
+                else:
+                    cleaned = _clean_zh_translation(raw_tr)
+                    if _is_valid_zh_translation(cleaned):
+                        seg["translation"] = cleaned
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(_tr_one_local, indexed))
+            # If all segments got translated cleanly, return immediately without touching Ailyn/35B LLM!
+            if all(s.get("translation") for s in pending):
+                return
+    except Exception as e:
+        print(f"[ASR] Local CPU batch translator fallback: {e}")
+
     llama_ready = False
     batch_chat_url = "http://127.0.0.1:18080/v1/chat/completions"
     batch_ailyn_model: Optional[str] = None
+    is_ailyn_batch = False
     try:
         from meeting_copilot.agent_bridge.antigravity_bridge import (
             _LLAMA_SERVER_PORT,
@@ -3163,8 +3298,13 @@ def batch_translate_segments(
             )
             try:
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
+                def _open_batch_req():
+                    if is_ailyn_batch:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        return urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3)
+                    return _urlopen_local(req, timeout=25.0)
                 with llama_request_guard():
-                    with _urlopen_local(req, timeout=25.0) as resp:
+                    with _open_batch_req() as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
                         content = str(data["choices"][0]["message"]["content"]).strip()
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
@@ -3212,7 +3352,8 @@ def batch_translate_segments(
             except Exception as e:
                 print(f"[ASR] Batch translation fallback: {e}")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        batch_workers = 1 if is_ailyn_batch else 2
+        with concurrent.futures.ThreadPoolExecutor(max_workers=batch_workers) as pool:
             list(pool.map(_translate_batch, batches))
 
     # Fallback for any segment still missing translation

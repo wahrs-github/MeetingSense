@@ -138,6 +138,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "auto_dewarp": True,
     "offline_only_mode": True,
     "use_ailyn_llm_hub": True,
+    "use_local_translator": True,
     "llm_idle_unload_sec": 180,
     "onboarding_completed": False,
     "auto_start": False,

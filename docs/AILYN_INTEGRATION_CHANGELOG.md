@@ -98,5 +98,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\PTL326\Desktop\T1\
 如需把代码仓库也一并回退到接入亿灵前的纯净基线：
 ```powershell
 cd C:\Users\PTL326\Desktop\T1\MeetingSense
-& "C:\Program Files\Git\cmd\git.exe" revert v1.6.1 v1.6.0
+& "C:\Program Files\Git\cmd\git.exe" revert v1.6.2 v1.6.1 v1.6.0
 ```
+
+---
+
+## 6. 并发解耦优化：独立 CPU 翻译小模型 + 亿灵单槽位礼让（`v1.6.2`）
+
+### 背景与根因
+亿灵本机 `qwen3.6-35b-a3b` 推理后端仅支持 **1 个并发推理槽位**（无排队，忙时直接返回 `HTTP 429: all inference slots are occupied`）。当 MeetingSense 开启纯离线实时翻译或会后批量翻译时，高频翻译请求会与亿灵对话抢占同一槽位。
+
+### 解决方案与改动清单
+
+| 文件 / 路径 | 操作类型 | 说明 |
+|---|---|---|
+| `meeting_copilot/models/translator/HY-MT1.5-1.8B-Q4_K_M.gguf` | **新增（本地模型，不入库）** | 腾讯开源专用中英翻译小模型（1.08 GB），支持口语与技术术语双向互译 |
+| `meeting_copilot/agent_bridge/local_translator.py` | **新增** | 独立纯 CPU 翻译服务管理模块（复用内置 `llama-server.exe`，端口 `18081`，`-ngl 0 -np 2 -c 2048`），零 GPU/显存占用，与亿灵彻底物理隔离；支持闲置 300s 自动卸载、Windows Job Object 退出联动清理 |
+| `meeting_copilot/config.py` | **修改（+1 行）** | 在 `DEFAULT_SETTINGS` 新增开关 `"use_local_translator": True` |
+| `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` | **修改** | 新增 `_AILYN_SLOT_LOCK` 单通道串行锁与 `urlopen_ailyn_polite()`：MeetingSense 发往亿灵的所有请求严格串行（绝不自相拥堵）；遇到 `HTTP 429`（用户正在亿灵聊天）立即释放锁并按 `1.8s -> 3.0s -> 4.5s -> 6.0s` 退让重试，且不错误失效亿灵健康缓存 |
+| `meeting_copilot/agent_bridge/antigravity_bridge.py` | **修改** | 纪要生成（流式/非流式）、AI 追问、问题推荐在走亿灵 Hub 时全部接入 `urlopen_ailyn_polite()`；应用退出时联动关闭 18081 翻译服务 |
+| `meeting_copilot/core/asr_engine.py` | **修改** | 实时字幕双向翻译（`translate_en_to_zh_hq` / `translate_zh_to_en_hq`）与会后批量翻译（`batch_translate_segments`）全部优先走 18081 独立 CPU 翻译小模型（零触碰亿灵）；录音开始时异步预热；转写校准（`polish_transcripts_with_ocr_and_llm`）接入亿灵端点并在亿灵模式下强制 `max_workers=1` + 429 礼让 |
+
+### 独立开关与清理方式
+- **停用独立小翻译模型**：在 `settings.json` 将 `"use_local_translator"` 设为 `false`，或设置环境变量 `MEETINGSENSE_DISABLE_LOCAL_TRANSLATOR=1`；如需回收 1.08 GB 硬盘空间，直接删除 `meeting_copilot/models/translator/` 目录即可，系统自动降级。
+- **Git 回退**：`git revert v1.6.2`（或 `git checkout v1.5.2` 一键回到接入亿灵前纯净版）。

@@ -939,11 +939,16 @@ def ensure_local_llama_server(wait: bool = False, max_wait_sec: float = 75.0) ->
 
 
 def stop_local_llama_server() -> None:
-    """Stops the managed llama-server.exe child process cleanly on application exit."""
+    """Stops managed llama-server.exe processes (main LLM + local CPU translator) cleanly on exit."""
     global _LLAMA_STOPPING
     with _LLAMA_LOCK:
         _LLAMA_STOPPING = True
         _terminate_managed_llama_locked()
+    try:
+        from meeting_copilot.agent_bridge.local_translator import stop_local_translator_server
+        stop_local_translator_server()
+    except Exception:
+        pass
 
 
 atexit.register(stop_local_llama_server)
@@ -1224,6 +1229,7 @@ def _call_local_llama_chat(
     max_tokens: int = 1200,
     temperature: float = 0.2,
     timeout: float = 180.0,
+    max_429_retries: int = 4,
 ) -> Optional[str]:
     import urllib.request
     import json
@@ -1245,20 +1251,18 @@ def _call_local_llama_chat(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    try:
+    if is_ailyn:
+        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
         with llama_request_guard():
-            with _urlopen_local(req, timeout=timeout) as resp:
+            with urlopen_ailyn_polite(req, timeout=timeout, max_429_retries=max_429_retries) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 md = str(res["choices"][0]["message"].get("content") or "").strip()
                 return _strip_streaming_think(md).strip()
-    except Exception:
-        if is_ailyn:
-            try:
-                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
-                invalidate_ailyn_cache()
-            except Exception:
-                pass
-        raise
+    with llama_request_guard():
+        with _urlopen_local(req, timeout=timeout) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            md = str(res["choices"][0]["message"].get("content") or "").strip()
+            return _strip_streaming_think(md).strip()
 
 
 def _stream_local_llama_chat(
@@ -1307,8 +1311,14 @@ def _stream_local_llama_chat(
     last_emit = 0.0
     last_emitted_len = 0
 
+    def _open_stream():
+        if is_ailyn:
+            from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+            return urlopen_ailyn_polite(req, timeout=timeout, cancel_event=cancel_event, max_429_retries=4)
+        return _urlopen_local(req, timeout=timeout)
+
     with llama_request_guard():
-        with _urlopen_local(req, timeout=timeout) as resp:
+        with _open_stream() as resp:
             for raw_line in resp:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
@@ -2536,13 +2546,19 @@ def ask_meeting_local_llm(
         headers=headers,
         method="POST",
     )
+    def _open_ask_req():
+        if is_ailyn:
+            from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+            return urlopen_ailyn_polite(req, timeout=120.0, max_429_retries=4)
+        return _urlopen_local(req, timeout=120.0)
+
     try:
         if use_stream:
             raw_chunks: List[str] = []
             last_emit = 0.0
             last_emitted_len = 0
             with llama_request_guard():
-                with _urlopen_local(req, timeout=120.0) as resp:
+                with _open_ask_req() as resp:
                     for raw_line in resp:
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line or not line.startswith("data:"):
@@ -2580,7 +2596,7 @@ def ask_meeting_local_llm(
                     pass
         else:
             with llama_request_guard():
-                with _urlopen_local(req, timeout=120.0) as resp:
+                with _open_ask_req() as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
             content = str(data["choices"][0]["message"].get("content") or "").strip()
             content = _strip_streaming_think(content).strip()
@@ -2588,12 +2604,6 @@ def ask_meeting_local_llm(
             return False, "No response generated." if is_en else "本地模型未返回有效内容。"
         return True, content
     except Exception as e:
-        if is_ailyn:
-            try:
-                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
-                invalidate_ailyn_cache()
-            except Exception:
-                pass
         return False, (f"Local LLM error: {e}" if is_en else f"本地模型推理出错：{e}")
 
 
@@ -2638,7 +2648,14 @@ def suggest_meeting_questions_local_llm(
         )
     user_p = f"{'Meeting' if is_en else '会议标题'}：{title}\n\n{ctx}"
     try:
-        raw = _call_local_llama_chat(sys_p, user_p, max_tokens=260, temperature=0.4, timeout=timeout) or ""
+        raw = _call_local_llama_chat(
+            sys_p,
+            user_p,
+            max_tokens=260,
+            temperature=0.4,
+            timeout=timeout,
+            max_429_retries=1,
+        ) or ""
     except Exception:
         return []
     out: List[Dict[str, str]] = []
