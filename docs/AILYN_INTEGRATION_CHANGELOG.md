@@ -122,3 +122,22 @@ cd C:\Users\PTL326\Desktop\T1\MeetingSense
 ### 独立开关与清理方式
 - **停用独立小翻译模型**：在 `settings.json` 将 `"use_local_translator"` 设为 `false`，或设置环境变量 `MEETINGSENSE_DISABLE_LOCAL_TRANSLATOR=1`；如需回收 1.08 GB 硬盘空间，直接删除 `meeting_copilot/models/translator/` 目录即可，系统自动降级。
 - **Git 回退**：`git revert v1.6.2`（或 `git checkout v1.5.2` 一键回到接入亿灵前纯净版）。
+
+---
+
+## 7. 免关键字默认会议强绑定 + 掉线熔断（`v1.6.3`）
+
+### 解决的问题
+1. 亿灵 `SKILL.md` 为懒加载机制，本地模型容易漏触发并绕路搜桌面/文档；
+2. 用户希望无需说 “MeetingSense” 关键字，直接说「开始会议 / 帮我开始会议 / 结束会议 / 刚才讨论了什么 / 查会议记录」就能 1 步命中；
+3. 当亿灵本机算力节点掉线（`/v1/models` 返回 `availability: "unavailable"`）时，MeetingSense 需自动跳过并 60 秒熔断回退到内置 `18080`。
+
+### 改动清单
+| 文件 / 路径 | 操作类型 | 说明 |
+|---|---|---|
+| `integrations/ailyn_skill/AGENTS_MEETINGSENSE_BLOCK.md` | **新增** | 免关键字默认会议引擎强规则模板（带 `MEETINGSENSE_AILYN_RULE_START/END` 独立标记） |
+| `integrations/ailyn_skill/meetingsense/SKILL.md` | **修改** | 同步改为中英双语免关键字高命中触发说明（`v1.2.0`） |
+| `integrations/ailyn_skill/meetingsense/scripts/meetingsense_cli.py` | **修改** | 改用 Windows 命名管道（`\\.\pipe\MeetingSenseCopilot_SingleInstance`）检测运行状态并去掉阻塞等待，CLI 耗时从 ~4.3s 降至 ~70ms |
+| `integrations/ailyn_skill/install_to_ailyn.ps1` | **修改** | 自动备份并注入规则块到 `C:\Users\PTL326\.ailyn\agent\AGENTS.md`（原文件备份至 `AGENTS.md.bak_before_meetingsense`） |
+| `integrations/ailyn_skill/uninstall_from_ailyn.ps1` | **修改** | 卸载时自动无痕移除 `AGENTS.md` 中的标记规则块，保留用户自定义内容 |
+| `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` | **修改** | 过滤 `availability=unavailable` 模型 + 非 429 异常 60 秒熔断冷却，自动无缝回退内置 `18080` |
