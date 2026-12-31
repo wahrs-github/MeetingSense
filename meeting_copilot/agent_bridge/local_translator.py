@@ -54,6 +54,22 @@ def _assign_job_kill_on_close(pid: int) -> None:
         from ctypes import wintypes
 
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         if _TRANSLATOR_JOB_HANDLE is None:
             job = kernel32.CreateJobObjectW(None, None)
             if not job:
@@ -196,10 +212,14 @@ def _touch_activity() -> None:
         _TRANSLATOR_LAST_ACTIVITY = time.monotonic()
 
 
-def _terminate_managed_locked() -> None:
+def _detach_managed_locked() -> Optional[subprocess.Popen]:
     global _TRANSLATOR_PROC
     proc = _TRANSLATOR_PROC
     _TRANSLATOR_PROC = None
+    return proc
+
+
+def _terminate_proc(proc: Optional[subprocess.Popen]) -> None:
     if proc is None:
         return
     try:
@@ -222,12 +242,15 @@ def _idle_watchdog_loop() -> None:
         if inflight > 0 or last_act <= 0.0:
             continue
         if (time.monotonic() - last_act) >= _TRANSLATOR_IDLE_UNLOAD_SEC:
+            proc_to_stop = None
             with _TRANSLATOR_LOCK:
                 if _TRANSLATOR_PROC is not None and _TRANSLATOR_PROC.poll() is None:
                     with _TRANSLATOR_ACTIVITY_LOCK:
                         if _TRANSLATOR_INFLIGHT == 0 and (time.monotonic() - _TRANSLATOR_LAST_ACTIVITY) >= _TRANSLATOR_IDLE_UNLOAD_SEC:
                             print("[Translator] Idle timeout reached; unloading local CPU translator to free RAM.")
-                            _terminate_managed_locked()
+                            proc_to_stop = _detach_managed_locked()
+            if proc_to_stop is not None:
+                _terminate_proc(proc_to_stop)
 
 
 def _ensure_watchdog_locked() -> None:
@@ -237,7 +260,11 @@ def _ensure_watchdog_locked() -> None:
         threading.Thread(target=_idle_watchdog_loop, daemon=True, name="LocalTranslatorIdleWatchdog").start()
 
 
-def ensure_local_translator_server(wait: bool = False, max_wait_sec: float = 25.0) -> bool:
+def ensure_local_translator_server(
+    wait: bool = False,
+    max_wait_sec: float = 25.0,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
     """Starts the dedicated CPU-only local translator llama-server on 127.0.0.1:18081."""
     global _TRANSLATOR_PROC, _TRANSLATOR_STOPPING, _TRANSLATOR_MODEL_PATH
     if not is_local_translator_enabled():
@@ -312,7 +339,7 @@ def ensure_local_translator_server(wait: bool = False, max_wait_sec: float = 25.
 
     t0 = time.monotonic()
     while (time.monotonic() - t0) < max_wait_sec:
-        if _TRANSLATOR_STOPPING:
+        if _TRANSLATOR_STOPPING or (cancel_event is not None and cancel_event.is_set()):
             return False
         if proc is not None and proc.poll() is not None:
             return False
@@ -324,11 +351,12 @@ def ensure_local_translator_server(wait: bool = False, max_wait_sec: float = 25.
 
 
 def stop_local_translator_server() -> None:
-    """Cleanly stops the managed local CPU translator process."""
+    """Cleanly stops the managed local CPU translator process without holding lock during wait."""
     global _TRANSLATOR_STOPPING
     with _TRANSLATOR_LOCK:
         _TRANSLATOR_STOPPING = True
-        _terminate_managed_locked()
+        proc_to_stop = _detach_managed_locked()
+    _terminate_proc(proc_to_stop)
 
 
 atexit.register(stop_local_translator_server)
@@ -406,7 +434,7 @@ def translate_with_local_translator(
     Translates a single speech segment using the dedicated CPU-only local translator (`18081`).
     Returns raw translated text (caller validates/cleans) or "" if unavailable/cancelled.
     """
-    global _TRANSLATOR_INFLIGHT
+    global _TRANSLATOR_INFLIGHT, _TRANSLATOR_LAST_ACTIVITY
     clean = (text or "").strip()
     if not clean:
         return ""
@@ -416,7 +444,7 @@ def translate_with_local_translator(
         return ""
 
     if not is_local_translator_healthy(timeout=0.35):
-        if not ensure_local_translator_server(wait=True, max_wait_sec=20.0):
+        if not ensure_local_translator_server(wait=True, max_wait_sec=20.0, cancel_event=cancel_event):
             return ""
 
     if cancel_event is not None and cancel_event.is_set():

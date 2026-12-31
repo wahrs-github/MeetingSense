@@ -438,8 +438,12 @@ class MeetingCopilotApp:
                 except Exception:
                     mode = "video"
                 start_req.unlink(missing_ok=True)
+                # Clear any stale stop trigger so a prior idle stop never kills a fresh start in the same tick
+                stop_req = DATA_DIR / "agent_stop_request.json"
+                stop_req.unlink(missing_ok=True)
                 if self.floating_ball.state == "idle":
                     self.start_meeting(mic=True, cam=(mode != "audio"))
+                return
             except Exception:
                 pass
 
@@ -664,8 +668,6 @@ class MeetingCopilotApp:
             vr.on_camera_error = lambda msg: self.bus.tray_message_requested.emit(
                 "MeetingSense",
                 str(msg),
-                2,
-                5000,
             )
             vr.start()
             self.video_recorder = vr
@@ -1496,10 +1498,21 @@ class MeetingCopilotApp:
         def _bg_unload():
             from meeting_copilot.agent_bridge.antigravity_bridge import unload_local_llama_server
             unloaded = unload_local_llama_server()
+            tr_unloaded = False
+            try:
+                from meeting_copilot.agent_bridge.local_translator import (
+                    is_local_translator_healthy,
+                    stop_local_translator_server,
+                )
+                if is_local_translator_healthy(timeout=0.3):
+                    stop_local_translator_server()
+                    tr_unloaded = True
+            except Exception:
+                pass
             if getattr(self, "tray", None):
                 en = is_english()
                 title = "MeetingSense"
-                if unloaded:
+                if unloaded or tr_unloaded:
                     msg = "Local LLM unloaded to free RAM/VRAM." if en else "已释放本地大模型内存，下次使用时将自动拉起。"
                 else:
                     msg = "No idle local LLM running (or currently generating)." if en else "当前无空闲本地大模型（或正在生成纪要中）。"

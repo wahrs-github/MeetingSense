@@ -33,7 +33,7 @@
 
 ## 3. 配置开关与环境变量
 
-- **配置文件开关**（`%LOCALAPPDATA%\MeetingSense\data\settings.json`）：
+- **配置文件开关**（便携版为 `meeting_copilot\data\settings.json`；安装于 `Program Files` 时为 `%LOCALAPPDATA%\MeetingSense\data\settings.json`）：
   ```json
   "use_ailyn_llm_hub": true
   ```
@@ -48,7 +48,7 @@
 ## 4. 三种一键回退 / 彻底删除方式
 
 ### 方式一：不改代码，1 秒停用（推荐临时切换）
-在 `%LOCALAPPDATA%\MeetingSense\data\settings.json` 中把 `"use_ailyn_llm_hub"` 改为 `false`（或设置环境变量 `MEETINGSENSE_DISABLE_AILYN_HUB=1`），重启 MeetingSense 即可完全恢复为只用内置 `llama-server.exe`。
+在 `meeting_copilot\data\settings.json`（若安装于 `Program Files` 则在 `%LOCALAPPDATA%\MeetingSense\data\settings.json`）中把 `"use_ailyn_llm_hub"` 改为 `false`（或设置环境变量 `MEETINGSENSE_DISABLE_AILYN_HUB=1`），重启 MeetingSense 即可完全恢复为只用内置 `llama-server.exe`。
 
 ### 方式二：Git 一键无损回退到接入前基线 `v1.5.2`
 ```powershell
@@ -95,10 +95,12 @@ cd C:\Users\PTL326\Desktop\T1\MeetingSense
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\PTL326\Desktop\T1\MeetingSense\integrations\ailyn_skill\uninstall_from_ailyn.ps1"
 ```
-如需把代码仓库也一并回退到接入亿灵前的纯净基线：
+如需把代码仓库也一并回退到接入亿灵前的纯净基线（撤销 `v1.5.2` 之后的全部亿灵提交区间）：
 ```powershell
 cd C:\Users\PTL326\Desktop\T1\MeetingSense
-& "C:\Program Files\Git\cmd\git.exe" revert v1.6.2 v1.6.1 v1.6.0
+& "C:\Program Files\Git\cmd\git.exe" revert --no-commit v1.5.2..HEAD
+# 或直接切回接入前纯净基线：
+& "C:\Program Files\Git\cmd\git.exe" checkout v1.5.2
 ```
 
 ---
@@ -141,3 +143,25 @@ cd C:\Users\PTL326\Desktop\T1\MeetingSense
 | `integrations/ailyn_skill/install_to_ailyn.ps1` | **修改** | 自动备份并注入规则块到 `C:\Users\PTL326\.ailyn\agent\AGENTS.md`（原文件备份至 `AGENTS.md.bak_before_meetingsense`） |
 | `integrations/ailyn_skill/uninstall_from_ailyn.ps1` | **修改** | 卸载时自动无痕移除 `AGENTS.md` 中的标记规则块，保留用户自定义内容 |
 | `meeting_copilot/agent_bridge/ailyn_hub_adapter.py` | **修改** | 过滤 `availability=unavailable` 模型 + 非 429 异常 60 秒熔断冷却，自动无缝回退内置 `18080` |
+
+---
+
+## 8. 摄像头占用自愈与全局代码审计修复（`v1.6.4`–`v1.6.5`）
+
+### `v1.6.4`：摄像头占用兼容与自动重连
+- `meeting_copilot/core/recorder.py`：`_open_camera_fast()` 校验真实出帧并在 `CAP_DSHOW` 被占用时自动切到 Win11 FrameServer 共享后端 `CAP_MSMF`；预览失败后每 3.5 秒静默自动重连；录音中掉线/被抢占自动热重连且不中断音频录制。
+- `meeting_copilot/ui/start_dialog.py` / `i18n.py` / `main.py`：识别占用相机的程序名并双语提示，托盘线程安全告警。
+
+### `v1.6.5`：`/boost` 全面深度审计 P0/P1/P2 一次性修复
+- **P0 修复**：
+  1. 拆分 `asr_engine.py`（`translate_en_to_zh_hq` / `translate_zh_to_en_hq`）外层与重试层 `_open_tr_req`，彻底消除亿灵模式下不可重入 `_AILYN_SLOT_LOCK` 嵌套死锁；
+  2. 补齐 `recorder.py` 顶部 `import sys`，修复 `detect_camera_holders()` 恒抛 `NameError` 问题；
+  3. 修正 `main.py` `tray_message_requested.emit()` 为 2 参数并走 `i18n.tr()`。
+- **P1 修复**：
+  4. `local_translator.py` 补声明 `global _TRANSLATOR_LAST_ACTIVITY`，避免活跃翻译满 5 分钟被看门狗误卸载；
+  5. `asr_engine.py` `batch_translate_segments()` 本地 18081 部分完成后过滤 `pending`，绝不重翻/覆盖已成功段落；
+  6. `antigravity_bridge.py` / `asr_engine.py` / `ailyn_hub_adapter.py` 实现亿灵单次请求失败（含 HTTP 200 流式中断）当场无缝切回内置 `18080` 重试并 60s 熔断；
+  7. `ailyn_hub_adapter.py` 严格执行 `offline_only_mode` 下仅选 `location == "local"` 及 `availability` 就绪白名单；
+  8. 统一 `meetingsense_cli.py` 与 `config.py` 的 `DATA_DIR` 优先级；
+  9. `meetingsense_cli.py` `cmd_stop()` 在未运行/未录制时不再遗留 `agent_stop_request.json`，`cmd_start()` 与 `main.py` 同步清理互斥残留。
+- **P2 硬化**：可取消 `_AILYN_SLOT_LOCK` 等待、`force_refresh=True` 清除冷却、64 位 Job Object `argtypes/restype`、手动释放内存联动 `18081`、`pending_prewarm.join(4.2s)`、录像热重连自适应 `resize` 防丢帧、预览自动重试防闪烁、`WinDLL(use_last_error=True)`、`install_to_ailyn.ps1` `$` 路径安全替换与文档修正。

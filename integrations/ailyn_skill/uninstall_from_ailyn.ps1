@@ -29,7 +29,7 @@ if (Test-Path $AgentsFile) {
     $existing = [System.IO.File]::ReadAllText($AgentsFile, [System.Text.Encoding]::UTF8)
     $pattern = '(?s)\r?\n*<!-- MEETINGSENSE_AILYN_RULE_START -->.*?<!-- MEETINGSENSE_AILYN_RULE_END -->\r?\n*'
     if ([regex]::IsMatch($existing, $pattern)) {
-        $cleaned = [regex]::Replace($existing, $pattern, "`n").Trim()
+        $cleaned = [regex]::Replace($existing, $pattern, "`n`n").Trim()
         if ($cleaned.Length -gt 0) { $cleaned += "`n" }
         [System.IO.File]::WriteAllText($AgentsFile, $cleaned, [System.Text.UTF8Encoding]::new($false))
         Write-Host "[OK] 已从 $AgentsFile 无痕移除 MeetingSense 全局规则块"

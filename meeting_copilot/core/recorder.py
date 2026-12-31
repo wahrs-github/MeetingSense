@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -50,6 +51,7 @@ _PREWARM_TARGET_IDX: Optional[int] = None
 _PREWARM_FAILED_IDX: Optional[int] = None
 _PREWARM_FAILED_AT: float = 0.0
 _PREWARM_RETRY_INTERVAL_SEC: float = 3.5
+_PREWARM_RETRYING_IDX: Optional[int] = None
 _PREWARM_READ_FAILS: int = 0
 _ACTIVE_RECORDER_DEVS: set = set()
 
@@ -259,9 +261,9 @@ def _open_camera_fast(device_index: int = 0):
     return cv2.VideoCapture()
 
 
-def prewarm_camera(device_index: int = 0) -> None:
+def prewarm_camera(device_index: int = 0, silent_retry: bool = False) -> None:
     """Pre-opens camera in a background thread (e.g. while StartDialog is shown) for 0ms start."""
-    global _PREWARM_EPOCH, _PREWARM_THREAD, _PREWARM_TARGET_IDX, _PREWARM_FAILED_IDX
+    global _PREWARM_EPOCH, _PREWARM_THREAD, _PREWARM_TARGET_IDX, _PREWARM_FAILED_IDX, _PREWARM_RETRYING_IDX
 
     device_index = int(device_index)
     with _PREWARMED_LOCK:
@@ -269,6 +271,7 @@ def prewarm_camera(device_index: int = 0) -> None:
             return
         if _PREWARMED_CAP is not None and _PREWARMED_CAP.isOpened() and _PREWARMED_DEV_IDX == device_index:
             _PREWARM_FAILED_IDX = None
+            _PREWARM_RETRYING_IDX = None
             return
         if (
             _PREWARM_THREAD is not None
@@ -279,11 +282,15 @@ def prewarm_camera(device_index: int = 0) -> None:
         _PREWARM_EPOCH += 1
         my_epoch = _PREWARM_EPOCH
         _PREWARM_TARGET_IDX = device_index
-        if _PREWARM_FAILED_IDX == device_index:
-            _PREWARM_FAILED_IDX = None
+        if silent_retry:
+            _PREWARM_RETRYING_IDX = device_index
+        else:
+            _PREWARM_RETRYING_IDX = None
+            if _PREWARM_FAILED_IDX == device_index:
+                _PREWARM_FAILED_IDX = None
 
     def _task():
-        global _PREWARMED_CAP, _PREWARMED_DEV_IDX, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_READ_FAILS
+        global _PREWARMED_CAP, _PREWARMED_DEV_IDX, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_RETRYING_IDX, _PREWARM_READ_FAILS
         list_devices(refresh=False)
         with _PREWARMED_LOCK:
             if my_epoch != _PREWARM_EPOCH or device_index in _ACTIVE_RECORDER_DEVS:
@@ -305,6 +312,7 @@ def prewarm_camera(device_index: int = 0) -> None:
                     _PREWARMED_CAP = cap
                     _PREWARMED_DEV_IDX = device_index
                     _PREWARM_FAILED_IDX = None
+                    _PREWARM_RETRYING_IDX = None
                     _PREWARM_READ_FAILS = 0
                 else:
                     try:
@@ -321,6 +329,7 @@ def prewarm_camera(device_index: int = 0) -> None:
                 if my_epoch == _PREWARM_EPOCH:
                     _PREWARM_FAILED_IDX = device_index
                     _PREWARM_FAILED_AT = time.monotonic()
+                    _PREWARM_RETRYING_IDX = None
 
     t = threading.Thread(target=_task, daemon=True)
     with _PREWARMED_LOCK:
@@ -332,11 +341,12 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
     """
     Thread-safely reads a single BGR frame from the pre-warmed camera handle for live pre-flight preview.
     Returns (frame_bgr, status) where status is 'ready', 'opening', 'in_use', or 'unavailable'.
-    Auto-retries every `_PREWARM_RETRY_INTERVAL_SEC` after failure so recovery is automatic once unlocked.
+    Auto-retries silently every `_PREWARM_RETRY_INTERVAL_SEC` after failure without flickering the UI.
     """
-    global _PREWARMED_CAP, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_READ_FAILS
+    global _PREWARMED_CAP, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_RETRYING_IDX, _PREWARM_READ_FAILS
     device_index = int(device_index)
     need_prewarm = False
+    silent_retry = False
     dead_cap = None
 
     with _PREWARMED_LOCK:
@@ -360,10 +370,15 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
             else:
                 return None, "opening"
         elif _PREWARM_FAILED_IDX == device_index:
-            # Auto-retry periodically so preview heals automatically once the occupying app releases camera
-            if (time.monotonic() - _PREWARM_FAILED_AT) >= _PREWARM_RETRY_INTERVAL_SEC:
-                _PREWARM_FAILED_IDX = None
+            in_flight = (
+                _PREWARM_THREAD is not None
+                and _PREWARM_THREAD.is_alive()
+                and _PREWARM_TARGET_IDX == device_index
+            )
+            if not in_flight and (time.monotonic() - _PREWARM_FAILED_AT) >= _PREWARM_RETRY_INTERVAL_SEC:
+                _PREWARM_FAILED_AT = time.monotonic()
                 need_prewarm = True
+                silent_retry = True
             else:
                 return None, "unavailable"
         else:
@@ -372,6 +387,8 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
                 and _PREWARM_THREAD.is_alive()
                 and _PREWARM_TARGET_IDX == device_index
             )
+            if in_flight and _PREWARM_RETRYING_IDX == device_index:
+                return None, "unavailable"
             need_prewarm = not in_flight
 
     if dead_cap is not None:
@@ -382,7 +399,9 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
         return None, "unavailable"
 
     if need_prewarm:
-        prewarm_camera(device_index)
+        prewarm_camera(device_index, silent_retry=silent_retry)
+        if silent_retry:
+            return None, "unavailable"
     return None, "opening"
 
 
@@ -415,11 +434,12 @@ def process_camera_preview_frame(
 
 def release_prewarmed_camera(blocking: bool = False) -> None:
     """Releases any unused pre-warmed camera handle (synchronously on shutdown if blocking=True)."""
-    global _PREWARM_EPOCH, _PREWARMED_CAP, _PREWARM_TARGET_IDX, _PREWARM_FAILED_IDX, _PREWARM_READ_FAILS
+    global _PREWARM_EPOCH, _PREWARMED_CAP, _PREWARM_TARGET_IDX, _PREWARM_FAILED_IDX, _PREWARM_RETRYING_IDX, _PREWARM_READ_FAILS
     with _PREWARMED_LOCK:
         _PREWARM_EPOCH += 1
         _PREWARM_TARGET_IDX = None
         _PREWARM_FAILED_IDX = None
+        _PREWARM_RETRYING_IDX = None
         _PREWARM_READ_FAILS = 0
         prewarm_thread = _PREWARM_THREAD
         cap_to_release = _PREWARMED_CAP
@@ -1253,7 +1273,7 @@ class VideoRecorderCV:
             ):
                 pending_prewarm = _PREWARM_THREAD
         if pending_prewarm is not None:
-            pending_prewarm.join(timeout=2.5)
+            pending_prewarm.join(timeout=4.2)
             if self._stop_event.is_set():
                 self.is_recording = False
                 return
@@ -1270,6 +1290,18 @@ class VideoRecorderCV:
                 _PREWARMED_CAP = None
                 _PREWARM_READ_FAILS = 0
 
+        def _format_camera_err_msg() -> str:
+            holders = detect_camera_holders()
+            try:
+                from meeting_copilot.i18n import tr
+                if holders:
+                    return tr("cam_recording_occupied", apps=", ".join(holders[:2]))
+                return tr("cam_recording_unavail")
+            except Exception:
+                if holders:
+                    return f"摄像头正被 {', '.join(holders[:2])} 占用，已保持音频录制并后台自动重连。"
+                return "无法开启摄像头（可能被其他程序占用），已保持音频录制并后台自动重连。"
+
         writer = None
         try:
             if cap is None:
@@ -1282,11 +1314,7 @@ class VideoRecorderCV:
             while (cap is None or not cap.isOpened()) and not self._stop_event.is_set():
                 if attempt >= 2 and not notified_err:
                     notified_err = True
-                    holders = detect_camera_holders()
-                    if holders:
-                        err_msg = f"摄像头正被 {', '.join(holders)} 占用，已保持音频录制并后台自动重连。"
-                    else:
-                        err_msg = "无法开启摄像头（可能被其他程序占用），已保持音频录制并后台自动重连。"
+                    err_msg = _format_camera_err_msg()
                     print(f"[Recorder] {err_msg}")
                     if self.on_camera_error:
                         try:
@@ -1336,9 +1364,14 @@ class VideoRecorderCV:
             active_time = 0.0
             last_tick = time.perf_counter()
             consec_read_fails = 0
+            notified_mid_err = False
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
-                ret, raw_frame = cap.read()
+                if cap is None or not cap.isOpened():
+                    ret, raw_frame = False, None
+                    consec_read_fails = 45
+                else:
+                    ret, raw_frame = cap.read()
                 now_tick = time.perf_counter()
                 dt = max(0.0, now_tick - last_tick)
                 last_tick = now_tick
@@ -1346,19 +1379,36 @@ class VideoRecorderCV:
                 if not ret or raw_frame is None:
                     consec_read_fails += 1
                     if consec_read_fails >= 45:
-                        # Camera was preempted or disconnected mid-meeting: release and auto-reopen
+                        # Camera was preempted or disconnected mid-meeting: clear stale frame & auto-reopen
                         consec_read_fails = 0
-                        try:
-                            cap.release()
-                        except Exception:
-                            pass
-                        if self._stop_event.wait(1.0):
+                        with self._state_lock:
+                            self.latest_frame = None
+                        if not notified_mid_err:
+                            notified_mid_err = True
+                            err_msg = _format_camera_err_msg()
+                            print(f"[Recorder] Mid-meeting camera lost: {err_msg}")
+                            if self.on_camera_error:
+                                try:
+                                    self.on_camera_error(err_msg)
+                                except Exception:
+                                    pass
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                            cap = None
+                        if self._stop_event.wait(3.5):
                             break
                         cap = _open_camera_fast(self.device_index)
+                        if cap is None or not cap.isOpened():
+                            if self._stop_event.wait(4.0):
+                                break
                     else:
                         time.sleep(0.04)
                     continue
                 consec_read_fails = 0
+                notified_mid_err = False
 
                 full_frame, view_bgr = self._process_raw_frame(raw_frame)
                 with self._state_lock:
@@ -1367,12 +1417,15 @@ class VideoRecorderCV:
                         self.latest_frame = view_bgr
 
                 if not paused and writer_ok:
+                    write_frame = full_frame
+                    if write_frame.shape[1] != self.width or write_frame.shape[0] != self.height:
+                        write_frame = cv2.resize(write_frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
                     active_time += dt
                     target_frames = max(1, int(active_time * self.fps) + (1 if full_first is not None else 0))
                     if written_frames < target_frames:
                         to_write = min(5, target_frames - written_frames)
                         for _ in range(to_write):
-                            writer.write(full_frame)
+                            writer.write(write_frame)
                             written_frames += 1
 
                 if self.on_preview_frame:

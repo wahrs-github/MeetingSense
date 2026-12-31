@@ -114,8 +114,9 @@ def discover_ailyn_hub_config() -> Tuple[Optional[str], Optional[str]]:
                 ddata = json.loads(def_file.read_text(encoding="utf-8"))
                 raw_id = str(ddata.get("default_chat_model_id") or "").strip()
                 if raw_id:
-                    # Format example: "local:device-pc_msp-...:qwen3.6-35b-a3b" -> "qwen3.6-35b-a3b"
-                    preferred_model = raw_id.split(":")[-1].strip() or None
+                    # Format example: "local:device-pc_msp-...:qwen3.6-35b-a3b" (or model IDs containing ':')
+                    parts = raw_id.split(":", 2)
+                    preferred_model = (parts[2] if len(parts) == 3 else parts[-1]).strip() or None
             except Exception:
                 pass
 
@@ -129,8 +130,30 @@ def _is_chat_model_id(model_id: str) -> bool:
     return not any(kw in low for kw in _NON_CHAT_KEYWORDS)
 
 
-def _select_chat_model(models_payload: object, preferred_model: Optional[str]) -> Optional[str]:
-    """Selects the best available chat model ID from Ailyn Hub `/v1/models` JSON response."""
+_READY_AVAILABILITY = frozenset({"available", "ready", "online", "running", "idle"})
+
+
+def _is_offline_only_mode() -> bool:
+    try:
+        from meeting_copilot.config import load_settings
+        return bool(load_settings().get("offline_only_mode", True))
+    except Exception:
+        return True
+
+
+def _select_chat_model(
+    models_payload: object,
+    preferred_model: Optional[str],
+    offline_only: Optional[bool] = None,
+) -> Optional[str]:
+    """
+    Selects the best available chat model ID from Ailyn Hub `/v1/models` JSON response.
+    - Strictly enforces `availability` whitelist when present (rejects unavailable/loading/degraded/offline).
+    - Enforces `location == "local"` when `offline_only_mode` is enabled so cloud models are never picked offline.
+    """
+    if offline_only is None:
+        offline_only = _is_offline_only_mode()
+
     items: List[str] = []
     if isinstance(models_payload, dict):
         raw_list = models_payload.get("data") or models_payload.get("models") or []
@@ -143,7 +166,10 @@ def _select_chat_model(models_payload: object, preferred_model: Optional[str]) -
         if isinstance(entry, dict):
             mid = str(entry.get("id") or entry.get("model_id") or "").strip()
             avail = str(entry.get("availability") or "").strip().lower()
-            if avail and avail in ("unavailable", "offline", "error", "stopped", "disabled"):
+            if avail and avail not in _READY_AVAILABILITY:
+                continue
+            loc = str(entry.get("location") or "").strip().lower()
+            if offline_only and loc and loc != "local":
                 continue
             caps = entry.get("capabilities")
             if isinstance(caps, list) and caps and "chat" not in [str(c).lower() for c in caps]:
@@ -224,6 +250,8 @@ def get_active_ailyn_llm(force_refresh: bool = False, timeout: float = 0.45) -> 
         _CACHE_STATE["ts"] = time.monotonic()
         _CACHE_STATE["result"] = dict(result) if result else None
         _CACHE_STATE["ok"] = result is not None
+        if result is not None:
+            _CACHE_STATE["cooldown_until"] = 0.0
 
     return result
 
@@ -260,7 +288,13 @@ def urlopen_ailyn_polite(
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("Ailyn request cancelled")
 
-        _AILYN_SLOT_LOCK.acquire()
+        # Cancel-aware lock acquire so waiting requests abort promptly on cancellation
+        acquired = False
+        while not acquired:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Ailyn request cancelled while waiting for slot")
+            acquired = _AILYN_SLOT_LOCK.acquire(timeout=0.2)
+
         resp = None
         should_retry = False
         try:
@@ -292,6 +326,10 @@ def urlopen_ailyn_polite(
         try:
             yield resp
             return
+        except Exception:
+            if cancel_event is None or not cancel_event.is_set():
+                invalidate_ailyn_cache(cooldown_sec=_UNHEALTHY_COOLDOWN_SEC)
+            raise
         finally:
             try:
                 if resp is not None:

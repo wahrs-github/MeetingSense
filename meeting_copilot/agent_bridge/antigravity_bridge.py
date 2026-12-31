@@ -1233,36 +1233,52 @@ def _call_local_llama_chat(
 ) -> Optional[str]:
     import urllib.request
     import json
-    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
-    payload = _build_chat_payload(
-        messages=[
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_content},
-        ],
-        max_tokens=max_tokens,
-        temperature=temperature,
-        stream=False,
-        model_id=model_id,
-        is_ailyn=is_ailyn,
-    )
-    req = urllib.request.Request(
-        chat_url,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    if is_ailyn:
-        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+
+    def _run_once(chat_url: str, model_id: Optional[str], is_ailyn: bool) -> Optional[str]:
+        payload = _build_chat_payload(
+            messages=[
+                {"role": "system", "content": system_content},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=False,
+            model_id=model_id,
+            is_ailyn=is_ailyn,
+        )
+        req = urllib.request.Request(
+            chat_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        if is_ailyn:
+            from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+            with llama_request_guard():
+                with urlopen_ailyn_polite(req, timeout=timeout, max_429_retries=max_429_retries) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    md = str(res["choices"][0]["message"].get("content") or "").strip()
+                    return _strip_streaming_think(md).strip()
         with llama_request_guard():
-            with urlopen_ailyn_polite(req, timeout=timeout, max_429_retries=max_429_retries) as resp:
+            with _urlopen_local(req, timeout=timeout) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 md = str(res["choices"][0]["message"].get("content") or "").strip()
                 return _strip_streaming_think(md).strip()
-    with llama_request_guard():
-        with _urlopen_local(req, timeout=timeout) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            md = str(res["choices"][0]["message"].get("content") or "").strip()
-            return _strip_streaming_think(md).strip()
+
+    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
+    try:
+        return _run_once(chat_url, model_id, is_ailyn)
+    except Exception as e:
+        if is_ailyn:
+            print(f"[LLM] Ailyn Hub chat failed ({e}); seamlessly falling back to built-in 18080...")
+            try:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                invalidate_ailyn_cache(cooldown_sec=60.0)
+            except Exception:
+                pass
+            if ensure_local_llama_server(wait=True, max_wait_sec=75.0):
+                return _run_once(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False)
+        raise
 
 
 def _stream_local_llama_chat(
@@ -1286,81 +1302,96 @@ def _stream_local_llama_chat(
     if cancel_event is not None and cancel_event.is_set():
         return None
 
+    def _stream_once(chat_url: str, model_id: Optional[str], is_ailyn: bool) -> Optional[str]:
+        payload = _build_chat_payload(
+            messages=[
+                {"role": "system", "content": system_content},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+            model_id=model_id,
+            is_ailyn=is_ailyn,
+        )
+        req = urllib.request.Request(
+            chat_url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+            method="POST",
+        )
+        raw_chunks: List[str] = []
+        last_emit = 0.0
+        last_emitted_len = 0
+
+        def _open_stream():
+            if is_ailyn:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                return urlopen_ailyn_polite(req, timeout=timeout, cancel_event=cancel_event, max_429_retries=4)
+            return _urlopen_local(req, timeout=timeout)
+
+        with llama_request_guard():
+            with _open_stream() as resp:
+                for raw_line in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return None
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if not piece:
+                        continue
+                    raw_chunks.append(str(piece))
+                    if on_delta is not None:
+                        now_m = time.monotonic()
+                        if (now_m - last_emit) >= throttle_sec:
+                            clean_now = _strip_streaming_think("".join(raw_chunks))
+                            if len(clean_now) > last_emitted_len:
+                                last_emit = now_m
+                                last_emitted_len = len(clean_now)
+                                try:
+                                    on_delta(clean_now)
+                                except Exception:
+                                    pass
+
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        final_clean = _strip_streaming_think("".join(raw_chunks)).strip()
+        if final_clean and on_delta is not None and len(final_clean) != last_emitted_len:
+            try:
+                on_delta(final_clean)
+            except Exception:
+                pass
+        return final_clean or None
+
     chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
-    payload = _build_chat_payload(
-        messages=[
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_content},
-        ],
-        max_tokens=max_tokens,
-        temperature=temperature,
-        stream=True,
-        model_id=model_id,
-        is_ailyn=is_ailyn,
-    )
-    req = urllib.request.Request(
-        chat_url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        },
-        method="POST",
-    )
-    raw_chunks: List[str] = []
-    last_emit = 0.0
-    last_emitted_len = 0
-
-    def _open_stream():
-        if is_ailyn:
-            from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
-            return urlopen_ailyn_polite(req, timeout=timeout, cancel_event=cancel_event, max_429_retries=4)
-        return _urlopen_local(req, timeout=timeout)
-
-    with llama_request_guard():
-        with _open_stream() as resp:
-            for raw_line in resp:
-                if cancel_event is not None and cancel_event.is_set():
-                    return None
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    evt = json.loads(data_str)
-                except Exception:
-                    continue
-                choices = evt.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                piece = delta.get("content")
-                if not piece:
-                    continue
-                raw_chunks.append(str(piece))
-                if on_delta is not None:
-                    now_m = time.monotonic()
-                    if (now_m - last_emit) >= throttle_sec:
-                        clean_now = _strip_streaming_think("".join(raw_chunks))
-                        if len(clean_now) > last_emitted_len:
-                            last_emit = now_m
-                            last_emitted_len = len(clean_now)
-                            try:
-                                on_delta(clean_now)
-                            except Exception:
-                                pass
-
-    if cancel_event is not None and cancel_event.is_set():
-        return None
-    final_clean = _strip_streaming_think("".join(raw_chunks)).strip()
-    if final_clean and on_delta is not None and len(final_clean) != last_emitted_len:
-        try:
-            on_delta(final_clean)
-        except Exception:
-            pass
-    return final_clean or None
+    try:
+        return _stream_once(chat_url, model_id, is_ailyn)
+    except Exception as e:
+        if is_ailyn and not (cancel_event is not None and cancel_event.is_set()):
+            print(f"[LLM] Ailyn Hub stream failed ({e}); seamlessly falling back to built-in 18080...")
+            try:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                invalidate_ailyn_cache(cooldown_sec=60.0)
+            except Exception:
+                pass
+            if ensure_local_llama_server(wait=True, max_wait_sec=75.0):
+                return _stream_once(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False)
+        raise
 
 
 def _build_minutes_context_prefix(
@@ -2526,33 +2557,27 @@ def ask_meeting_local_llm(
     import time
     import urllib.request
     use_stream = on_delta is not None
-    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
-    payload = _build_chat_payload(
-        messages=messages,
-        max_tokens=900,
-        temperature=0.2,
-        stream=use_stream,
-        model_id=model_id,
-        is_ailyn=is_ailyn,
-    )
 
-    headers = {"Content-Type": "application/json"}
-    if use_stream:
-        headers["Accept"] = "text/event-stream"
+    def _run_ask(chat_url: str, model_id: Optional[str], is_ailyn: bool) -> str:
+        payload = _build_chat_payload(
+            messages=messages,
+            max_tokens=900,
+            temperature=0.2,
+            stream=use_stream,
+            model_id=model_id,
+            is_ailyn=is_ailyn,
+        )
+        headers = {"Content-Type": "application/json"}
+        if use_stream:
+            headers["Accept"] = "text/event-stream"
+        req = urllib.request.Request(chat_url, data=payload, headers=headers, method="POST")
 
-    req = urllib.request.Request(
-        chat_url,
-        data=payload,
-        headers=headers,
-        method="POST",
-    )
-    def _open_ask_req():
-        if is_ailyn:
-            from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
-            return urlopen_ailyn_polite(req, timeout=120.0, max_429_retries=4)
-        return _urlopen_local(req, timeout=120.0)
+        def _open_ask_req():
+            if is_ailyn:
+                from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                return urlopen_ailyn_polite(req, timeout=120.0, max_429_retries=4)
+            return _urlopen_local(req, timeout=120.0)
 
-    try:
         if use_stream:
             raw_chunks: List[str] = []
             last_emit = 0.0
@@ -2594,12 +2619,31 @@ def ask_meeting_local_llm(
                     on_delta(content)
                 except Exception:
                     pass
-        else:
-            with llama_request_guard():
-                with _open_ask_req() as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            content = str(data["choices"][0]["message"].get("content") or "").strip()
-            content = _strip_streaming_think(content).strip()
+            return content
+        with llama_request_guard():
+            with _open_ask_req() as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        content = str(data["choices"][0]["message"].get("content") or "").strip()
+        return _strip_streaming_think(content).strip()
+
+    chat_url, model_id, is_ailyn = _resolve_active_llm_endpoint()
+    try:
+        try:
+            content = _run_ask(chat_url, model_id, is_ailyn)
+        except Exception as e_first:
+            if is_ailyn:
+                print(f"[LLM] Ailyn Hub Ask AI failed ({e_first}); seamlessly falling back to built-in 18080...")
+                try:
+                    from meeting_copilot.agent_bridge.ailyn_hub_adapter import invalidate_ailyn_cache
+                    invalidate_ailyn_cache(cooldown_sec=60.0)
+                except Exception:
+                    pass
+                if ensure_local_llama_server(wait=True, max_wait_sec=75.0):
+                    content = _run_ask(f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False)
+                else:
+                    raise
+            else:
+                raise
         if not content:
             return False, "No response generated." if is_en else "本地模型未返回有效内容。"
         return True, content

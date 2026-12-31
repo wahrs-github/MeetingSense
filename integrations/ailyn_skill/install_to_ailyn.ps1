@@ -34,7 +34,7 @@ $cfgObj = @{ meetingsense_root = $MeetingSenseRoot; data_dir = "" }
 $scriptFwd = (Join-Path $SkillDst "scripts\meetingsense_cli.py").Replace("\", "/")
 $skillMdPath = Join-Path $SkillDst "SKILL.md"
 $mdText = [System.IO.File]::ReadAllText($skillMdPath, [System.Text.Encoding]::UTF8)
-$mdText = $mdText -replace 'C:/Users/PTL326/\.ailyn/agent/skills/meetingsense/scripts/meetingsense_cli\.py', $scriptFwd
+$mdText = $mdText.Replace("C:/Users/PTL326/.ailyn/agent/skills/meetingsense/scripts/meetingsense_cli.py", $scriptFwd)
 [System.IO.File]::WriteAllText($skillMdPath, $mdText, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "[2/4] 在 $RegFile 中注册启用 meetingsense ..."
@@ -71,7 +71,8 @@ if (Test-Path $AgentsTpl) {
     $existing = if (Test-Path $AgentsFile) { [System.IO.File]::ReadAllText($AgentsFile, [System.Text.Encoding]::UTF8) } else { "" }
     $pattern = '(?s)<!-- MEETINGSENSE_AILYN_RULE_START -->.*?<!-- MEETINGSENSE_AILYN_RULE_END -->'
     if ([regex]::IsMatch($existing, $pattern)) {
-        $updated = [regex]::Replace($existing, $pattern, $block)
+        $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $block }
+        $updated = [regex]::Replace($existing, $pattern, $evaluator)
     } elseif ([string]::IsNullOrWhiteSpace($existing)) {
         $updated = $block + "`n"
     } else {

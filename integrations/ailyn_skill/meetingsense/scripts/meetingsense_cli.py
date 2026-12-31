@@ -33,6 +33,17 @@ def _load_skill_config() -> Dict[str, Any]:
     return {}
 
 
+def _is_under_program_files(path: Path) -> bool:
+    norm = os.path.normcase(str(path.resolve()))
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        pf = os.environ.get(env_key, "").strip()
+        if pf:
+            pf_norm = os.path.normcase(str(Path(pf).resolve()))
+            if norm == pf_norm or norm.startswith(pf_norm + os.sep):
+                return True
+    return False
+
+
 def _resolve_paths() -> Dict[str, Path]:
     cfg = _load_skill_config()
     ms_root_str = os.environ.get("MEETINGSENSE_ROOT") or str(cfg.get("meetingsense_root") or "")
@@ -42,12 +53,17 @@ def _resolve_paths() -> Dict[str, Path]:
     if data_override and Path(data_override).exists():
         data_dir = Path(data_override)
     else:
+        # Match meeting_copilot/config.py resolve_data_dir() order:
+        # 1. Portable `meeting_copilot/data` when NOT under Program Files
+        # 2. Per-user `%LOCALAPPDATA%/MeetingSense/data` fallback
+        cand_repo = ms_root / "meeting_copilot" / "data"
         local_app = os.environ.get("LOCALAPPDATA", "").strip()
         cand_local = Path(local_app) / "MeetingSense" / "data" if local_app else Path.home() / "AppData" / "Local" / "MeetingSense" / "data"
-        cand_repo = ms_root / "meeting_copilot" / "data"
-        if cand_local.exists():
+        if (not _is_under_program_files(ms_root)) and cand_repo.exists():
+            data_dir = cand_repo
+        elif cand_local.exists():
             data_dir = cand_local
-        elif cand_repo.exists():
+        elif not _is_under_program_files(ms_root):
             data_dir = cand_repo
         else:
             data_dir = cand_local
@@ -104,16 +120,21 @@ def _is_meetingsense_running() -> bool:
         return False
     try:
         import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        kernel32.WaitNamedPipeW.restype = wintypes.BOOL
         # MeetingSense creates QLocalServer("MeetingSenseCopilot_SingleInstance") -> \\.\pipe\...
         pipe_name = r"\\.\pipe\MeetingSenseCopilot_SingleInstance"
-        res = ctypes.windll.kernel32.WaitNamedPipeW(pipe_name, 50)
+        res = kernel32.WaitNamedPipeW(pipe_name, 50)
         if res != 0:
             return True
-        # ERROR_SEM_TIMEOUT (121) means pipe exists but busy; ERROR_FILE_NOT_FOUND (2) means not running
-        err = ctypes.windll.kernel32.GetLastError()
-        if err in (121, 231):  # ERROR_SEM_TIMEOUT / ERROR_PIPE_BUSY
+        # ERROR_SEM_TIMEOUT (121) / ERROR_PIPE_BUSY (231) -> exists; ERROR_FILE_NOT_FOUND (2) -> not running
+        err = ctypes.get_last_error()
+        if err in (121, 231):
             return True
-        if err == 2:  # ERROR_FILE_NOT_FOUND
+        if err == 2:
             return False
     except Exception:
         pass
@@ -194,6 +215,21 @@ def cmd_status(paths: Dict[str, Path]) -> Dict[str, Any]:
 
 def cmd_start(paths: Dict[str, Path], mode: str) -> Dict[str, Any]:
     mode_norm = "audio" if str(mode).lower() == "audio" else "video"
+    running = _is_meetingsense_running()
+    if running and paths["active_session"].exists():
+        return {
+            "ok": True,
+            "status": "already_recording",
+            "already_running": True,
+            "mode": mode_norm,
+            "message": "MeetingSense 当前已在录制会议中，无需重复启动。",
+        }
+    # Always remove any stale stop trigger before writing start trigger so it can never abort this session
+    stop_req = paths["data_dir"] / "agent_stop_request.json"
+    try:
+        stop_req.unlink(missing_ok=True)
+    except Exception:
+        pass
     # Write trigger file FIRST so MeetingSense picks it up on its very first 800ms timer tick!
     req_file = paths["data_dir"] / "agent_start_request.json"
     _atomic_write_text(req_file, json.dumps({"mode": mode_norm}, ensure_ascii=False))
@@ -218,8 +254,33 @@ def cmd_start(paths: Dict[str, Path], mode: str) -> Dict[str, Any]:
 
 
 def cmd_stop(paths: Dict[str, Path]) -> Dict[str, Any]:
-    req_file = paths["data_dir"] / "agent_stop_request.json"
-    _atomic_write_text(req_file, json.dumps({"stop": True}, ensure_ascii=False))
+    running = _is_meetingsense_running()
+    start_req = paths["data_dir"] / "agent_start_request.json"
+    stop_req = paths["data_dir"] / "agent_stop_request.json"
+    if not running:
+        # Never leave a lingering stop trigger file when app is offline (would kill next start!)
+        for f in (start_req, stop_req):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "status": "not_running",
+            "message": "MeetingSense 当前未运行，没有正在进行的会议需要停止。",
+        }
+    if not paths["active_session"].exists():
+        for f in (start_req, stop_req):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "status": "not_recording",
+            "message": "MeetingSense 当前未在录制会议。",
+        }
+    _atomic_write_text(stop_req, json.dumps({"stop": True}, ensure_ascii=False))
     return {
         "ok": True,
         "status": "stopping",

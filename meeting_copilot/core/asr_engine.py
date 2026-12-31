@@ -530,46 +530,48 @@ def translate_en_to_zh_hq(
                 with llama_request_guard():
                     with _open_tr_req(req, 8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        choices = data.get("choices") or []
-                        msg = (choices[0].get("message") or {}) if choices else {}
-                        zh = _clean_zh_translation(str(msg.get("content", "")))
-                        # Guard against LLM accidentally translating <context> together with <translate>
-                        if ctx_key and zh and len(zh) > max(len(clean) * 1.45, 90):
-                            r_dict = {
-                                "messages": [
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": f"<translate>{clean}</translate>"},
-                                ],
-                                "temperature": 0.1,
-                                "max_tokens": 260,
-                            }
-                            if ailyn_model:
-                                r_dict["model"] = ailyn_model
-                            else:
-                                r_dict["cache_prompt"] = True
-                            retry_payload = json.dumps(r_dict).encode("utf-8")
-                            retry_req = urllib.request.Request(
-                                chat_url,
-                                data=retry_payload,
-                                headers={"Content-Type": "application/json"},
-                                method="POST",
-                            )
-                            try:
-                                with _open_tr_req(retry_req, 6.0) as r_resp:
-                                    r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
-                                    r_choices = r_data.get("choices") or []
-                                    r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
-                                    r_zh = _clean_zh_translation(str(r_msg.get("content", "")))
-                                    if _is_valid_zh_translation(r_zh):
-                                        zh = r_zh
-                            except Exception:
-                                pass
-                        if _is_valid_zh_translation(zh):
+                    choices = data.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    zh = _clean_zh_translation(str(msg.get("content", "")))
+                    # Guard against LLM accidentally translating <context> together with <translate>
+                    # IMPORTANT: outer `_open_tr_req` is closed before retry so non-reentrant _AILYN_SLOT_LOCK never deadlocks!
+                    if ctx_key and zh and len(zh) > max(len(clean) * 1.45, 90):
+                        r_dict = {
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": f"<translate>{clean}</translate>"},
+                            ],
+                            "temperature": 0.1,
+                            "max_tokens": 260,
+                        }
+                        if ailyn_model:
+                            r_dict["model"] = ailyn_model
+                        else:
+                            r_dict["cache_prompt"] = True
+                        retry_payload = json.dumps(r_dict).encode("utf-8")
+                        retry_req = urllib.request.Request(
+                            chat_url,
+                            data=retry_payload,
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        try:
+                            with _open_tr_req(retry_req, 6.0) as r_resp:
+                                r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
+                            r_choices = r_data.get("choices") or []
+                            r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
+                            r_zh = _clean_zh_translation(str(r_msg.get("content", "")))
+                            if _is_valid_zh_translation(r_zh):
+                                zh = r_zh
+                        except Exception:
+                            pass
+                    if _is_valid_zh_translation(zh):
+                        if not ailyn_model:
                             _LLAMA_STATUS["is_alive"] = 1.0
-                            with _TR_CACHE_LOCK:
-                                _cache_put(_HQ_TR_CACHE, cache_key, zh)
-                                _cache_put(_TRANSLATION_CACHE, clean, zh)
-                            return zh
+                        with _TR_CACHE_LOCK:
+                            _cache_put(_HQ_TR_CACHE, cache_key, zh)
+                            _cache_put(_TRANSLATION_CACHE, clean, zh)
+                        return zh
             except Exception:
                 if not ailyn_model:
                     _LLAMA_STATUS["is_alive"] = 0.0
@@ -884,46 +886,48 @@ def translate_zh_to_en_hq(
                 with llama_request_guard():
                     with _open_tr_req_en(req, 8.0) as resp:
                         data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        choices = data.get("choices") or []
-                        msg = (choices[0].get("message") or {}) if choices else {}
-                        en = _clean_en_translation(str(msg.get("content", "")))
-                        # Guard against LLM accidentally translating <context> together with <translate>
-                        if ctx_key and en and len(en) > max(len(clean) * 4.5, 160):
-                            r_dict = {
-                                "messages": [
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": f"<translate>{clean}</translate>"},
-                                ],
-                                "temperature": 0.1,
-                                "max_tokens": 260,
-                            }
-                            if ailyn_model:
-                                r_dict["model"] = ailyn_model
-                            else:
-                                r_dict["cache_prompt"] = True
-                            retry_payload = json.dumps(r_dict).encode("utf-8")
-                            retry_req = urllib.request.Request(
-                                chat_url,
-                                data=retry_payload,
-                                headers={"Content-Type": "application/json"},
-                                method="POST",
-                            )
-                            try:
-                                with _open_tr_req_en(retry_req, 6.0) as r_resp:
-                                    r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
-                                    r_choices = r_data.get("choices") or []
-                                    r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
-                                    r_en = _clean_en_translation(str(r_msg.get("content", "")))
-                                    if _is_valid_en_translation(r_en):
-                                        en = r_en
-                            except Exception:
-                                pass
-                        if _is_valid_en_translation(en):
+                    choices = data.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    en = _clean_en_translation(str(msg.get("content", "")))
+                    # Guard against LLM accidentally translating <context> together with <translate>
+                    # Outer `_open_tr_req_en` is closed before retry so _AILYN_SLOT_LOCK never deadlocks!
+                    if ctx_key and en and len(en) > max(len(clean) * 4.5, 160):
+                        r_dict = {
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": f"<translate>{clean}</translate>"},
+                            ],
+                            "temperature": 0.1,
+                            "max_tokens": 260,
+                        }
+                        if ailyn_model:
+                            r_dict["model"] = ailyn_model
+                        else:
+                            r_dict["cache_prompt"] = True
+                        retry_payload = json.dumps(r_dict).encode("utf-8")
+                        retry_req = urllib.request.Request(
+                            chat_url,
+                            data=retry_payload,
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        try:
+                            with _open_tr_req_en(retry_req, 6.0) as r_resp:
+                                r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
+                            r_choices = r_data.get("choices") or []
+                            r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
+                            r_en = _clean_en_translation(str(r_msg.get("content", "")))
+                            if _is_valid_en_translation(r_en):
+                                en = r_en
+                        except Exception:
+                            pass
+                    if _is_valid_en_translation(en):
+                        if not ailyn_model:
                             _LLAMA_STATUS["is_alive"] = 1.0
-                            with _TR_CACHE_LOCK:
-                                _cache_put(_ZH2EN_HQ_CACHE, cache_key, en)
-                                _cache_put(_ZH2EN_FAST_CACHE, clean, en)
-                            return en
+                        with _TR_CACHE_LOCK:
+                            _cache_put(_ZH2EN_HQ_CACHE, cache_key, en)
+                            _cache_put(_ZH2EN_FAST_CACHE, clean, en)
+                        return en
             except Exception:
                 if not ailyn_model:
                     _LLAMA_STATUS["is_alive"] = 0.0
@@ -3043,10 +3047,12 @@ def polish_transcripts_with_ocr_and_llm(
         if total_chars >= 15 or ocr_tokens:
             if not ensure_local_llama_server(wait=True, max_wait_sec=75.0):
                 return transcripts
-        elif not _is_llama_server_healthy(timeout=0.4):
-            return transcripts
+        else:
+            _, _, has_ailyn_now = _resolve_active_llm_endpoint()
+            if not has_ailyn_now and not _is_llama_server_healthy(timeout=0.4):
+                return transcripts
 
-        polish_chat_url, polish_ailyn_model, is_ailyn_polish = _resolve_active_llm_endpoint()
+        _, _, is_ailyn_polish = _resolve_active_llm_endpoint()
 
         # Cap OCR hotwords sent to LLM to at most 30 concise terms (<= 500 chars) so prompts stay fast
         concise_tokens = sorted(
@@ -3082,40 +3088,50 @@ def polish_transcripts_with_ocr_and_llm(
 4. 严格输出标准 JSON 数组，严禁包含任何前缀、解释或 markdown 标记：
 [{{"id": 0, "text": "校准后的句子"}}, {{"id": 1, "text": "校准后的句子"}}]
 """
-            p_body = {
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": "你是一位资深的高级多模态会议语音转录与技术术语校准专家。只输出标准JSON数组，严禁任何额外解释。",
-                    },
-                    {"role": "user", "content": user_content},
-                ],
-                "temperature": 0.1,
-                "max_tokens": 900,
-            }
-            if is_ailyn_polish and polish_ailyn_model:
-                p_body["model"] = polish_ailyn_model
-            else:
-                p_body["cache_prompt"] = True
-            payload = json.dumps(p_body).encode("utf-8")
-
-            req = urllib.request.Request(
-                polish_chat_url,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
+            def _run_polish_http(cur_url: str, cur_model: Optional[str], cur_is_ailyn: bool) -> str:
+                p_body = {
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "你是一位资深的高级多模态会议语音转录与技术术语校准专家。只输出标准JSON数组，严禁任何额外解释。",
+                        },
+                        {"role": "user", "content": user_content},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": 900,
+                }
+                if cur_is_ailyn and cur_model:
+                    p_body["model"] = cur_model
+                else:
+                    p_body["cache_prompt"] = True
+                req = urllib.request.Request(
+                    cur_url,
+                    data=json.dumps(p_body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
-                def _open_polish_req():
-                    if is_ailyn_polish:
-                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
-                        return urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3)
-                    return _urlopen_local(req, timeout=25.0)
                 with llama_request_guard():
-                    with _open_polish_req() as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        content = str(data["choices"][0]["message"]["content"]).strip()
+                    if cur_is_ailyn:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        with urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                    else:
+                        with _urlopen_local(req, timeout=25.0) as resp:
+                            data = json.loads(resp.read().decode("utf-8"))
+                return str(data["choices"][0]["message"]["content"]).strip()
+
+            try:
+                cur_url, cur_model, cur_is_ailyn = _resolve_active_llm_endpoint()
+                try:
+                    content = _run_polish_http(cur_url, cur_model, cur_is_ailyn)
+                except Exception as e_p:
+                    if cur_is_ailyn and ensure_local_llama_server(wait=True, max_wait_sec=75.0):
+                        content = _run_polish_http(
+                            f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False
+                        )
+                    else:
+                        raise e_p
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
                     content = re.sub(r"^```(?:json)?\s*", "", content)
                     content = re.sub(r"\s*```$", "", content).strip()
@@ -3224,35 +3240,55 @@ def batch_translate_segments(
                 raw_tr = translate_with_local_translator(src_t, target_lang=lang_norm, prev_context=ctx_t, timeout=14.0)
                 if is_en_target:
                     cleaned = _clean_en_translation(raw_tr)
+                    if ctx_t and cleaned and len(cleaned) > max(len(src_t) * 4.5, 160):
+                        raw_tr2 = translate_with_local_translator(src_t, target_lang=lang_norm, prev_context="", timeout=10.0)
+                        c2 = _clean_en_translation(raw_tr2)
+                        if _is_valid_en_translation(c2):
+                            cleaned = c2
                     if _is_valid_en_translation(cleaned):
                         seg["translation"] = cleaned
+                        with _TR_CACHE_LOCK:
+                            _cache_put(_ZH2EN_HQ_CACHE, (src_t, ctx_t), cleaned)
+                            _cache_put(_ZH2EN_FAST_CACHE, src_t, cleaned)
                 else:
                     cleaned = _clean_zh_translation(raw_tr)
+                    if ctx_t and cleaned and len(cleaned) > max(len(src_t) * 1.6, 95):
+                        raw_tr2 = translate_with_local_translator(src_t, target_lang=lang_norm, prev_context="", timeout=10.0)
+                        c2 = _clean_zh_translation(raw_tr2)
+                        if _is_valid_zh_translation(c2):
+                            cleaned = c2
                     if _is_valid_zh_translation(cleaned):
                         seg["translation"] = cleaned
+                        with _TR_CACHE_LOCK:
+                            _cache_put(_HQ_TR_CACHE, (src_t, ctx_t), cleaned)
+                            _cache_put(_TRANSLATION_CACHE, src_t, cleaned)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 list(pool.map(_tr_one_local, indexed))
-            # If all segments got translated cleanly, return immediately without touching Ailyn/35B LLM!
-            if all(s.get("translation") for s in pending):
+            # Filter out segments already translated by 18081 so fallback NEVER re-translates/overwrites them!
+            pending = [s for s in pending if not s.get("translation")]
+            if not pending:
                 return
     except Exception as e:
         print(f"[ASR] Local CPU batch translator fallback: {e}")
+        pending = [s for s in pending if not s.get("translation")]
+        if not pending:
+            return
 
     llama_ready = False
-    batch_chat_url = "http://127.0.0.1:18080/v1/chat/completions"
-    batch_ailyn_model: Optional[str] = None
     is_ailyn_batch = False
     try:
         from meeting_copilot.agent_bridge.antigravity_bridge import (
             _LLAMA_SERVER_PORT,
             _is_llama_server_healthy,
             _resolve_active_llm_endpoint,
+            ensure_local_llama_server,
         )
-        batch_chat_url, batch_ailyn_model, is_ailyn_batch = _resolve_active_llm_endpoint()
+        _, _, is_ailyn_batch = _resolve_active_llm_endpoint()
         llama_ready = True if is_ailyn_batch else _is_llama_server_healthy(timeout=0.5)
     except Exception:
         _LLAMA_SERVER_PORT = 18080
+        ensure_local_llama_server = None
 
     if llama_ready and len(pending) >= 2:
         import concurrent.futures
@@ -3277,36 +3313,47 @@ def batch_translate_segments(
                 )
                 user_prompt = f"请将以下所有段落翻译为简体中文：\n{body}"
 
-            b_payload = {
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.1,
-                "max_tokens": min(1400, 140 * len(batch_segs) + 120),
-            }
-            if batch_ailyn_model:
-                b_payload["model"] = batch_ailyn_model
-            else:
-                b_payload["cache_prompt"] = True
-            payload = json.dumps(b_payload).encode("utf-8")
-            req = urllib.request.Request(
-                batch_chat_url,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
+            def _run_batch_http(cur_url: str, cur_model: Optional[str], cur_is_ailyn: bool) -> str:
+                b_payload = {
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": min(1400, 140 * len(batch_segs) + 120),
+                }
+                if cur_is_ailyn and cur_model:
+                    b_payload["model"] = cur_model
+                else:
+                    b_payload["cache_prompt"] = True
+                req = urllib.request.Request(
+                    cur_url,
+                    data=json.dumps(b_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
                 from meeting_copilot.agent_bridge.antigravity_bridge import llama_request_guard
-                def _open_batch_req():
-                    if is_ailyn_batch:
-                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
-                        return urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3)
-                    return _urlopen_local(req, timeout=25.0)
                 with llama_request_guard():
-                    with _open_batch_req() as resp:
-                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                        content = str(data["choices"][0]["message"]["content"]).strip()
+                    if cur_is_ailyn:
+                        from meeting_copilot.agent_bridge.ailyn_hub_adapter import urlopen_ailyn_polite
+                        with urlopen_ailyn_polite(req, timeout=25.0, max_429_retries=3) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    else:
+                        with _urlopen_local(req, timeout=25.0) as resp:
+                            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return str(data["choices"][0]["message"]["content"]).strip()
+
+            try:
+                cur_url, cur_model, cur_is_ailyn = _resolve_active_llm_endpoint()
+                try:
+                    content = _run_batch_http(cur_url, cur_model, cur_is_ailyn)
+                except Exception as e_b:
+                    if cur_is_ailyn and ensure_local_llama_server and ensure_local_llama_server(wait=True, max_wait_sec=75.0):
+                        content = _run_batch_http(
+                            f"http://127.0.0.1:{_LLAMA_SERVER_PORT}/v1/chat/completions", None, False
+                        )
+                    else:
+                        raise e_b
                     content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
                     content = re.sub(r"^```(?:json)?\s*", "", content)
                     content = re.sub(r"\s*```$", "", content).strip()
