@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from meeting_copilot.config import load_settings, save_settings
 from meeting_copilot.i18n import get_language, set_language, tr
 from meeting_copilot.core.recorder import (
+    detect_camera_holders,
     list_devices,
     prewarm_camera,
     process_camera_preview_frame,
@@ -587,15 +588,25 @@ class _CameraPreviewBox(QFrame):
                 self._stop_event.wait(0.35)
             elif status == "unavailable":
                 try:
-                    self._status_ready.emit(
-                        tr("cam_status_unavail"),
-                        C.ink_tertiary,
-                        tr("cam_detail_unavail"),
-                        tr("cam_preview_placeholder"),
-                    )
+                    holders = detect_camera_holders()
+                    if holders:
+                        apps_str = ", ".join(holders[:2])
+                        self._status_ready.emit(
+                            tr("cam_status_occupied", apps=apps_str),
+                            C.warning,
+                            tr("cam_detail_occupied"),
+                            tr("cam_preview_placeholder"),
+                        )
+                    else:
+                        self._status_ready.emit(
+                            tr("cam_status_unavail"),
+                            C.ink_tertiary,
+                            tr("cam_detail_unavail"),
+                            tr("cam_preview_placeholder"),
+                        )
                 except RuntimeError:
                     break
-                self._stop_event.wait(0.5)
+                self._stop_event.wait(0.8)
             else:
                 try:
                     self._status_ready.emit(

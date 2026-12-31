@@ -661,6 +661,12 @@ class MeetingCopilotApp:
                 record_to_file=bool(record_video),
             )
             vr.on_preview_frame = lambda rgb: self.bus.preview_frame_ready.emit(rgb)
+            vr.on_camera_error = lambda msg: self.bus.tray_message_requested.emit(
+                "MeetingSense",
+                str(msg),
+                2,
+                5000,
+            )
             vr.start()
             self.video_recorder = vr
         else:

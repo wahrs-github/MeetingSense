@@ -48,6 +48,8 @@ _PREWARM_EPOCH = 0
 _PREWARM_THREAD: Optional[threading.Thread] = None
 _PREWARM_TARGET_IDX: Optional[int] = None
 _PREWARM_FAILED_IDX: Optional[int] = None
+_PREWARM_FAILED_AT: float = 0.0
+_PREWARM_RETRY_INTERVAL_SEC: float = 3.5
 _PREWARM_READ_FAILS: int = 0
 _ACTIVE_RECORDER_DEVS: set = set()
 
@@ -133,23 +135,128 @@ def list_devices(refresh: bool = False) -> Dict[str, List[Dict[str, str]]]:
     }
 
 
+def detect_camera_holders(exclude_self: bool = True) -> List[str]:
+    """
+    Queries Windows 10/11 CapabilityAccessManager registry (zero admin rights, ~1ms)
+    to find applications currently holding the webcam (`LastUsedTimeStart > 0` and `LastUsedTimeStop == 0`).
+    Returns clean app display names such as `['ailyn.exe']` or `['WindowsCamera']`.
+    """
+    if os.name != "nt":
+        return []
+    holders: List[str] = []
+    seen = set()
+    try:
+        import winreg
+        self_exe = os.path.basename(sys.executable or "").lower()
+        base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
+        for sub in ("", r"\NonPackaged"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + sub) as k:
+                    i = 0
+                    while True:
+                        try:
+                            name = winreg.EnumKey(k, i)
+                            i += 1
+                        except OSError:
+                            break
+                        if name == "NonPackaged":
+                            continue
+                        try:
+                            with winreg.OpenKey(k, name) as ak:
+                                start, _ = winreg.QueryValueEx(ak, "LastUsedTimeStart")
+                                stop, _ = winreg.QueryValueEx(ak, "LastUsedTimeStop")
+                                if start and stop == 0:
+                                    raw_path = name.replace("#", "\\")
+                                    friendly = os.path.basename(raw_path) if "\\" in raw_path else raw_path.split("_")[0]
+                                    friendly_low = friendly.lower()
+                                    if exclude_self and self_exe and friendly_low == self_exe:
+                                        continue
+                                    if friendly and friendly_low not in seen:
+                                        seen.add(friendly_low)
+                                        holders.append(friendly)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return holders
+
+
+def _probe_cap_frame(cap, max_reads: int = 3) -> bool:
+    """Verifies a VideoCapture handle actually delivers a non-empty frame (not a dead DirectShow lock)."""
+    if cap is None or not cap.isOpened():
+        return False
+    for _ in range(max_reads):
+        try:
+            ret, frame = cap.read()
+            if ret and frame is not None and getattr(frame, "size", 0) > 0:
+                return True
+        except Exception:
+            break
+        time.sleep(0.03)
+    return False
+
+
 def _open_camera_fast(device_index: int = 0):
-    """Opens USB camera in a single DirectShow negotiation (~0.6s instead of ~2.5s)."""
+    """
+    Opens USB camera reliably across DirectShow & Windows 11 Media Foundation (FrameServer):
+    1. CAP_DSHOW + MJPG 1280x720 (fastest ~0.75s, full 1280x480 dual-lens when free)
+    2. CAP_DSHOW default
+    3. CAP_MSMF (Windows 11 FrameServer shared-access fallback — works even while another app holds camera!)
+    Every candidate is verified with a real frame read so locked/dead handles never slip through.
+    """
     import cv2
-    cap = cv2.VideoCapture(
-        device_index,
-        cv2.CAP_DSHOW,
-        [
-            cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"),
-            cv2.CAP_PROP_FRAME_WIDTH, 1280,
-            cv2.CAP_PROP_FRAME_HEIGHT, 720,
-        ],
-    )
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(device_index)
-    return cap
+
+    candidates = [
+        (
+            "DSHOW_MJPG",
+            lambda: cv2.VideoCapture(
+                device_index,
+                cv2.CAP_DSHOW,
+                [
+                    cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"),
+                    cv2.CAP_PROP_FRAME_WIDTH, 1280,
+                    cv2.CAP_PROP_FRAME_HEIGHT, 720,
+                ],
+            ),
+            False,
+        ),
+        (
+            "DSHOW_DEF",
+            lambda: cv2.VideoCapture(device_index, cv2.CAP_DSHOW),
+            False,
+        ),
+        (
+            "MSMF_SHARED",
+            lambda: cv2.VideoCapture(device_index, cv2.CAP_MSMF),
+            True,
+        ),
+    ]
+
+    for label, opener, is_msmf in candidates:
+        cap = None
+        try:
+            cap = opener()
+            if is_msmf and cap is not None and cap.isOpened():
+                # Request full dual-lens resolution when available; harmless if FrameServer locks shared res
+                try:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                except Exception:
+                    pass
+            if _probe_cap_frame(cap, max_reads=3):
+                if label != "DSHOW_MJPG":
+                    print(f"[Recorder] Camera {device_index} opened via fallback backend: {label}")
+                return cap
+        except Exception:
+            pass
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+    return cv2.VideoCapture()
 
 
 def prewarm_camera(device_index: int = 0) -> None:
@@ -176,7 +283,7 @@ def prewarm_camera(device_index: int = 0) -> None:
             _PREWARM_FAILED_IDX = None
 
     def _task():
-        global _PREWARMED_CAP, _PREWARMED_DEV_IDX, _PREWARM_FAILED_IDX, _PREWARM_READ_FAILS
+        global _PREWARMED_CAP, _PREWARMED_DEV_IDX, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_READ_FAILS
         list_devices(refresh=False)
         with _PREWARMED_LOCK:
             if my_epoch != _PREWARM_EPOCH or device_index in _ACTIVE_RECORDER_DEVS:
@@ -213,6 +320,7 @@ def prewarm_camera(device_index: int = 0) -> None:
             with _PREWARMED_LOCK:
                 if my_epoch == _PREWARM_EPOCH:
                     _PREWARM_FAILED_IDX = device_index
+                    _PREWARM_FAILED_AT = time.monotonic()
 
     t = threading.Thread(target=_task, daemon=True)
     with _PREWARMED_LOCK:
@@ -224,8 +332,9 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
     """
     Thread-safely reads a single BGR frame from the pre-warmed camera handle for live pre-flight preview.
     Returns (frame_bgr, status) where status is 'ready', 'opening', 'in_use', or 'unavailable'.
+    Auto-retries every `_PREWARM_RETRY_INTERVAL_SEC` after failure so recovery is automatic once unlocked.
     """
-    global _PREWARMED_CAP, _PREWARM_FAILED_IDX, _PREWARM_READ_FAILS
+    global _PREWARMED_CAP, _PREWARM_FAILED_IDX, _PREWARM_FAILED_AT, _PREWARM_READ_FAILS
     device_index = int(device_index)
     need_prewarm = False
     dead_cap = None
@@ -246,11 +355,17 @@ def read_prewarmed_frame(device_index: int = 0) -> Tuple[Optional[np.ndarray], s
                 dead_cap = _PREWARMED_CAP
                 _PREWARMED_CAP = None
                 _PREWARM_FAILED_IDX = device_index
+                _PREWARM_FAILED_AT = time.monotonic()
                 _PREWARM_READ_FAILS = 0
             else:
                 return None, "opening"
         elif _PREWARM_FAILED_IDX == device_index:
-            return None, "unavailable"
+            # Auto-retry periodically so preview heals automatically once the occupying app releases camera
+            if (time.monotonic() - _PREWARM_FAILED_AT) >= _PREWARM_RETRY_INTERVAL_SEC:
+                _PREWARM_FAILED_IDX = None
+                need_prewarm = True
+            else:
+                return None, "unavailable"
         else:
             in_flight = (
                 _PREWARM_THREAD is not None
@@ -1033,6 +1148,7 @@ class VideoRecorderCV:
         self._stop_event = threading.Event()
 
         self.on_preview_frame: Optional[Callable[[np.ndarray], None]] = None
+        self.on_camera_error: Optional[Callable[[str], None]] = None
         self.latest_frame: Optional[np.ndarray] = None
 
         self.width = 1280
@@ -1158,7 +1274,32 @@ class VideoRecorderCV:
         try:
             if cap is None:
                 cap = _open_camera_fast(self.device_index)
-            if not cap.isOpened():
+
+            # Resilient startup retries + background hot-reconnect when camera is temporarily held
+            notified_err = False
+            retry_waits = (0.8, 1.5, 4.0)
+            attempt = 0
+            while (cap is None or not cap.isOpened()) and not self._stop_event.is_set():
+                if attempt >= 2 and not notified_err:
+                    notified_err = True
+                    holders = detect_camera_holders()
+                    if holders:
+                        err_msg = f"摄像头正被 {', '.join(holders)} 占用，已保持音频录制并后台自动重连。"
+                    else:
+                        err_msg = "无法开启摄像头（可能被其他程序占用），已保持音频录制并后台自动重连。"
+                    print(f"[Recorder] {err_msg}")
+                    if self.on_camera_error:
+                        try:
+                            self.on_camera_error(err_msg)
+                        except Exception:
+                            pass
+                wait_s = retry_waits[min(attempt, len(retry_waits) - 1)]
+                attempt += 1
+                if self._stop_event.wait(wait_s):
+                    return
+                cap = _open_camera_fast(self.device_index)
+
+            if cap is None or not cap.isOpened() or self._stop_event.is_set():
                 return
 
             ret, first_raw = cap.read()
@@ -1194,6 +1335,7 @@ class VideoRecorderCV:
             frame_interval = 1.0 / max(1, self.fps)
             active_time = 0.0
             last_tick = time.perf_counter()
+            consec_read_fails = 0
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
                 ret, raw_frame = cap.read()
@@ -1202,8 +1344,21 @@ class VideoRecorderCV:
                 last_tick = now_tick
 
                 if not ret or raw_frame is None:
-                    time.sleep(0.005)
+                    consec_read_fails += 1
+                    if consec_read_fails >= 45:
+                        # Camera was preempted or disconnected mid-meeting: release and auto-reopen
+                        consec_read_fails = 0
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        if self._stop_event.wait(1.0):
+                            break
+                        cap = _open_camera_fast(self.device_index)
+                    else:
+                        time.sleep(0.04)
                     continue
+                consec_read_fails = 0
 
                 full_frame, view_bgr = self._process_raw_frame(raw_frame)
                 with self._state_lock:
