@@ -102,6 +102,26 @@ def check_accelerators() -> None:
     except Exception as e:
         _warn(f"本地大模型检查异常: {e}")
 
+    try:
+        from meeting_copilot.agent_bridge.local_translator import find_translator_binary_and_model
+        _, tr_model = find_translator_binary_and_model()
+        if tr_model and tr_model.exists():
+            tr_gb = tr_model.stat().st_size / (1024 ** 3)
+            _ok(f"离线 CPU 实时翻译小模型就绪: {tr_model.name} ({tr_gb:.2f} GB，端口 18081)")
+        else:
+            _warn("未检测到 models/translator/*.gguf 翻译小模型（离线实时翻译将回退使用主大模型）")
+    except Exception as e:
+        _warn(f"翻译小模型检查异常: {e}")
+
+    try:
+        ailyn_dir = Path.home() / ".ailyn" / "agent"
+        if ailyn_dir.exists():
+            _ok("检测到本机已安装亿灵 (Ailyn)：如需语音/文字对接，可运行 integrations\\ailyn_skill\\install_to_ailyn.ps1")
+        else:
+            _ok("独立运行模式：未检测到亿灵，MeetingSense 将自动使用内置本地大模型与翻译引擎")
+    except Exception:
+        pass
+
 
 def check_models_and_devices() -> None:
     print("\n[4/5] 检查语音/视觉模型与音视频外设...")
@@ -187,7 +207,7 @@ def main() -> int:
     args = parser.parse_args()
 
     print("=" * 56)
-    print("  MeetingSense v1.5.0 Portable 环境自检与一键部署")
+    print("  MeetingSense v1.6.5 Portable 环境自检与一键部署")
     print("=" * 56)
     if args.clean_cache:
         clean_ov_cache()

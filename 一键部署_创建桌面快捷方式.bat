@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title MeetingSense v1.5.0 一键部署与硬件自检
+title MeetingSense v1.6.5 一键部署与硬件自检
 
 set "PY_EXE="
 if exist "%~dp0runtime\python\python.exe" (
